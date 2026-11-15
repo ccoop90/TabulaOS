@@ -1,0 +1,18 @@
+polkit.addRule(function(action, subject) {
+    if (subject.user !== "mobile" || !subject.local || !subject.active) {
+        return;
+    }
+    var allowed = [
+        "org.freedesktop.NetworkManager.enable-disable-wifi",
+        "org.freedesktop.NetworkManager.enable-disable-wwan",
+        "org.freedesktop.NetworkManager.network-control",
+        "org.freedesktop.NetworkManager.wifi.scan",
+        "org.freedesktop.NetworkManager.settings.modify.own",
+        "org.freedesktop.ModemManager1.Device.Control",
+        "org.blueman.network.setup",
+        "org.blueman.rfkill.setstate"
+    ];
+    if (allowed.indexOf(action.id) !== -1) {
+        return polkit.Result.YES;
+    }
+});

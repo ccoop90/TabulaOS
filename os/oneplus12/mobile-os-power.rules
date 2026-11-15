@@ -1,0 +1,7 @@
+polkit.addRule(function(action, subject) {
+    if (subject.user === "mobile" && subject.local && subject.active &&
+        (action.id === "org.freedesktop.login1.reboot" ||
+         action.id === "org.freedesktop.login1.power-off")) {
+        return polkit.Result.YES;
+    }
+});

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Mobile OS App Handoff
+Exec=/usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/native-app-open.py %u
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/mailto;x-scheme-handler/tel;x-scheme-handler/sms;x-scheme-handler/geo;application/pdf;text/plain;text/markdown;text/csv;image/png;image/jpeg;image/webp;image/gif;video/mp4;audio/mpeg;audio/ogg;application/zip;application/x-tar;application/gzip;application/msword;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.oasis.opendocument.text;application/vnd.ms-excel;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.oasis.opendocument.spreadsheet;application/vnd.ms-powerpoint;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.oasis.opendocument.presentation;application/rtf;inode/directory;

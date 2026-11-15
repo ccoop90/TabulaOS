@@ -1,0 +1,51 @@
+<?xml version="1.0"?>
+<!-- Gboard-style dark palette for the Mobile OS Onboard keyboard. -->
+<color_scheme name="Gboard" format="2.1">
+    <window type="key-popup">
+        <color element="border" rgb="#5f6368" opacity="1.0"/>
+    </window>
+
+    <layer> <color element="background" rgb="#202124" opacity="1.0"/> </layer>
+    <layer> <color element="background" rgb="#202124" opacity="1.0"/> </layer>
+    <layer> <color element="background" rgb="#202124" opacity="1.0"/> </layer>
+    <layer> <color element="background" rgb="#202124" opacity="1.0"/> </layer>
+
+    <key_group>
+        <color element="fill"   rgb="#3c4043" opacity="1.0"/>
+        <color element="fill"   rgb="#5f6368" opacity="1.0" pressed="true"/>
+        <color element="stroke" rgb="#3c4043" opacity="0.0"/>
+        <color element="label"  rgb="#e8eaed" opacity="1.0"/>
+        icon0
+
+        <!-- function keys -->
+        <key_group>
+            <color element="fill"  rgb="#2d2e31" opacity="1.0"/>
+            <color element="fill"  rgb="#4a4d51" opacity="1.0" pressed="true"/>
+            <color element="fill"  rgb="#8ab4f8" opacity="1.0" active="true"/>
+            <color element="label" rgb="#202124" opacity="1.0" active="true"/>
+            <color element="label" rgb="#e8eaed" opacity="1.0"/>
+            icon1, icon2, icon3,
+            LFSH, RTSH, CAPS, BKSP, TAB, LCTL, RCTL, LALT, RALT, LWIN, RWIN, MENU, ESC,
+            LEFT, RGHT, UP, DOWN, HOME, END, PGUP, PGDN, INS, DELE,
+            layer0, layer1, layer2, layer3,
+            LFSH.like_rtrn, layer0.like_rtrn, layer1.like_rtrn, layer2.like_rtrn, layer3.like_rtrn,
+            hide, move, settings, quit, showclick
+
+            <!-- Enter is the accent action key, as on Gboard. -->
+            <key_group>
+                <color element="fill"  rgb="#8ab4f8" opacity="1.0"/>
+                <color element="fill"  rgb="#aecbfa" opacity="1.0" pressed="true"/>
+                <color element="label" rgb="#202124" opacity="1.0"/>
+                RTRN, KPEN
+            </key_group>
+
+            <!-- word suggestion strip blends into the keyboard background -->
+            <key_group>
+                <color element="fill"  rgb="#202124" opacity="1.0"/>
+                <color element="fill"  rgb="#3c4043" opacity="1.0" pressed="true"/>
+                <color element="label" rgb="#e8eaed" opacity="1.0"/>
+                wordlist, prediction, correction, pause-learning.wordlist, language.wordlist, hide.wordlist
+            </key_group>
+        </key_group>
+    </key_group>
+</color_scheme>

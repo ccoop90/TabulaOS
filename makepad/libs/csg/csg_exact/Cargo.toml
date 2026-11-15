@@ -1,0 +1,7 @@
+[package]
+name = "makepad-csg-exact"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+makepad-csg-math = { path = "../csg_math" }
