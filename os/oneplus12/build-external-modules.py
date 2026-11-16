@@ -53,7 +53,13 @@ def module_targets(board_config):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build_root", type=Path)
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="Compile workers within each target (1-18); target order is unchanged.")
+    parser.add_argument("--resume", action="store_true",
+                        help="Skip the successful target prefix in the existing progress file.")
     args = parser.parse_args()
+    if not 1 <= args.jobs <= 18:
+        raise ValueError("Use 1-18 module build jobs and provision sufficient ARM VM memory.")
     root = args.build_root.resolve(strict=True)
     environment, compiler = native_environment(root)
     source = root / "sources/kernel"
@@ -75,11 +81,21 @@ def main():
     if board_platform is None:
         raise ValueError("Missing device board platform")
     results = []
-    for target in targets:
+    progress = root / "out/external-build-progress.json"
+    if args.resume:
+        results = json.loads(progress.read_text())
+        if (not isinstance(results, list) or len(results) > len(targets)
+                or any(not isinstance(entry, dict)
+                       or entry.get("target") != targets[index]
+                       or entry.get("exit_code") != 0
+                       for index, entry in enumerate(results))):
+            raise ValueError("Resume requires a successful prefix of the pinned module target order.")
+        print(f"Resuming after {len(results)}/{len(targets)} successful targets", flush=True)
+    for target in targets[len(results):]:
         name, _, method = target.partition(":")
         common = [
             f"O={output}", "ARCH=arm64", "LLVM=1", "LLVM_IAS=1",
-            f"TARGET_BOARD_PLATFORM={board_platform.group(1)}", "-j1",
+            f"TARGET_BOARD_PLATFORM={board_platform.group(1)}", f"-j{args.jobs}",
         ]
         if method == "kbuild":
             command = ["make", "-C", str(source), f"M=../modules-build/{name}", *common, "modules"]
@@ -90,10 +106,10 @@ def main():
             ]
         log = root / "out" / ("external-" + name.replace("/", "_") + ".log")
         print(f"Building {target}", flush=True)
-        with log.open("w") as stream:
+        with log.open("a" if args.resume else "w") as stream:
             result = subprocess.run(command, env=environment, stdout=stream, stderr=subprocess.STDOUT)
         results.append({"target": target, "exit_code": result.returncode, "log": str(log)})
-        (root / "out/external-build-progress.json").write_text(json.dumps(results, indent=2) + "\n")
+        progress.write_text(json.dumps(results, indent=2) + "\n")
         if result.returncode:
             print(log.read_text(errors="replace")[-5000:], file=sys.stderr)
             return result.returncode

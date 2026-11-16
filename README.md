@@ -14,6 +14,21 @@ The handset kernel is Android-derived for device-specific support.
 - [OS specification sheet](docs/mobile-os-spec-sheet.md)
 - [OnePlus 12 bring-up and safety gates](docs/oneplus-12-linux-bringup.md)
 
+## Current handset milestone (2026-11-16 UTC)
+
+- The candidate kernel reaches diagnostic PID 1 in diskless QEMU; this is not
+  handset-driver validation.
+- Native module profiles, the Debian rootfs archive and isolated graphical
+  session startup have passed their documented checks.
+- The primary rollback target is the working LineageOS installation. Its
+  matching signed bundle and a bootloader-to-Android return were verified.
+- The RAM-console marker was not observable after a LineageOS reboot.
+  Reliable native diagnostics and RAM-only generic/vendor ramdisk selection
+  remain gates before an experimental candidate boot.
+
+Private firmware, device captures, boot images and rootfs archives are not
+included in this source repository.
+
 ## Source layout
 
 - `src/`: Rust shell, navigation, settings and native-client integration.

@@ -23,7 +23,7 @@ if [ ! -x "$ROOT_DIR/target/$TARGET/release/mobile-os-shell" ]; then
     echo "error: build the ARM64 shell first with os/oneplus12/build-arm64.sh" >&2
     exit 1
 fi
-for tool in debootstrap chroot tar systemctl readelf; do
+for tool in debootstrap chroot tar pigz systemctl readelf mount umount mountpoint; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: required tool '$tool' is missing" >&2
         exit 1
@@ -45,7 +45,25 @@ debootstrap --arch=arm64 --variant=minbase --include=ca-certificates --foreign "
 POLICY="$ROOTFS_DIR/usr/sbin/policy-rc.d"
 printf '#!/bin/sh\nexit 101\n' > "$POLICY"
 chmod 0755 "$POLICY"
-trap 'rm -f "$POLICY"' EXIT HUP INT TERM
+cleanup() {
+    cleanup_status=0
+    for path in "$ROOTFS_DIR/dev/pts" "$ROOTFS_DIR/dev" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/proc"; do
+        if mountpoint -q "$path"; then
+            umount "$path" || cleanup_status=1
+        fi
+    done
+    rm -f "$POLICY" || cleanup_status=1
+    return "$cleanup_status"
+}
+trap 'status=$?; cleanup || status=1; exit "$status"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$ROOTFS_DIR/proc" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/dev/pts"
+mount -t proc proc "$ROOTFS_DIR/proc"
+mount -t sysfs sysfs "$ROOTFS_DIR/sys"
+mount --bind /dev "$ROOTFS_DIR/dev"
+mount --bind /dev/pts "$ROOTFS_DIR/dev/pts"
 cp -L /etc/resolv.conf "$ROOTFS_DIR/etc/resolv.conf"
 chroot "$ROOTFS_DIR" /debootstrap/debootstrap --second-stage
 
@@ -134,9 +152,9 @@ mkdir -p "$ROOTFS_DIR/var/lib/dbus"
 ln -s /etc/machine-id "$ROOTFS_DIR/var/lib/dbus/machine-id"
 chroot "$ROOTFS_DIR" apt-get clean
 find "$ROOTFS_DIR/var/lib/apt/lists" -mindepth 1 -maxdepth 1 -type f -delete
-rm -f "$POLICY"
+cleanup
 trap - EXIT HUP INT TERM
-tar --numeric-owner -C "$ROOTFS_DIR" -czf "$ARCHIVE" .
+tar --numeric-owner -C "$ROOTFS_DIR" --use-compress-program="pigz -p 8" -cf "$ARCHIVE" .
 
 echo "Built ARM64 Debian root filesystem:"
 echo "  $ARCHIVE"

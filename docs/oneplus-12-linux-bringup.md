@@ -2,6 +2,741 @@
 
 ## Target and platform boundary
 
+**Primary recovery target:** the last verified working LineageOS installation,
+not a return to OnePlus stock. Its matching signed installer and boot/recovery
+bundle have now been verified offline; see the LineageOS rollback assessment
+below. OEM stock/bootloader restoration is a separate last-resort contingency,
+not the normal rollback target. The user has now granted all phone permissions;
+that does not establish technical readiness for experimental boots or writes.
+The authorized ordinary recovery reboot reached its screen. Recovery ADB
+is unauthorized, so that automatic return failed; Android return was then
+verified, followed by a successful bootloader-to-Android roundtrip.
+**The phone is back in completed LineageOS boot on slot B with ADB UID 2000.**
+
+### Current build validation (2026-11-15)
+
+All 48 pinned external-module targets compiled successfully, producing 155
+external ARM64 modules alongside 376 in-tree modules. Every module has the
+expected `6.1.177-g311084c0cf6d` vermagic. The initial combined symbol audit
+checked 31,025 versioned imports without missing symbols or CRC mismatches,
+but found 384 conflicting export CRCs between the two WLAN driver variants.
+These alternatives must not be co-loaded: their exported symbol names overlap.
+
+Separate Kiwi V2 and QCA6750 module profiles each contain 530 modules and
+exclude the other WLAN driver. Both pass imported-symbol CRC checks (30,541
+and 30,476 imports respectively) and `depmod -e -E` with full builtin/order
+metadata and no warnings. The selected reference device tree uses Kiwi;
+final early-module/firmware selection still requires reference boot validation.
+These profile checks establish internal build consistency; by themselves,
+they do not establish stock-module compatibility, the official compiler ABI,
+or working handset hardware.
+
+The newly completed diagnostic kernel's 161 DT outputs were merged again with
+the pinned native tools: 30 outputs, all 12 compatible overlay checks passing,
+and all 30 output hashes identical to the earlier authoritative merge.
+Fresh selected-reference comparisons reproduce exactly 3,320 base and 5,031
+overlay-applied node paths. All 140/525 raw differences are supported phandle
+renumbering, with zero unresolved differences in that review's defined scope.
+This remains structural evidence, not hardware or boot authorization.
+
+The first full Debian trixie rootfs run installed the selected applications,
+but OpenJDK's package configuration failed because the chroot lacked `/proc`.
+The rootfs builder now mounts proc/sysfs and binds device/PTY directories for
+package configuration, then unmounts them before archiving and on failure.
+The temporary service-start inhibition remains active during package setup.
+Recovery reuses the already-installed filesystem; no archive is considered
+valid before package, dynamic-loader and cleanup checks complete.
+Archive creation requires host `pigz` and uses eight compression workers,
+retaining the `.tar.gz` format rather than serial gzip compression.
+Recovery completed successfully: the package audit is empty, Java executes,
+and both shell dynamic-loader checks pass without missing libraries. The
+Kiwi profile's 530 modules and 543 total profile files were installed and
+hash-checked. The resulting approximately 1.8 GiB Debian trixie archive passes
+gzip integrity, SHA256 and streaming contents checks; it contains the shell
+and 530 modules, with no proc/sys pseudo-files or remaining chroot mounts.
+Archive SHA256:
+`042570cf822ddfa57de3dc5999598928223747d2aee498b3487d84012b1b5877`.
+The base archive is retained separately. This verifies construction and
+library resolution, not a graphical boot or handset runtime.
+
+The actual Debian rootfs also passed isolated graphical startup smoke checks
+for the shell, Geary and Contacts on a private 540 x 1200 software Xvfb display.
+The rootfs was mounted read-only with private PID/network namespaces and
+temporary home/runtime directories; the existing VM desktop was not restarted.
+The Email check required a visible Geary title/class on a fresh display to
+exclude stale shell windows. All temporary test processes were stopped, and
+the original shell/Xorg remained running. These checks confirm window startup,
+not rendering correctness, contained-app handoff, account authorization,
+functional client integration or a full boot of the target rootfs.
+Geary/Contacts logs include portal/FUSE and unavailable system-service warnings;
+Contacts also reports absent CPU topology files because the test did not expose
+sysfs. Those facilities were not validated by this minimal sandbox.
+
+The packaged `mobile-os-session.sh` was subsequently tested against the same
+read-only Debian rootfs on a fresh isolated display. Its session D-Bus,
+PulseAudio startup and Openbox/shell launch sequence reached a visible shell
+window with the fullscreen state and exactly 540 x 1200 client pixels.
+The window manager identified itself as Openbox, and Makepad created an
+OpenGL ES 3.2 context using Debian Mesa 25.0.7's llvmpipe renderer.
+The first fixture attempt failed before session execution because its synthetic
+sysfs parent was read-only; the corrected fixture uses a private tmpfs parent
+and exposes only read-only CPU topology metadata. This was not a rootfs defect.
+The successful session check still does not validate systemd/logind/TTY startup,
+physical Xorg/display/GPU support or contained native-app interaction.
+Xvfb's missing DPMS extension is a test-display limitation.
+
+Offline diagnostic components with a block-device-nonwriting init were assembled
+using pinned native `mkbootimg` tools. Kernel-only `boot`, native diagnostic `init_boot`,
+and `vendor_boot` all pass payload unpack/roundtrip and header metadata checks.
+The six-tree DTB bundle changes only selected index 2; the 232-byte reference
+bootconfig is retained. The vendor ramdisk contains empty native directories,
+not the reference Android service configuration. No AVB signatures or
+partition padding are included, and these files are **not installable**.
+The preserved reference header's OS/patch fields are layout metadata, not a
+TabulaOS security-update claim.
+
+| Original preserved diagnostic component | Bytes | SHA256 |
+|---|---:|---|
+| `boot-unsigned.img` | 35,651,584 | `c54ad4ec97a18073356203d6a9e519f9401ae5b76a17f70b3e9fe6faf006e7e0` |
+| `init_boot-unsigned.img` | 303,104 | `4d886befacca192a3d96bfe2e1645245e3dc00fbc4c100f17c6c45aa68b07127` |
+| `vendor_boot-unsigned.img` | 3,219,456 | `bf29d0ec29f5228ccffb841d372be4679f404ea2fb63607ecd1f7da2f8dc0f5d` |
+
+These component lengths fit within the retained reference image lengths;
+that is not partition-capacity, AVB or bootloader validation. Boot-v4 ramdisk
+selection still needs a separately reviewed test procedure: a RAM-only boot
+must not be assumed to select the diagnostic `init_boot` rather than the
+installed one. Early USB/display/UART observability, trusted restoration,
+firmware, reference ABI and physical-device gates remain unresolved. No
+experimental handset boot, flash, sideload or slot change has been performed.
+Phone permissions are now granted; the remaining experiment gates are technical.
+
+#### Diagnostic init and boot-observability review
+
+All three existing diagnostic image hashes were rechecked. Safe newc inspection
+of the unpacked ramdisks confirms generic members `.`, `dev`, `proc`, `sys`,
+`init`, and vendor members containing only the four directories. Ownership,
+types and init executable mode pass; the packaged init is the same static
+AArch64 binary exercised by the native self-test.
+
+The actual init also reached its waiting loop as PID 1 in a private VM
+user/PID/network namespace with a read-only root and synthetic regular-file
+console. It emitted its kernel/architecture and storage-policy messages, and
+rejected ordinary non-PID1 invocation. All three virtual-filesystem mounts
+reported `Operation not permitted` in this unprivileged fixture; the test
+therefore validates the PID1 control/output path, **not successful mounts**.
+The fixture ran on the existing VM's `6.8.0-147-generic` kernel, not the handset
+candidate, and all temporary processes exited. No block nodes were supplied.
+
+#### Candidate-kernel diskless boot (2026-11-16 UTC)
+
+A separate QEMU `virt` instance booted the actual verified candidate Image
+(`6.1.177-g311084c0cf6d`), not the desktop VM kernel. It had four virtual CPUs,
+2 GiB RAM, no disks or network devices, and explicit PL011 console and
+`kvm-arm.mode=none` overrides. It used QEMU's generated DT, not the handset DT.
+
+The original init panicked the kernel: the unsupported test argument `nokaslr`
+was forwarded to userspace, and init rejected `argc != 1` despite being PID 1.
+Pinned `init/main.c` confirms unknown bare options enter `argv_init` and are
+passed by `run_init_process`. Init now checks PID first, logs and ignores
+kernel-provided arguments, and cannot exit into the `--self-test` path as PID 1.
+Ordinary non-PID1 calls still require exactly `--self-test`.
+
+Native regression tests cover rejected ordinary invocations, self-test, and
+PID1 waiting with both forwarded arguments and `--self-test`. Run on ARM64
+Linux (or another Linux host with a C compiler):
+
+```sh
+cc -Os -Wall -Wextra -Werror scripts/test-diagnostic-init.c -o /tmp/test-diagnostic-init
+/tmp/test-diagnostic-init
+```
+
+With the same candidate kernel and boot arguments, the corrected ramdisk
+reaches `kernel=6.1.177-g311084c0cf6d`, `machine=aarch64`, the storage-policy
+report and the diagnostic waiting loop. It explicitly logs the forwarded
+`nokaslr` argument; no mount/console error or kernel panic is reported.
+The test instance was stopped and the original VM, Xorg and shell remain
+running. All original component and ramdisk hashes were reverified unchanged.
+
+A separate corrected ramdisk is retained under
+`out/diagnostic-init-argv-current`; compressed SHA256:
+`baabd1de353aec310d74288594d522d196bbce5c9b3d65419f32fea7fd18a6ad`.
+A separate corrected `out/diagnostic-boot-argv-current/init_boot-unsigned.img`
+is 303,104 bytes, SHA256
+`ab3736ddbdc14f4948df2419dd7e04ba79d33419a60d2dfcfc31d5cfe7e8f961`.
+Its unpacked ramdisk matches exactly and reference header metadata is preserved.
+The table above records the **old** components, not this corrected successor.
+The successor remains unsigned/unpadded and **not installable**; QEMU loads
+the raw kernel/ramdisk directly, so it does not validate Android boot headers.
+Private host logs/reports are retained in `oneplus-diskless-kernel-smoke-current`
+(`shared-read` failure and `argv-fixed` success). No phone was accessed.
+This proves early userspace execution on virtual hardware, not handset drivers,
+firmware activation, physical USB, full rootfs startup or recovery readiness.
+
+| Gate | Current evidence and constraint |
+|---|---|
+| Console | `console=ttynull` is present in the actual verified kernel payload; config selects command-line extension, not force. Retained bootconfig has `androidboot.serialconsole=0`. The null TTY discards userspace writes. Effective boot arguments and a physically observable channel must be verified before a phone test |
+| UART/display/USB | The selected DT names an available `qcom,geni-debug-uart`, matched by the builtin QCOM GENI driver, but no physical UART access is established. Init has no display, USB ADB or gadget setup; a synthetic console is not handset observability |
+| Generic/vendor ramdisk selection | Header-v4 `boot` contains 35,645,952 kernel bytes and zero generic ramdisk bytes; the original `init_boot` contains 297,888 generic ramdisk bytes and no kernel. A corrected successor is described above. No verified RAM-only handset procedure selects both the diagnostic generic and native vendor ramdisks. Booting only the kernel component must not be assumed to avoid installed Android ramdisks |
+| Whole-kernel storage behavior | Init does not mount or operate on block devices, but this is not proof that every builtin kernel/driver path is nonwriting |
+| Recovery/authorization | Matching official LineageOS artifacts, current build/slot, all twelve A/B capacities and six active-slot image prefixes verify. Recovery UI and subsequent Android return are confirmed; recovery ADB remains unauthorized. Direct bootloader checks confirm unlocked, non-userspace fastboot on slot B; all twelve capacities match and Android returns successfully at UID 2000. Actual reinstall/rollback counters remain unverified. User granted phone permissions; OEM recovery is separate and experimental-boot technical gates remain |
+
+#### RAM-backed diagnostic assessment (2026-11-16 UTC)
+
+The actual candidate configuration enables builtin pstore, console, pmsg and
+ramoops support; the running LineageOS configuration independently confirms
+the same options. Pinned `fs/pstore/ram.c` registers ramoops at postcore init,
+without requiring the modular USB/charging provider chain.
+
+The exact selected applied DT reserves 2,359,296 bytes dynamically for
+`/reserved-memory/ramoops_region`: 262,144 console bytes and 2,097,152 pmsg
+bytes, `mem-type = 2`. These consume the entire region; there is no declared
+`record-size` or fixed `reg` address. Its SHA256 is
+`c39b86468c2675d1dbce3ca00f55b244046a1915ba8eeaa8d38fcf19933e1424`.
+This layout does not establish stable placement or retention across kernels
+or resets, and must not be treated as an available panic-dmesg record buffer.
+
+A bounded existing-LineageOS test wrote one random synthetic priority-3
+marker to `/dev/kmsg`, unrooted ADB, and performed a normal `adb reboot`.
+The harness required an observed ADB disconnection before accepting the
+same-build, slot-B completed Android boot. Temporary root then checked only
+exact-marker presence in `console-ramoops-0` and `console-ramoops`.
+**Neither file existed, so the marker was not observed.** The harness completed
+its measurement; this is not a successful diagnostic-retention test.
+
+An earlier attempt stopped before writing a marker or rebooting because
+Android toybox reported the pstore filesystem type numerically. That failed
+evidence is preserved. The corrected probe compares hexadecimal `stat -f -c %t`
+to the pinned kernel's `PSTOREFS_MAGIC` (`0x6165676c`), which matches.
+Independent post-reboot metadata confirms backend `ramoops`, a bound
+`reserved-memory:ramoops_region` device and `/dev/pmsg0`. Selected static
+Android init rules mount pstore and set permissions; those rules do not
+explain the absent records. No private log contents or archives were collected.
+
+The result does not distinguish reset-time loss, placement differences or
+later record removal, nor verify the hardware reset type. It proves neither
+cross-kernel nor cold-boot retention. Consequently RAM logging is **not an
+established observable handset channel**, and no production init logging
+change or experimental candidate boot follows from this test.
+All root sessions returned to UID 2000; the original LineageOS build remains
+boot-complete on slot B. No flash, sideload, slot change or firmware programming
+command was issued.
+
+Host evidence is retained separately in `ram-diagnostic-channel-magic-current`;
+pinned source/config/DT evidence and the phone reports are also retained in
+guest `out/ram-diagnostic-channel-current`. The failed filesystem-name probe
+remains in its original directory. A reliable observable channel and verified
+RAM-only generic/vendor ramdisk selection remain prerequisites for a
+candidate-kernel handset experiment.
+
+#### Primary LineageOS rollback bundle (2026-11-16 UTC)
+
+The retained `lineageos-waffle-20261029` bundle contains the full
+`lineage-23.2-20261029-nightly-waffle-signed.zip`, the six matching official
+boot/recovery images and the build source manifest. All eight retained files
+match their recorded official sizes and SHA256 hashes. ZIP SHA256:
+`f922d98081e3731f9f4775f0f7b8468306cf16d068e14412ccaf11f519474c33`.
+
+The whole ZIP's signature also verifies against the official LineageOS public
+key using the [official verification procedure](https://wiki.lineageos.org/verifying-builds/)
+and `LineageOS/update_verifier` revision
+`9ffcf56a0fe152467da2971f0e6b2b79a42f7890`. This is independent signing-key
+authentication, not merely agreement with a locally retained checksum.
+The previously absent ASN.1 dependency was installed in a private verifier
+directory, not the repository or global Python environment.
+
+All ZIP entry CRCs, the entire payload hash and its metadata hash pass.
+Pinned payload-schema fields identify a full A/B payload (minor version 0),
+not a delta dependent on old partition contents. It includes 40 partitions.
+All six standalone images (`boot`, `dtbo`, `init_boot`, `recovery`, `vbmeta`,
+`vendor_boot`) exactly match the signed payload's target lengths and SHA256.
+The payload device list includes the previously observed `OP595DL1`, and
+incremental build `11b0ffe9d1` matches the retained installed images.
+The shared OTA fingerprint contains `CPH2573IN`; this is not evidence that
+the CPH2583 handset changed sales region. The later live preflight below
+also matches the complete running fingerprint and incremental/device values.
+
+The two missing child metadata images were reconstructed from that signed
+payload and matched its target hashes:
+
+| Image | Bytes | SHA256 |
+|---|---:|---|
+| `vbmeta_system.img` | 4,096 | `b991bc46be9d53b673e8b22004b509be34a79cbb5701f1a82da3cb37aa7fa6db` |
+| `vbmeta_vendor.img` | 4,096 | `9c6f2c0ae7bf0b4287d7c518f74d84b0c18edf548e6708db6b613820d6b35788` |
+
+The expanded eight-image set now passes six embedded-key RSA4096 signature
+checks, seven direct salted hash checks and all five parent/child AVB key
+relationships. All five child images referenced by top-level `vbmeta` are
+available; the earlier four-image-directory gap below is no longer a missing
+rollback-artifact blocker. The seven filesystem hashtrees were **not** rebuilt
+or verified, and device bootloader trust/rollback counters were not measured.
+The recorded `vbmeta` flags remain unchanged; no verification policy was applied.
+
+**The full LineageOS ZIP includes low-level firmware**, including `abl`, `xbl`,
+`tz`, `hyp` and `modem`. It must not be treated as an OS-only, automatically
+safe sideload. Firmware/anti-rollback compatibility and explicit operation
+approval remain necessary before reinstalling it.
+
+The normal rollback path is the matching Lineage Recovery/installer, with
+reviewed fastboot restoration of the matching boot/recovery components if
+recovery itself is affected. Historical successful installation and retained
+files do not prove that a future restore will work. The subsequent live checks
+below verify build/slot/capacities, recovery UI, fastboot and Android return,
+but not authorized recovery ADB or an actual reinstall. Before an experiment,
+review rollback compatibility and which components it could affect, including
+the locally operated recovery path. Preserve calibration and do not relock
+mixed/experimental images.
+The artifact-verification phase itself performed no phone operation.
+
+Private host evidence is retained in `lineage-rollback-validation-current`
+and the original bundle remains unchanged. The separate guest
+`out/lineage-rollback-current/{report,avb-report}.json` records the checks;
+its original four boot-chain references are reused read-only, not replaced.
+
+#### Live device and recovery preflight (2026-11-16 UTC)
+
+Unprivileged ADB confirmed Android 16 LineageOS
+`23.2-20261029-NIGHTLY-waffle`, incremental `11b0ffe9d1`, completed Android
+boot, active slot B and UID 2000. The full fingerprint and `OP595DL1` device
+value exactly match the authenticated OTA. The model reports CPH2583 while
+the vendor model reports CPH2573; this is recorded, not interpreted as a
+sales-region change. Verified boot is orange. Empty lock-state properties
+must not be treated as a current unlocked/relocked measurement. A subsequent
+direct bootloader query below independently confirms `unlocked: yes`.
+The kernel release is the existing Android LineageOS release, not evidence
+that TabulaOS was booted on the phone.
+
+All six initial active-slot sysfs capacity reads and the filtered
+`/proc/partitions` alternative were denied at UID 2000. After the user's
+explicit "all phone permissions are granted" instruction, temporary root ADB
+measured the twelve allowlisted A/B partitions. Sysfs sector counts and
+`blockdev --getsize64` ioctl results agree:
+
+| Partition | Bytes in each of slots A and B |
+|---|---:|
+| `boot` | 201,326,592 |
+| `dtbo` | 25,165,824 |
+| `init_boot` | 8,388,608 |
+| `recovery` | 104,857,600 |
+| `vbmeta` | 65,536 |
+| `vendor_boot` | 201,326,592 |
+
+All six official LineageOS images fit both slots. Read-only hashes of the
+six active-slot B image prefixes exactly match the authenticated bundle;
+for `vbmeta`, this verifies its 12,288-byte image within the 65,536-byte
+partition, not a fabricated whole-partition hash. No calibration or user
+data was read. A `finally` cleanup restored ADB to UID 2000 and reverified
+slot B and completed Android boot. Evidence is in
+`out/lineage-rollback-current/root-device-preflight.json`.
+
+The next authorized check started at 100% battery, USB power and 25.8 C.
+It issued `adb reboot recovery`, and the user confirmed the recovery screen.
+Recovery enumerates as one **unauthorized** ADB device; Windows reports the
+existing Android USB driver healthy (`oem49.inf`, no device problem).
+The recovery shell/process check therefore timed out. No bootloader reboot,
+fastboot test, flash, sideload, slot change or experimental-kernel boot was
+performed. Recovery's authentication also prevented automatic reboot back
+to Android, so **the roundtrip failed, rather than passing on UI evidence**.
+
+During that initial failure, the user was unavailable for local menu
+interaction and was instructed to select Reboot system now, not wipe/update.
+On the next continuation, read-only ADB confirmed return to the same Android
+build, completed boot, normal boot mode, slot B and UID 2000. No recovery
+authentication bypass was needed. Do not copy keys blindly,
+restart the shared ADB server or modify a working Windows driver to hide
+the recovery ADB limitation. No hardware rollback counter is claimed.
+The failed run and exact authorization error are retained in
+`out/lineage-rollback-current/recovery-roundtrip.json` and
+`out/lineage-rollback-current/recovery-usb-diagnosis.json`.
+
+The follow-up deliberately skipped another recovery reboot. It performed
+only `adb reboot bootloader`, allowlisted `fastboot getvar` reads, and
+`fastboot reboot`. Direct results:
+
+- Product `pineapple`, current slot `b`, `is-userspace: no`, `unlocked: yes`.
+- Maximum download size 805,306,368 bytes (768 MiB); all six raw matching
+  LineageOS image files are smaller than that limit.
+- All twelve A/B partition capacities exactly match the earlier independent
+  sysfs and block-device ioctl measurements.
+- Final Android identity is unchanged, with boot completed, slot B and
+  ADB UID 2000. No extra recovery/experimental boot, flash, sideload, slot
+  change, calibration read or firmware-programming command was performed.
+
+The successful `out/lineage-rollback-current/bootloader-roundtrip.json`
+supersedes the earlier "Android return required" status, not its recorded
+recovery ADB failure. Recovery UI/manual operation plus verified fastboot
+provides a normal rollback access path; an actual reinstall remains untested.
+This does not establish RAM-only generic/vendor ramdisk selection or an
+observable channel for the native candidate kernel.
+
+#### Earlier four-image recovery/AVB assessment (2026-11-16 UTC)
+
+This narrower review is retained as history. The primary LineageOS bundle
+assessment above supersedes its missing-child-image observation; OEM stock
+restoration is a separate contingency, not the normal LineageOS rollback gate.
+
+An offline assessment rechecked all four checksums in the retained
+`reference/installed-boot-chain` set using pinned AVB tools at
+`91f1bfc948d35265c3b1e5e97bf1c410e65d18fa`. The fingerprints identify
+**LineageOS**, not OEM stock restoration images. `boot` and `vbmeta`
+RSA4096 signatures verify against their embedded keys; `init_boot` and
+`vendor_boot` use algorithm `NONE` and are not independently signed.
+All five salted payload hashes verify: one in each boot-related image and
+the two direct init/vendor descriptors in `vbmeta`. Embedded-key signature
+integrity is not manufacturer authenticity or a trusted device root key.
+
+The parent `vbmeta` boot-chain key matches the retained `boot` key exactly.
+Its other four chained images (`dtbo`, `recovery`, `vbmeta_system`,
+`vbmeta_vendor`) are absent from this **scoped reference directory**;
+this is not a claim that no copies exist elsewhere. Complete chain
+verification therefore remains unavailable in this set. Device rollback
+counters and the current slot's partition capacities were not read.
+The retained `vbmeta` flags are 3: both AVB hashtree and verification-disable
+bits are set. No flags were copied or changed, and this observation does not
+authorize disabling verification for TabulaOS.
+
+| Component | Corrected diagnostic bytes | Retained installed-image bytes |
+|---|---:|---:|
+| `boot` | 35,651,584 | 201,326,592 |
+| `init_boot` | 303,104 | 8,388,608 |
+| `vendor_boot` | 3,219,456 | 201,326,592 |
+
+All three diagnostic files are smaller than the corresponding retained
+image, but **do not match its AVB hash descriptor**. Init/vendor diagnostic
+files are even shorter than the reference descriptor's hashed payload
+length. Reusing the old footer or parent metadata would not authenticate
+these replacements. Comparing file lengths is not a current partition-capacity
+check, proof of bootloader acceptance, or a restoration procedure.
+Private evidence is in `out/recovery-avb-readiness-current/report.json`.
+
+The [official OnePlus software-update entry point](https://www.oneplus.com/us/support/softwareupgrade)
+was checked, but its dynamic page/redirect did not provide a verifiable
+complete restoration package in this review. No package was downloaded or
+declared unavailable based on that limitation. The current
+[LineageOS installation guide](https://wiki.lineageos.org/devices/waffle/install/)
+still requires Android 16 stock firmware and explicitly does not provide
+stock up/downgrade instructions; it is not an OEM restore procedure.
+A trusted complete compatible stock package and independently established
+restoration method would be needed for a return to OEM stock; they are not
+the primary LineageOS rollback requirement. No phone, calibration contents,
+partition or security setting was accessed by this assessment.
+
+The [Android generic boot architecture](https://source.android.com/docs/core/architecture/partitions/generic-boot)
+documents the Android 13+ split, but does not establish this handset bootloader's
+`fastboot boot` behavior. No experimental boot command or installable image is
+provided by this review. Logs and inventories are retained privately in
+`out/diagnostic-readiness-current/report.json`; actual image console settings,
+pinned console-source evidence and no-go gates are in
+`out/diagnostic-readiness-current/console-and-gates.json`.
+
+#### Native USB diagnostic prerequisites
+
+USB serial is a candidate observable channel, not an established one.
+The current kernel already enables DWC3, configfs, ACM and USB serial support
+built in. However, the selected parent controller is `qcom,dwc-usb3-msm`,
+whose matching `dwc3-msm.ko` is modular; the builtin generic/QCOM alternatives
+must not be treated as matching that parent merely because their configs are on.
+The selected eUSB2 PHY, QMP/DP-combo PHY, PMIC repeater, EUD extcon and WCD
+connector have additional driver/provider prerequisites absent from the minimal
+diagnostic ramdisk.
+
+An offline audit inspected all 530 selected modules' metadata and mapped seven
+USB-related DT components plus 42 direct, schema-parsed resource links.
+Clock/reset/interconnect/IOMMU specifier cells are not mistaken for phandles;
+regulator and explicit USB handles are treated according to their property
+shape. Module OF aliases identify candidates, not successful driver binding.
+Resources without a modular alias may be handled by builtins; they are not
+automatically declared missing.
+
+`modprobe --show-depends` with host configuration disabled resolves:
+
+| USB seed | Unique symbol-dependency modules |
+|---|---:|
+| `dwc3-msm` | 53 |
+| `phy-msm-snps-eusb2` | 7 |
+| `phy-msm-ssusb-qmp` | 1 |
+| `repeater-qti-pmic-eusb2` | 2 |
+
+The union contains 55 unique modules. Every file's size and SHA256 is retained;
+duplicate entries in raw resolver output were counted only once. This union is
+not a complete hardware/probe-order manifest or an authorized autoload list.
+The controller imports the WCD connector driver, which imports
+`oplus_chg_v2`; charging imports the `oplus_bsp_fw_update` framework.
+Framework init registers class/device/sysfs interfaces rather than directly
+programming firmware. VOOC firmware-check/recover work is conditional on
+no-VOOCPHY configuration and update method. The selected DT declares
+`oplus,voocphy_support=1`, but actual runtime configuration, IC binding and other
+charging paths have not been certified. Module presence alone is not proof of
+automatic firmware flashing, nor proof that loading the closure is nonwriting.
+The eUSB2 driver also has SCM register-write paths.
+
+No modules were loaded, no charging/USB firmware was acquired or activated,
+and no diagnostic gadget was configured. Verified boot/rootfs artifacts remain
+unchanged. Before constructing a loadable USB diagnostic ramdisk, review the
+early provider/probe order and a nonprogramming charging/firmware policy; then
+validate native gadget setup and real host enumeration under an approved
+physical-test procedure. Evidence and pinned source excerpts are retained in
+`out/usb-diagnostic-readiness-current/report.json`.
+
+#### Provider-expanded USB inventory and activation policy
+
+The USB audit was extended recursively through schema-parsed resources and
+ancestor/bus context: 83 DT nodes, 206 resource/context edges and 23 modular
+provider candidates. The union of their offline symbol closures and the earlier
+USB closure contains 79 unique candidate modules, 24 more than the earlier 55.
+This is a **conservative superset, not a minimum or an autoload list**.
+Shared-resource recursion also reaches display/camera clock candidates; this
+does not establish that USB diagnostics must start display or camera hardware.
+
+Pinned match tables and Makefiles resolve two OF-alias gaps:
+`qcom,rpmh-vrm-regulator` maps to `rpmh-regulator.ko`, and `qcom,gdsc` maps
+to `gdsc-regulator.ko`. A missing `modinfo` OF alias therefore must not be used
+to declare those providers absent. Additional candidates include the selected
+GCC/TCSR/RPMh clocks, pinctrl, interconnect, SMMU, GENI I2C and SPMI providers.
+Candidate matching and file hashes do not validate their probes.
+
+The report explicitly lists 97 unparsed vendor properties; arbitrary integer
+values were not interpreted as phandles. Runtime-selected providers, deferred
+probes, shared-resource scope and charging/IC work remain unresolved.
+No topological load order or loadable diagnostic ramdisk was generated.
+Activation stays blocked until those paths have a reviewed nonprogramming
+policy and the boot/recovery gates are met. Merely avoiding userspace firmware
+update controls does not certify kernel/driver behavior.
+No module was loaded and no verified artifact or phone state was changed.
+The inventory, source evidence, module hashes and fail-closed constraints are
+retained in `out/usb-provider-policy-current/report.json`.
+
+The subsequent source-guided narrowing review classified 15 of those 97
+property instances: USB clock rates, QoS/event-buffer counts, voltage/load
+settings, PHY/register/bandwidth tables and BCM voter labels. These are numeric
+settings or string labels, not additional provider phandles; 82 instances remain
+unclassified in this bounded review. Classification is not validation of the
+hardware settings or their effects.
+
+The display/camera clock paths could not safely be pruned. Both selected
+memory/GEM interconnect descriptors name seven voters. In the nonstub probe,
+`icc-rpmh.c` requests every non-disabled named voter and propagates lookup
+failure; it does not request only the HLOS voter used by a presumed USB path.
+Display/camera exclusions depend on runtime `socinfo` part state, not observed
+by this offline review. The 79-module candidate superset is therefore retained.
+
+Charging is also not a passive symbol provider: the modular charging core
+initializes its registered sections, and successful VOOC probe queues
+`vooc_init_work` immediately. The selected DT's `voocphy_support=1` maps to
+`ADSP_VOOCPHY`, so the examined `NO_VOOCPHY` startup-update branch is not taken
+if that effective parsed value remains unchanged. This does not certify other
+IC/charging work or justify loading the module under a nonwriting policy.
+Pinned source excerpts, exact paths to shared clocks and typed-property
+evidence are in `out/usb-prerequisite-narrowing-current/report.json`.
+No candidate was removed by assumption, no autoload policy was enabled, and
+no phone operation was performed.
+
+The retained reference vendor ramdisk was decoded locally without extracting
+symlinks or device nodes. Its 374 modules match 18,400 versioned imports
+against the selected candidate symbol table with zero missing exports and
+zero CRC mismatches; reference vermagic matches the candidate release.
+All 374 reference module files are present in the selected 530-module profile.
+Both reference load lists resolve with `modprobe --show-depends` against the
+offline profile: 123 normal entries and 374 recovery entries, with no failures.
+No modules were loaded, and the Android load lists were not installed as an
+automatic Linux startup policy. Normal entries are module names, whereas the
+recovery list uses `.ko` filenames; literal filename comparison is insufficient.
+This is stronger early-module compatibility evidence, not a complete compiler,
+KCFI, runtime or full reference ABI certification.
+Reference and candidate configurations both enable `CONFIG_CFI_CLANG` and
+shadow-call-stack protection, disable permissive CFI, and select `CONFIG_LTO_NONE`.
+Matching these settings does not establish matching generated KCFI type IDs.
+
+The selected applied DT explicitly names firmware for IPA, EVA, secure
+processor/VM loaders and the Goodix touchscreen. Relevant names include
+`ipa_fws`, `evass`, `spss1p.mdt`, `trustedvm`, `oemvm`, `cpusys_vm` and
+`goodix_firmware_spi.bin`. These are a scoped inventory, not a complete firmware
+manifest. Subsequent private firmware acquisition is documented below; a module
+or DT property alone does not prove Linux firmware loading or working
+touch/display/USB.
+
+#### Offline firmware lookup audit
+
+The pinned drivers were traced beyond DT property names into actual firmware
+requests, then the candidate filenames were checked inside the original
+read-only base rootfs namespace, before adding any firmware overlay.
+Absolute symlinks therefore resolve inside Debian, not against
+the build VM. Known-present `regulatory.db` and Intel topology files provide
+positive controls for the lookup method; they are not Qualcomm phone firmware.
+
+| Selected DT consumer | Source-derived candidate | Original base rootfs |
+|---|---|---|
+| IPA, MDT branch | `ipa_fws.mdt` | Missing; loading also depends on runtime GSI state |
+| EVA/CVP | `evass.mbn` (not bare `evass` or `evass.mdt`) | Missing |
+| Secure VM loaders | `trustedvm.mdt`, `oemvm.mdt`, `cpusys_vm.mdt` | Missing; DT availability is not proof that each VM must start |
+| SPSS | `spss1d.mdt`, `spss1t.mdt`, `spss1p.mdt` | Missing; dev/test/prod selection depends on hardware fuses |
+
+The separate `qcom,ipa_fws` PIL node and the Goodix Berlin SPI node are disabled
+in the selected applied tree, including inherited status checks. The available
+touchscreen candidate is `synaptics,tcm-spi-hbp`, matched by the pinned
+`oplus/kernel/touchpanel/synaptics_hbp/syna_tcm2_platform_spi.c` driver.
+The disabled Goodix update filename must not be treated as the active
+touchscreen requirement.
+
+The Synaptics source registers a Linux input device and parses `REPORT_TOUCH`
+into native input events (`syna_tcm2.c:1110,1484-1495`). Enabled report types can
+instead be routed exclusively to a userspace queue when concurrent reporting
+is disabled (`1439-1468`); the driver name alone does not establish that an
+Android HAL is required. Actual controller/configuration behavior is untested.
+The active node's `firmware_name` value `AA545` contributes manufacturing/version
+metadata, not a request filename. The shared touch helper derives
+`tp/<matched project directory>/FW_<chip name>_<panel vendor>.img` from project
+and display-panel matching (`touch_custom/touch.c:105-121,153-166`).
+The connect path creates firmware-update work, but its startup queue operation
+is commented out (`syna_tcm2.c:2904-2909`); this is not evidence of unconditional
+startup flashing. Firmware-update entry points remain outside the nonwriting
+diagnostic procedure. Actual panel/image selection, firmware activation and
+physical input/routing validation are still outstanding.
+
+The existing 530-module declaration audit was reused and its declared record
+rechecked against the selected module. Only `r8152.ko` declares firmware:
+seven Realtek USB-Ethernet files, also absent from the rootfs. These declarations
+are neither a complete manifest nor proof that that optional adapter is needed.
+All 16 scoped candidate filenames were absent, including alternatives and the
+disabled Goodix update candidate; this is **not 16 mandatory handset blobs**.
+The retained reference vendor ramdisk contains no regular files under a
+`firmware` directory. No proprietary firmware was copied during that initial
+audit, and redistribution has not been authorized.
+
+Pinned `drivers/base/firmware_loader/main.c` tries the filesystem first
+(lines 921 and 940-947). The retained
+`sysctl.kernel.firmware_config.force_sysfs_fallback=1` setting does **not** bypass
+a successful filesystem lookup; it can enable sysfs fallback after a failure,
+subject to the request flags and security checks. No native fallback upload
+service has been validated, and changing this flag cannot supply missing blobs.
+That initial audit could not enumerate MDT/MBN split segments without actual
+firmware; subsequent structural segment checks are documented below and do not
+establish OEM authenticity. The detailed base-rootfs audit is retained in
+`out/firmware-readiness-current/rootfs-lookup/report.json` on the build VM.
+
+The initial unprivileged ADB attempt reverified the running CPH2583/pineapple/project
+22877 handset and matching kernel. `/odm/firmware` exposes Iris7 display and
+TFA audio firmware names; `tp/22825` exposes S3910 production and HBP image
+variants matching the source-derived project directory. Android `.so` libraries
+and factory/test images were not copied or executed.
+Directory listing is not file-read authorization: `stat` on `iris7.fw` and
+SHA256 reads of `FW_S3910_SAMSUNG.img` fail with `Permission denied`.
+The vendor firmware directories are also inaccessible to unprivileged ADB.
+The allowlisted collector stopped with no firmware bytes copied and retained
+its failure manifest privately outside the repository. No ADB root, rooting
+image, phone reboot, firmware/partition write or calibration read was attempted.
+Privileged acquisition was not attempted until the user subsequently explicitly
+authorized rooted ADB. That authorization is limited to read-only acquisition,
+not firmware programming or a phone boot experiment.
+
+#### Authorized private firmware acquisition and overlay
+
+After explicit authorization, temporary existing-OS rooted ADB collected
+45 allowlisted files, totaling 6,973,371 bytes, from the verified running
+CPH2583/pineapple/project 22877 handset with the matching kernel. Every file's
+device-before, local-copy and device-after SHA256 and byte count agree.
+The set includes production S3910 panel/HBP images, Iris7/TFA firmware,
+IPA and CPU-system-VM MDT/segments, EVA MBN/MDT/segments, and the original
+`spss1p.mbn`. Android shared libraries and factory/test images were excluded.
+No calibration partitions, firmware programming or phone reboot were involved.
+ADB was returned to unprivileged UID 2000 and the phone remained booted.
+
+The first collection stopped on empty EVA segment placeholders. Verified files
+were preserved and rechecked during resume. ELF inspection confirms that
+`evass.b10` through `evass.b17` correspond to zero-file-size program headers,
+not missing required data. The pinned loader skips reads for zero-file-size
+loadable segments and zero-fills their memory where applicable.
+IPA, CPU-system-VM and EVA MDT split dependencies and exact segment sizes pass;
+EVA and SPSS MBNs pass the corresponding monolithic ELF bounds checks.
+These are format/dependency checks, not hardware PAS or OEM signature
+authentication.
+
+A private root-owned native firmware companion overlay contains all 45 files
+under `usr/lib/firmware`, preserving original filenames. Its compressed size
+is 2,926,927 bytes and SHA256 is
+`946eee90e336a0261f558b3f6a794f71642572c24590c608a8f99e9a9c0e1c6f`.
+It was transferred only to the local ARM64 VM, unpacked into isolated staging
+and tested with the read-only Debian namespace: all 45 files resolve through
+`/lib/firmware` with matching hashes, while baseline regulatory/topology files
+remain available. Archive ownership/types and every payload were checked.
+The original approximately 1.8 GiB rootfs archive still passes its original
+SHA256; neither it nor the installed rootfs was replaced.
+
+A separate private firmware-integrated successor archive was then assembled
+with eight `pigz` workers, without replacing the original archive or installed
+rootfs. It contains all 45 verified firmware payloads with root ownership,
+the same shell and 530-module Kiwi profile, and unchanged overlapping directory
+ownership/modes. Gzip integrity and the original archive's SHA256 pass.
+An independent streaming read of the final compressed artifact also verifies
+all 45 firmware hashes/sizes, 530 unique module paths, shell hash and overlapping
+directory metadata, without extracting files or interacting with the phone.
+The successor is 1,865,802,573 bytes with SHA256
+`db62b96691b93ba4a821625d87e1823658fe2f6f9575ca4a4f10a4df22c4b978`.
+Its archive, checksum, integration report and compressed-archive validation
+report are retained privately in
+`out/rootfs-trixie-firmware-current` on the build VM. This is rootfs packaging,
+not a boot image, phone deployment or firmware-activation test.
+
+`trustedvm.mdt`, `oemvm.mdt` and the three audited SPSS `.mdt` names were not
+available in the scoped source directories. They include conditional/alternative
+requests; the available `spss1p.mbn` was not silently renamed to satisfy a
+different request. Final required firmware/loader selection remains necessary;
+the successor integrates the acquired set, not a complete certified device manifest.
+The acquisition is provenance from the working handset, not independently
+authenticated OEM release provenance. Blobs/package remain private, outside
+the source publication, with no redistribution clearance.
+The overlay is not a boot image, has not been deployed to the phone, and does
+not establish driver binding, firmware activation or physical functionality.
+Guest staging evidence is in `out/firmware-native-overlay-current`.
+
+#### Conditional loader and startup review
+
+Six relevant driver files were checked byte-for-byte against the pinned kernel
+and module Git blobs. The selected applied DT hash matches the earlier inventory.
+The review narrows request triggers; it does not establish which processors or
+VMs are required for a functioning phone.
+
+- Gunyah secure-VM firmware loading is reached through userspace
+  `GH_VM_SET_FW_NAME`, then `gh_vm_ioctl_set_fw_name` and the secure loader.
+  The loader requests `<registered firmware-name>.mdt`; its examined probe
+  registers memory/device/virtio properties without a direct firmware request.
+  `trustedvm.mdt` and `oemvm.mdt` remain missing if those paths are requested;
+  `cpusys_vm.mdt` is present in the private firmware set.
+- The SPSS remoteproc descriptor uses `spss.mdt` as its default and explicitly
+  sets `auto_boot=false`. The utilities probe selects a DT filename and replaces
+  the remoteproc filename; that operation is not itself `rproc_boot`.
+  The default `spss.mdt` is also absent from the merged native firmware namespace.
+- Normal SPSS fuse branches select production for `00`/`11` and test for
+  `01`/`10`. Although the development filename is read from DT, these branches
+  do not select development. Emulation can override selection to test or
+  `nospss`; actual fuse/emulation state was not measured.
+- In the audited SPCOM driver, `qcom,boot-enabled` sets an internal
+  `subsys_req` flag during probe, not a direct remoteproc boot.
+  Its two `rproc_boot` call sites are userspace restart-command/ioctl handlers.
+  Neither those controls nor remoteproc start/firmware sysfs writes have been
+  exercised. Other platform/runtime behavior remains outside this review.
+
+Read-only native namespace checks confirm the conditional `.mdt` files are
+missing, while the collected `cpusys_vm.mdt`, `spss1p.mbn` and baseline
+`regulatory.db` are present. The MBN has not been renamed or aliased.
+These are not unconditional startup firmware requirements in the audited paths;
+missing images remain unresolved dependencies if those paths are used.
+Evidence, source hashes/excerpts, DT properties and lookup results are retained
+in `out/firmware-readiness-current/loader-selection-current/report.json`.
+No rootfs/firmware modification or phone operation was performed by this review.
+
+External-module compilation supports `--jobs 1-18` (default one), applied
+within each target while preserving the pinned BoardConfig dependency order.
+The current build resumed with eight workers without rebooting the VM.
+After the existing target has drained, `--resume --jobs 8` skips only a
+successful prefix recorded in `out/external-build-progress.json`; failed,
+reordered or missing progress is rejected. Resume preserves existing target
+logs and uses incremental make outputs. Never run overlapping module builders
+against the same output tree.
+All eight focused external-module tests passed on ARM64. The previous make
+target drained before its dispatcher was terminated; the replacement resumed
+the nine-target successful prefix, completed dataipa incrementally, and was
+verified running `make -j8` for datarmnet with concurrent compiler processes.
+
 - Device: OnePlus 12, model CPH2583, codename `waffle`
 - SoC: Qualcomm SM8650 (Snapdragon 8 Gen 3), ARM64
 - Kernel: OnePlus SM8650 device kernel and its matching modules/device tree

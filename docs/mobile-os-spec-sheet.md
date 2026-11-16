@@ -1,12 +1,16 @@
 # Mobile OS specification sheet
 
 **Status:** Development prototype; not ready to install on a OnePlus 12.  
-**Snapshot:** 2026-11-15. Build progress and test results can change.
+**Snapshot:** 2026-11-16 UTC. Build progress and test results can change.
 
 Mobile OS is a portrait-oriented Linux phone shell built in Rust with Makepad.
 It launches native Linux applications, not Android apps. Its current test
 environment is an ARM64 virtual phone; the OnePlus 12 port is being prepared
 but has not been validated on the handset.
+
+**Next handset gates:** a reliable observable diagnostic channel and verified
+RAM-only selection of the generic/vendor ramdisks. Working-LineageOS recovery
+checks do not establish that the native candidate can be booted safely.
 
 ## Platform
 
@@ -16,7 +20,7 @@ but has not been validated on the handset.
 | Target architecture | AArch64 / ARM64 Linux |
 | Target handset | OnePlus 12 CPH2583 (`waffle`), Qualcomm SM8650 / Snapdragon 8 Gen 3 |
 | Userspace | Native Linux; no Android framework, Android apps, or Android system services |
-| Phone rootfs | Debian ARM64, trixie by default, with systemd and APT; construction and target runtime validation are pending |
+| Phone rootfs | Debian ARM64 trixie with systemd and APT; archive, shell-library and isolated shell/Email/Contacts window-startup checks passed. Full graphical boot and handset runtime are unvalidated |
 | Kernel | Android-derived, device-specific Linux kernel; diagnostic build `6.1.177-g311084c0cf6d` completed. It is not a validated handset kernel |
 | Display session | X11 with Openbox for the contained native apps and Onboard keyboard; Cage-only Wayland does not support this integration |
 | Audio and connectivity services | PulseAudio, NetworkManager, BlueZ and ModemManager are selected for the phone rootfs; handset functionality is unverified |
@@ -101,13 +105,16 @@ mail send/receive has not been verified.
 | Area | Evidence and remaining work |
 |---|---|
 | Compiler | Native ARM64 Clang built and checked for AArch64 and ARM/Thumb output; equivalence to the official optimized compiler is not established |
-| Diagnostic kernel | Image, 376 in-tree modules and 161 device-tree outputs built; 542 recorded checksums verified. Reference module ABI remains unvalidated |
-| External modules | Build in progress at this snapshot; successful source preparation is not proof of working modules |
-| Device tree | Prior reference comparisons and overlay checks passed; the new kernel outputs still need the corresponding merge and comparison |
-| Root filesystem | Builder and ARM64 shell exist; full phone rootfs construction and loader/library checks remain pending |
-| Boot chain | Reference boot-v4 components were reconstructed offline without signatures or partition padding; these are not installable images |
+| Diagnostic kernel | Image, 376 in-tree modules and 161 device-tree outputs built; 542 recorded checksums verified. Scoped reference-module import checks passed; full ABI/runtime remain unvalidated |
+| External modules | All 48 targets built, producing 155 modules. Architecture, release and separate WLAN-profile symbol/dependency checks passed; 374 retained reference modules have matching versioned imports and offline dependency coverage. Hardware and full reference ABI remain unverified |
+| Device tree | New kernel outputs reproduced all 30 authoritative merged trees; 12 overlay checks and scoped reference phandle comparisons passed. Hardware remains unverified |
+| Root filesystem | Approximately 1.8 GiB archive with the shell and 530-module Kiwi profile; package audit, loader, installed-module hashes and archive contents/integrity checks passed. Shell, Email and Contacts open windows in isolated tests; the packaged X11/Openbox session reaches a 540 x 1200 fullscreen shell using Mesa llvmpipe. Portal/system-service integration, full graphical boot and handset GPU remain unverified |
+| Boot chain | Actual candidate kernel reaches diagnostic PID1 and its waiting loop in separate diskless/networkless QEMU, without reported mount/console errors. Fixed an init panic caused by kernel-forwarded arguments; native regression tests pass. Separate corrected ramdisk and unsigned init_boot pass build/payload/header checks; originals preserved. Virtual console/KVM overrides and QEMU DT do not validate handset output, ramdisk selection, bootloader or recovery. Components remain unsigned/unpadded and not installable |
+| Early USB diagnostics | Builtin ACM/configfs support exists, but the selected controller is modular. The 55-module symbol closure expands to a conservative 79-module provider candidate superset across 83 DT nodes. Source review classified 15 vendor-property instances; 82 remain unclassified. Shared interconnect probe requests and charging initialization prevent assuming a safe reduced load list. No modules loaded or gadget configured; charging policy and enumeration remain unvalidated |
+| RAM diagnostics | Candidate and running-LineageOS configurations enable builtin pstore console/pmsg/ramoops. The selected DT dynamically reserves 2.25 MiB entirely for console/pmsg, without a fixed address or panic-record allocation. A synthetic marker was accepted but not observed after an existing-LineageOS reboot: both expected console files were absent despite an active ramoops backend. Phone returned on slot B at UID 2000. Reset type, loss/removal cause and cross-kernel/cold-boot observability remain unproven |
+| Firmware | Authorized read-only rooted ADB acquired 45 private firmware files; hashes and Qualcomm ELF segment checks passed. A separate approximately 1.8 GiB successor preserves the original archive, shell and 530 modules. Pinned-source review identifies userspace-triggered secure-VM loading and disabled SPSS remoteproc auto-boot; conditional requested filenames remain missing, not proven mandatory startup blobs. OEM authenticity, final required-set selection and physical activation remain unresolved; ADB was unrooted afterward |
 | Physical hardware | Display, touch, GPU, camera, audio, modem, Wi-Fi, Bluetooth, NFC, charging, thermals and suspend have not been validated on this OS on the handset |
-| Installation and recovery | Firmware integration, verified-boot policy, storage plan and a trusted restore procedure remain gates. No handset boot, flash or partition write is authorized by this specification |
+| Installation and recovery | Primary rollback is LineageOS, not OEM stock. Official OTA/payload, eight artifacts and expanded AVB checks pass. Live build/slot B, twelve A/B capacities and six active-slot image prefixes match. Recovery UI reached; recovery ADB remains unauthorized, but subsequent Android return and a bootloader-to-Android roundtrip pass. Bootloader confirms unlocked, non-userspace fastboot, slot B, 768 MiB download limit and all twelve capacities. Phone is back in completed LineageOS boot at UID 2000. User granted permissions; actual reinstall/rollback counters and filesystem hashtrees remain unverified. No experimental phone boot, flash, sideload or slot change performed |
 
 See [OnePlus 12 Linux bring-up](oneplus-12-linux-bringup.md) for detailed
 evidence, source revisions, hardware constraints and recovery precautions.

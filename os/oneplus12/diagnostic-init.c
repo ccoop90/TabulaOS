@@ -21,10 +21,10 @@ static int report(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
-        return report();
-    }
-    if (argc != 1 || getpid() != 1) {
+    if (getpid() != 1) {
+        if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
+            return report();
+        }
         fputs("usage: init --self-test, or run as kernel PID 1\n", stderr);
         return 1;
     }
@@ -50,6 +50,10 @@ int main(int argc, char **argv) {
         if (console > 2) {
             close(console);
         }
+    }
+    for (int i = 1; i < argc; i++) {
+        fprintf(stderr, "diagnostic: ignoring kernel-provided init argument: %s\n",
+                argv[i]);
     }
     (void)report();
     puts("diagnostic: waiting; no Android, shell UI, USB ADB, or radio services");
