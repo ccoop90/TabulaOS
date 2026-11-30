@@ -228,6 +228,121 @@ remains in its original directory. A reliable observable channel and verified
 RAM-only generic/vendor ramdisk selection remain prerequisites for a
 candidate-kernel handset experiment.
 
+#### Confirmed live-marker retention retry (2026-11-30 UTC)
+
+The pinned kernel's `/dev/kmsg` write handler can report a successful write
+while userspace injection is disabled or rate-limited. The first retention
+test did not verify that its marker entered the live log, so write acceptance
+alone could not establish that the marker was recorded before reboot.
+
+On the running LineageOS device, a metadata-only check found
+`printk_devkmsg=ratelimit`, console log level 4, and registered `ttynull0`
+and `ramoops-1` consoles. A fresh synthetic priority-3 marker was verified
+by an exact quiet match in the live kernel log. This check did not retrieve
+private log contents and did not prove that the earlier marker was recorded.
+
+A separate bounded retry then wrote another synthetic priority-3 marker and
+confirmed that exact marker in the live kernel log before reboot. It also
+wrote a separate synthetic marker to `/dev/pmsg0`. Following a normal
+LineageOS reboot with an observed ADB disconnect, both
+`console-ramoops-0` and `console-ramoops` were absent, as was
+`pmsg-ramoops-0`; neither marker was observed. The pmsg write was accepted,
+but its presence in the current-boot persistent buffer was not independently
+verified. Only exact-marker tests and filenames were checked; no private log
+contents were collected.
+
+This eliminates failure to inject **the retry's console marker into the
+live kernel log**, but does not prove delivery to the ramoops buffer or
+distinguish reset-time loss, changed placement and later record removal.
+It still establishes no cross-kernel or cold-boot channel. Both temporary
+root sessions were unrooted; the phone returned to the same LineageOS build,
+slot B, boot complete and UID 2000. No candidate boot or partition flash
+was performed. Private reports are retained as
+`oneplus-kmsg-injection-20261130.json` and
+`oneplus-ram-retention-confirmed-20261130.json`.
+
+The pinned ramoops driver exposes its effective allocated address and region
+sizes in `/sys/module/ramoops/parameters` after successful probe. A subsequent
+bounded LineageOS reboot measured the **same** effective address before and
+after, with the same 2,359,296-byte region, 262,144-byte console,
+2,097,152-byte pmsg and zero record-size. The live DT's `mem-type` is 2.
+The driver copies the effective address and sizes back to module parameters,
+but does **not** copy the DT-derived `mem_type` back there; the observed
+module-parameter value 0 must not be interpreted as the active DT setting.
+The retry's console marker was again verified in the live kernel log, but
+the two console files and pmsg file were absent after reboot. Same-address
+placement therefore does not explain that particular missing-record result.
+It does not prove fixed placement across other resets or kernels, delivery
+to RAM, preservation by the reset, or absence of userspace cleanup.
+
+A separate diskless QEMU test ran the **same candidate kernel** with an
+artificial fixed-address 2.25 MiB ramoops DT reservation and a synthetic
+init. Across a QEMU reset, both its console and pmsg markers were recovered.
+No phone, disk or network device was used. This confirms those candidate
+kernel paths can work under the virtual fixture's reset and memory
+conditions; it does not explain or establish retention on the handset.
+The exact virtual test evidence and the address comparison remain private in
+`oneplus-pstore-qemu-20261130` and
+`oneplus-ram-retention-address-20261130.json`.
+
+#### Ramdisk compression compatibility (2026-11-26)
+
+The retained LineageOS `init_boot` generic ramdisk and the beginning of its
+`vendor_boot` ramdisk section both have the legacy-LZ4 signature. The earlier
+corrected diagnostic generic ramdisk is gzip, while the candidate kernel
+enables both `CONFIG_RD_GZIP` and `CONFIG_RD_LZ4`. Android's
+[vendor boot documentation](https://source.android.com/docs/core/architecture/partitions/vendor-boot-partitions)
+requires the generic and vendor ramdisks to use the same compression format
+when concatenated. The old gzip diagnostic ramdisk must therefore not be
+assumed compatible with the installed LZ4 vendor ramdisk.
+
+A separate legacy-LZ4 encoding of the corrected diagnostic newc archive was
+created without changing the existing artifacts. Its byte-for-byte decompression
+roundtrip passed. It is 354,510 bytes, SHA256
+`5d0daebf119139f2a7621b789fa861668975ce8dd30def11cf7259a38484d8da`.
+The actual candidate kernel reached the diagnostic PID1 waiting loop in
+diskless QEMU with this archive alone and with a synthetic legacy-LZ4 vendor
+fragment prepended. Both runs reported the expected release and ignored
+forwarded `nokaslr` argument without a reported kernel panic.
+
+The initramfs builder also supports `--legacy-lz4`, which requires `lz4` and
+`cmp` and adds a checked legacy-LZ4 archive alongside the unchanged gzip
+output. Without the option its original gzip-only behavior is retained.
+ARM64 tests verified both outputs, checksums and invalid-option handling. A
+new builder-produced legacy-LZ4 archive reached PID1's waiting loop with the
+candidate kernel in diskless QEMU. The option does not package or authorize
+a phone boot image or establish handset compatibility.
+
+The original concatenated fixture above was synthetic. A later diskless QEMU
+test combined the authenticated LineageOS vendor ramdisk with a **synthetic**
+generic initramfs. The actual candidate kernel exposed the unchanged vendor
+`modules.load.recovery` byte-for-byte, and the synthetic generic archive
+overrode the vendor `modules.load` with an exact test marker. No vendor
+modules were loaded. This verifies those specific extraction/overlay cases,
+not every archive member or a handset boot.
+
+Separately, platform-tools fastboot 37.0.1, directed exclusively to a local
+loopback mock, sent a single boot-v4 download containing the exact candidate
+kernel and legacy-LZ4 generic ramdisk supplied to the client. The mock
+observed `download` followed by `boot`. This establishes host-client
+packaging only; the mock is not the phone's bootloader and does not specify
+whether that bootloader selects or overlays its installed ramdisks.
+Neither handset ramdisk selection nor a reliable physical diagnostic output
+channel has been established.
+The LZ4 archive is **not an installable image**; no experimental phone boot
+or partition write was performed. Outputs are retained in guest
+`out/diagnostic-init-lz4-20261126` and private host
+`oneplus-lz4-diskless-20261126`; subsequent exact overlay and loopback
+evidence is retained in `oneplus-vendor-overlay-exact-20261130` and
+`oneplus-fastboot-loopback-20261130`.
+
+The retained LineageOS OTA and six standalone boot/recovery images were
+rehashed against the previously authenticated bundle on 2026-11-26; all
+seven matched. The connected handset's fingerprint, incremental build,
+device identifier, slot B, boot completion and ADB UID 2000 also matched
+the earlier preflight. This does not verify a user-data backup or prove that
+an actual restore succeeds.
+
 #### Primary LineageOS rollback bundle (2026-11-16 UTC)
 
 The retained `lineageos-waffle-20261029` bundle contains the full
@@ -2265,6 +2380,8 @@ before considering a device boot experiment.
 `os/oneplus12/build-diagnostic-initramfs.sh` builds a static AArch64 `/init`
 from `diagnostic-init.c`, a root-owned newc archive, a gzip copy, and SHA256
 checksums in a new output directory. It refuses to overwrite existing output.
+Pass `--legacy-lz4` after the directory to also produce and roundtrip-check a
+legacy-LZ4 archive; this requires the `lz4` and `cmp` tools.
 Run on the Linux host:
 
 ```sh
