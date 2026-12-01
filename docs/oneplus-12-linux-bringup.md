@@ -607,7 +607,8 @@ The USB audit was extended recursively through schema-parsed resources and
 ancestor/bus context: 83 DT nodes, 206 resource/context edges and 23 modular
 provider candidates. The union of their offline symbol closures and the earlier
 USB closure contains 79 unique candidate modules, 24 more than the earlier 55.
-This is a **conservative superset, not a minimum or an autoload list**.
+This is a **candidate superset for the parsed graph, not a complete closure,
+minimum or autoload list**.
 Shared-resource recursion also reaches display/camera clock candidates; this
 does not establish that USB diagnostics must start display or camera hardware.
 
@@ -636,12 +637,25 @@ settings or string labels, not additional provider phandles; 82 instances remain
 unclassified in this bounded review. Classification is not validation of the
 hardware settings or their effects.
 
+A further review identified 60 of those 82 instances as numeric settings or
+strings using the pinned RPMh regulator, proxy-consumer, RPMh RSC and BCM-voter
+readers. One other property, `qcom,cam_crm-crmc`, is a source-confirmed
+reference from the camera clock controller to `/soc/syscon@adda000`; its
+compiled phandle matches the target in the exact applied DT. The candidate
+config has `CONFIG_MFD_SYSCON=y` and `CONFIG_REGMAP_MMIO=y`, but the reference's
+runtime consumer and probe requirements have not been established. The remaining 21
+instances are still unclassified. The previously calculated 79-module
+candidate set was based on the earlier graph and has not been recomputed for
+this additional reference; it is not proof of a complete closure. Private
+evidence is retained in `out/usb-property-evidence-20261130/report.json`.
+
 The display/camera clock paths could not safely be pruned. Both selected
 memory/GEM interconnect descriptors name seven voters. In the nonstub probe,
 `icc-rpmh.c` requests every non-disabled named voter and propagates lookup
 failure; it does not request only the HLOS voter used by a presumed USB path.
 Display/camera exclusions depend on runtime `socinfo` part state, not observed
-by this offline review. The 79-module candidate superset is therefore retained.
+by this offline review. The 79-module candidate set is therefore retained as
+the earlier graph's baseline, pending review of the additional reference.
 
 Charging is also not a passive symbol provider: the modular charging core
 initializes its registered sections, and successful VOOC probe queues
@@ -690,6 +704,15 @@ notifier also disables charger-event switching, so charging, thermal behavior,
 USB enumeration and protection remain unverified. No module was loaded;
 the experimental module is **not approved for handset use**. Evidence is
 private in guest `out/usb-wcd-module-experiment-20261130`.
+
+A diskless, networkless QEMU test with the actual candidate kernel configured a
+virtual configfs ACM gadget and verified exact binary transfers in both
+directions between gadget and host serial endpoints. It used a separately
+built `dummy_hcd` module and the candidate `cdc-acm` module; the test process
+stopped without a reported panic. This exercises the virtual gadget software
+path only: it neither configures the production diagnostic init nor verifies
+phone drivers, physical USB enumeration, charging or safety. No gadget was
+configured and no candidate modules were loaded on the handset.
 
 The retained reference vendor ramdisk was decoded locally without extracting
 symlinks or device nodes. Its 374 modules match 18,400 versioned imports
