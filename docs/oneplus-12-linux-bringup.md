@@ -336,6 +336,15 @@ or partition write was performed. Outputs are retained in guest
 evidence is retained in `oneplus-vendor-overlay-exact-20261130` and
 `oneplus-fastboot-loopback-20261130`.
 
+The signed LineageOS OTA's `abl` target was reconstructed privately and
+verified against its signed payload target hash. Its ELF32 load segment has
+high byte entropy and contains no case-insensitive ASCII `fastboot`,
+`vendor_boot`, `init_boot`, `ramdisk` or `bootimg` strings. This does not
+establish whether the segment is encrypted or compressed, whether it matches
+the currently installed bootloader, or how the handset selects ramdisks.
+No bootloader code was modified or bypassed, and no phone operation followed
+from this offline inspection.
+
 The retained LineageOS OTA and six standalone boot/recovery images were
 rehashed against the previously authenticated bundle on 2026-11-26; all
 seven matched. The connected handset's fingerprint, incremental build,
@@ -644,6 +653,43 @@ Pinned source excerpts, exact paths to shared clocks and typed-property
 evidence are in `out/usb-prerequisite-narrowing-current/report.json`.
 No candidate was removed by assumption, no autoload policy was enabled, and
 no phone operation was performed.
+
+An isolated compilation experiment removed `OPLUS_FEATURE_CHG_BASIC` only
+from the WCD connector object, using the original compiler and other original
+build flags. The partial link succeeded and no longer imports the two symbols
+exported by `oplus_chg_v2`; the unchanged production objects were rehashed.
+A hypothetical metadata graph preserving the previous resolver-only
+`phy-generic` entry changes the 79-module superset to 69 after removing that
+one charging edge. This is not a new `modprobe` result or a load order.
+
+The feature also controls the connector's charger-event handling and
+equalizer setting. The verified applied DT contains the byte value 6 for
+`qcom,wcd_usbss_equalizer1`, which that experimental build no longer reads.
+Other connector probe paths still enable regulators and write switch and
+protection registers. The experiment is not a loadable module and does not
+prove safe charging, USB operation or hardware compatibility; it must not
+be loaded on the handset. Its private object and reports remain in guest
+`out/usb-wcd-nochg-experiment-v2-20261130`. No phone or verified production
+artifact was modified.
+
+A narrower private experiment instead guards only the charging notifier
+callback, registration and removal, while retaining the charging feature and
+equalizer-property read. Its separately prepared Kbuild produced a module:
+the AArch64 vermagic and 76 remaining imported-symbol CRCs match the
+original, as do all 12 exported-symbol CRCs. Only the two charging-notifier
+imports disappeared; no new imports appeared. BTF generation was skipped
+because the isolated build had no `vmlinux`. Neither original nor experimental
+module reports a signer.
+
+An isolated `depmod` and `modprobe --show-depends` comparison used two
+530-module profiles, differing only in the connector module. For the same
+23 provider seeds, the baseline exactly reproduced the audited 79 paths;
+the experimental profile resolved 69, with ten removed and none added.
+This is a dependency observation, not a validated load order. Disabling the
+notifier also disables charger-event switching, so charging, thermal behavior,
+USB enumeration and protection remain unverified. No module was loaded;
+the experimental module is **not approved for handset use**. Evidence is
+private in guest `out/usb-wcd-module-experiment-20261130`.
 
 The retained reference vendor ramdisk was decoded locally without extracting
 symlinks or device nodes. Its 374 modules match 18,400 versioned imports
