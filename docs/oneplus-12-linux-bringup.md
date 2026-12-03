@@ -13,8 +13,8 @@ is unauthorized, so that automatic return failed; Android return was then
 verified, followed by a successful bootloader-to-Android roundtrip.
 The phone was subsequently verified in completed LineageOS boot on slot B
 with ADB UID 2000. On 2026-12-03, a later sideload-mode check succeeded, but
-return to Android after a normal reboot request was not observed; the phone's
-current screen and state are unknown.
+return to Android after a normal reboot request was not observed. The user
+subsequently reported that the sideload screen remained displayed.
 
 ### Current build validation (2026-11-15)
 
@@ -507,7 +507,9 @@ observed in `sideload` state. No package was sent. A normal `adb reboot`
 request returned exit code 0, but the original Android boot did not appear
 within 240 seconds; subsequent ADB and fastboot enumerations found no device.
 The screen was not observed, so the reboot outcome and the phone's present
-state are unknown. A local screen check is required before proceeding. No
+state could not be confirmed remotely. The user then reported the phone still
+showed the ADB sideload screen; ADB and fastboot still did not enumerate it.
+Exit sideload locally and verify return to Android before proceeding. No
 experimental phone boot, flash or sideload installation was attempted.
 
 The follow-up deliberately skipped another recovery reboot. It performed
