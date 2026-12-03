@@ -14,7 +14,8 @@ verified, followed by a successful bootloader-to-Android roundtrip.
 The phone was subsequently verified in completed LineageOS boot on slot B
 with ADB UID 2000. On 2026-12-03, a later sideload-mode check succeeded, but
 return to Android after a normal reboot request was not observed. The user
-subsequently reported that the sideload screen remained displayed.
+subsequently reported that the sideload screen remained displayed; Android
+later returned and was independently verified on the original build and slot.
 
 ### Current build validation (2026-11-15)
 
@@ -363,6 +364,28 @@ ABL reference's provenance for this device but does not establish fastboot
 boot behavior, ramdisk selection or rollback counters. No bootloader code was
 modified or bypassed.
 
+An independent [OnePlus 12 bring-up report](https://xpoweryt.github.io/waffle-linux-lab/notes.html)
+describes a CPH2581 running different firmware where a temporary header-v4
+boot did not expose its uploaded generic-ramdisk marker. Its author reports
+evidence consistent with retained `init_boot` selection and warns about
+header-v3 command-line size. This is relevant caution, not proof of behavior
+on the present CPH2583 or its matched LineageOS bootloader.
+
+The pinned candidate ARM64 source defines `COMMAND_LINE_SIZE` as 2,048 bytes.
+A read-only measurement of the currently running LineageOS `/proc/cmdline`
+reported 1,801 bytes including its output newline; `/proc/bootconfig` was
+not readable at ADB UID 2000. This count is not a measurement of the
+bootloader's v3 input or evidence that a different header will fit.
+
+An alternative under offline investigation is embedding a uniquely named
+diagnostic executable into a separately built kernel and requesting it with
+`rdinit`, so the executable need not come from an uploaded generic ramdisk.
+The pinned kernel unpacks its built-in archive before the external initramfs.
+Whether the bootloader passes that argument, whether later archives replace
+the embedded path, and whether a physical diagnostic can be observed safely
+remain unproven. This is not an approved handset payload or a replacement for
+the recovery and nonwriting gates.
+
 The retained LineageOS OTA and six standalone boot/recovery images were
 rehashed against the previously authenticated bundle on 2026-11-26; all
 seven matched. The connected handset's fingerprint, incremental build,
@@ -509,8 +532,10 @@ within 240 seconds; subsequent ADB and fastboot enumerations found no device.
 The screen was not observed, so the reboot outcome and the phone's present
 state could not be confirmed remotely. The user then reported the phone still
 showed the ADB sideload screen; ADB and fastboot still did not enumerate it.
-Exit sideload locally and verify return to Android before proceeding. No
-experimental phone boot, flash or sideload installation was attempted.
+After local recovery interaction, ADB confirmed the original LineageOS 23.2
+build booted on slot B at UID 2000. The exact return mechanism was not
+independently observed. No experimental phone boot, flash or sideload
+installation was attempted.
 
 The follow-up deliberately skipped another recovery reboot. It performed
 only `adb reboot bootloader`, allowlisted `fastboot getvar` reads, and
