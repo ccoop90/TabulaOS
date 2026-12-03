@@ -11,7 +11,10 @@ that does not establish technical readiness for experimental boots or writes.
 The authorized ordinary recovery reboot reached its screen. Recovery ADB
 is unauthorized, so that automatic return failed; Android return was then
 verified, followed by a successful bootloader-to-Android roundtrip.
-**The phone is back in completed LineageOS boot on slot B with ADB UID 2000.**
+The phone was subsequently verified in completed LineageOS boot on slot B
+with ADB UID 2000. On 2026-12-03, a later sideload-mode check succeeded, but
+return to Android after a normal reboot request was not observed; the phone's
+current screen and state are unknown.
 
 ### Current build validation (2026-11-15)
 
@@ -498,6 +501,14 @@ establish whether sideload mode can be reached. This is source-level evidence,
 not a test of the installed binary or an actual sideload. An enumerated
 `sideload` state without sending a package would test transport only, not
 reinstallation, rollback compatibility or safe firmware updates.
+
+On 2026-12-03, the user entered Apply from ADB and one connected device was
+observed in `sideload` state. No package was sent. A normal `adb reboot`
+request returned exit code 0, but the original Android boot did not appear
+within 240 seconds; subsequent ADB and fastboot enumerations found no device.
+The screen was not observed, so the reboot outcome and the phone's present
+state are unknown. A local screen check is required before proceeding. No
+experimental phone boot, flash or sideload installation was attempted.
 
 The follow-up deliberately skipped another recovery reboot. It performed
 only `adb reboot bootloader`, allowlisted `fastboot getvar` reads, and
