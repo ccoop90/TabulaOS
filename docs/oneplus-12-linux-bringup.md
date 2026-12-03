@@ -321,6 +321,14 @@ overrode the vendor `modules.load` with an exact test marker. No vendor
 modules were loaded. This verifies those specific extraction/overlay cases,
 not every archive member or a handset boot.
 
+On 2026-12-03, another diskless, networkless QEMU test combined that same
+reference vendor fragment with the actual production diagnostic generic
+ramdisk. The candidate kernel printed the expected release, storage-policy
+message and PID1 waiting message without a reported panic. This confirms
+the production init starts with those concatenated archives in this virtual
+fixture; it does not establish handset ramdisk selection, physical output
+or nonwriting behavior of every built-in driver.
+
 Separately, platform-tools fastboot 37.0.1, directed exclusively to a local
 loopback mock, sent a single boot-v4 download containing the exact candidate
 kernel and legacy-LZ4 generic ramdisk supplied to the client. The mock
@@ -340,10 +348,17 @@ The signed LineageOS OTA's `abl` target was reconstructed privately and
 verified against its signed payload target hash. Its ELF32 load segment has
 high byte entropy and contains no case-insensitive ASCII `fastboot`,
 `vendor_boot`, `init_boot`, `ramdisk` or `bootimg` strings. This does not
-establish whether the segment is encrypted or compressed, whether it matches
-the currently installed bootloader, or how the handset selects ramdisks.
-No bootloader code was modified or bypassed, and no phone operation followed
-from this offline inspection.
+establish whether the segment is encrypted or compressed or how the handset
+selects ramdisks.
+
+On 2026-12-03, a temporary-root, read-only comparison showed that the active
+`abl_b` partition's first 278,528 bytes match the authenticated OTA target
+hash. The partition is 1,048,576 bytes; its remaining bytes and the complete
+running boot chain were not compared. ADB was returned to UID 2000 and the
+same LineageOS build remained booted on slot B. This strengthens the retained
+ABL reference's provenance for this device but does not establish fastboot
+boot behavior, ramdisk selection or rollback counters. No bootloader code was
+modified or bypassed.
 
 The retained LineageOS OTA and six standalone boot/recovery images were
 rehashed against the previously authenticated bundle on 2026-11-26; all
@@ -471,6 +486,18 @@ the recovery ADB limitation. No hardware rollback counter is claimed.
 The failed run and exact authorization error are retained in
 `out/lineage-rollback-current/recovery-roundtrip.json` and
 `out/lineage-rollback-current/recovery-usb-diagnosis.json`.
+
+The retained build manifest pins LineageOS recovery revision
+`acd99f7c48e0229eaedd40aa3e2adcbabe2dc283`. Its
+[`minadbd.cpp`](https://github.com/LineageOS/android_bootable_recovery/blob/acd99f7c48e0229eaedd40aa3e2adcbabe2dc283/minadbd/minadbd.cpp)
+sets the sideload daemon's authentication requirement to false; its
+[`adb_install.cpp`](https://github.com/LineageOS/android_bootable_recovery/blob/acd99f7c48e0229eaedd40aa3e2adcbabe2dc283/install/adb_install.cpp)
+starts that daemon for the Apply from ADB path and provides a Cancel entry.
+Therefore an unauthorized ordinary recovery ADB connection does **not**
+establish whether sideload mode can be reached. This is source-level evidence,
+not a test of the installed binary or an actual sideload. An enumerated
+`sideload` state without sending a package would test transport only, not
+reinstallation, rollback compatibility or safe firmware updates.
 
 The follow-up deliberately skipped another recovery reboot. It performed
 only `adb reboot bootloader`, allowlisted `fastboot getvar` reads, and
@@ -648,6 +675,16 @@ instances are still unclassified. The previously calculated 79-module
 candidate set was based on the earlier graph and has not been recomputed for
 this additional reference; it is not proof of a complete closure. Private
 evidence is retained in `out/usb-property-evidence-20261130/report.json`.
+
+A further pinned-source review on 2026-12-03 classified 19 of those 21
+instances as numeric data or a string, leaving `qcom,msm-id` and
+`qcom,board-id` unclassified with respect to their bootloader consumer.
+The IOMMU readers can resolve a group phandle, so actual use of a specific
+node is not established. The repeater sequences feed register writes, and
+the inspected PDC and SMMU paths also perform hardware writes. Property
+typing is not proof of safe probing, charging or enumeration. The syscon
+edge still has not been incorporated into a recomputed provider graph.
+Evidence is in `out/usb-property-evidence-20261203/report.json`.
 
 The display/camera clock paths could not safely be pruned. Both selected
 memory/GEM interconnect descriptors name seven voters. In the nonstub probe,
