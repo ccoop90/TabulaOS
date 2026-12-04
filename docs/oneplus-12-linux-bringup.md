@@ -715,12 +715,12 @@ strings using the pinned RPMh regulator, proxy-consumer, RPMh RSC and BCM-voter
 readers. One other property, `qcom,cam_crm-crmc`, is a source-confirmed
 reference from the camera clock controller to `/soc/syscon@adda000`; its
 compiled phandle matches the target in the exact applied DT. The candidate
-config has `CONFIG_MFD_SYSCON=y` and `CONFIG_REGMAP_MMIO=y`, but the reference's
-runtime consumer and probe requirements have not been established. The remaining 21
-instances are still unclassified. The previously calculated 79-module
-candidate set was based on the earlier graph and has not been recomputed for
-this additional reference; it is not proof of a complete closure. Private
-evidence is retained in `out/usb-property-evidence-20261130/report.json`.
+config has `CONFIG_MFD_SYSCON=y` and `CONFIG_REGMAP_MMIO=y`; at that stage
+its runtime consumer and probe requirements had not been established. The
+remaining 21 instances were unclassified at that stage. The earlier
+79-module candidate set did not include this reference and was not proof of
+a complete closure. Private evidence is retained in
+`out/usb-property-evidence-20261130/report.json`.
 
 A further pinned-source review on 2026-12-03 classified 19 of those 21
 instances as numeric data or a string, leaving `qcom,msm-id` and
@@ -728,17 +728,30 @@ instances as numeric data or a string, leaving `qcom,msm-id` and
 The IOMMU readers can resolve a group phandle, so actual use of a specific
 node is not established. The repeater sequences feed register writes, and
 the inspected PDC and SMMU paths also perform hardware writes. Property
-typing is not proof of safe probing, charging or enumeration. The syscon
-edge still has not been incorporated into a recomputed provider graph.
+typing is not proof of safe probing, charging or enumeration.
 Evidence is in `out/usb-property-evidence-20261203/report.json`.
+
+The provider inventory was subsequently recomputed with that syscon
+reference: it adds one node and two graph entries, for 84 nodes and 208
+resource/context entries. The candidate module count remains 79, and the
+new syscon node introduces no additional unparsed vendor properties in this
+review. The candidate config has syscon and MMIO regmap support built in;
+that does not establish a successful or safe probe.
+
+Pinned source shows that a camera clock's rate-determination path can form
+`qcom,cam_crm-crmc`, look up the syscon when the property exists, and read
+CRMC frequency-table registers. The camera-clock probe also has a separate
+register update. Whether these paths execute on the handset remains unknown.
+This graph is not a load order or a nonwriting policy. The comparison and
+source evidence are in `out/usb-provider-syscon-20261203`.
 
 The display/camera clock paths could not safely be pruned. Both selected
 memory/GEM interconnect descriptors name seven voters. In the nonstub probe,
 `icc-rpmh.c` requests every non-disabled named voter and propagates lookup
 failure; it does not request only the HLOS voter used by a presumed USB path.
 Display/camera exclusions depend on runtime `socinfo` part state, not observed
-by this offline review. The 79-module candidate set is therefore retained as
-the earlier graph's baseline, pending review of the additional reference.
+by this offline review. The recomputed 79-module candidate set is therefore
+retained as a conservative inventory, not an approved load list.
 
 Charging is also not a passive symbol provider: the modular charging core
 initializes its registered sections, and successful VOOC probe queues
