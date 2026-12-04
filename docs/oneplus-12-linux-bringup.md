@@ -184,6 +184,24 @@ firmware activation, physical USB, full rootfs startup or recovery readiness.
 | Whole-kernel storage behavior | Init does not mount or operate on block devices, but this is not proof that every builtin kernel/driver path is nonwriting |
 | Recovery/authorization | Matching official LineageOS artifacts, current build/slot, all twelve A/B capacities and six active-slot image prefixes verify. Recovery UI and subsequent Android return are confirmed; recovery ADB remains unauthorized. Direct bootloader checks confirm unlocked, non-userspace fastboot on slot B; all twelve capacities match and Android returns successfully at UID 2000. Actual reinstall/rollback counters remain unverified. User granted phone permissions; OEM recovery is separate and experimental-boot technical gates remain |
 
+#### UART route review (2026-12-03)
+
+The verified applied DT identifies an enabled GENI debug UART at
+`/soc/qcom,qupv3_2_geni_se@8c0000/qcom,qup_uart@89c000`, aliased as
+`serial0`. Its active pinctrl labels designate SoC `gpio30` as TX and
+`gpio31` as RX. The DT `stdout-path` specifies 115200n8. The candidate
+config builds the GENI serial and console drivers in, and pinned source
+maps the console's `serial` alias to the `ttyMSM` driver.
+
+On the existing booted LineageOS, read-only sysfs metadata independently
+shows `ttyMSM0` associated with the same controller address; its device
+node is root-owned. The serial device was not opened. These SoC labels do
+not identify accessible motherboard pads, USB-C routing or electrical
+levels, and `stdout-path` does not prove effective handset console
+arguments. Physical access and output remain unverified; do not connect
+an adapter based on these labels. Evidence is retained privately in
+`out/uart-tree-review-20261203` and a host-side metadata report.
+
 #### RAM-backed diagnostic assessment (2026-11-16 UTC)
 
 The actual candidate configuration enables builtin pstore, console, pmsg and
