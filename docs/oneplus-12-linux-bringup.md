@@ -412,6 +412,23 @@ handset ramdisk selection, command-line delivery or physical observability.
 The experimental image is not an approved handset payload or a replacement
 for the recovery and nonwriting gates.
 
+Another offline-only possibility is a proof marker read after normal Android
+startup. The authenticated reference `init_boot` contains a generic ramdisk
+with `system/etc/ramdisk/build.prop` and a first-stage `init` whose binary
+contains strings naming that file and `/second_stage_resources`. Separately,
+public [LineageOS system/core source](https://github.com/LineageOS/android_system_core/tree/eb2de7321317226bbc1951382b3171fa59bb4d1d/init)
+copies that ramdisk property file to a tmpfs second-stage resource, then
+loads it before partition property files. Later values can override earlier
+ones. This source revision has not been established as the source of the
+retained handset build, and matching binary strings do not prove its control
+flow.
+
+No marker was added and no Android handoff or property readback was tested.
+Even successful readback would not explain a failed boot; normal Android
+startup also accesses persistent storage. This idea is not a physical
+observability channel or permission to bypass the existing handset gates.
+Private inspection evidence is in `out/lineage-init-handoff-review-20261203`.
+
 The retained LineageOS OTA and six standalone boot/recovery images were
 rehashed against the previously authenticated bundle on 2026-11-26; all
 seven matched. The connected handset's fingerprint, incremental build,
