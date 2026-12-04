@@ -383,8 +383,16 @@ diagnostic executable into a separately built kernel and requesting it with
 The pinned kernel unpacks its built-in archive before the external initramfs.
 Whether the bootloader passes that argument, whether later archives replace
 the embedded path, and whether a physical diagnostic can be observed safely
-remain unproven. This is not an approved handset payload or a replacement for
-the recovery and nonwriting gates.
+remain unproven. A separate experimental kernel with a built-in probe was
+tested in diskless, networkless QEMU with the reference vendor and production
+diagnostic generic ramdisks. With `rdinit=/tabulaos_probe`, the probe marker
+appeared before the production diagnostic report and waiting loop. A control
+using `rdinit=/init` reached the waiting loop without the probe marker. Both
+QEMU processes stopped without a recorded panic. This tests that particular
+archive combination and virtual entry path only; it does not establish
+handset ramdisk selection, command-line delivery or physical observability.
+The experimental image is not an approved handset payload or a replacement
+for the recovery and nonwriting gates.
 
 The retained LineageOS OTA and six standalone boot/recovery images were
 rehashed against the previously authenticated bundle on 2026-11-26; all
