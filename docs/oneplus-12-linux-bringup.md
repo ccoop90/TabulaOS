@@ -1226,7 +1226,7 @@ The interrupted compiler retained 1,465 completed targets and resumed with
 the build VM was restarted with 32 GiB RAM and 12 virtual CPUs:
 
 ```powershell
-& C:\Users\<user>\mobile-os-qemu\Start-Mobile-OS.ps1 -Headless -Memory 32768 -Cpus 12
+& C:\Users\XERXES\mobile-os-qemu\Start-Mobile-OS.ps1 -Headless -Memory 32768 -Cpus 12
 ```
 
 The compiler completed with `--jobs 8`; the diagnostic kernel started with
@@ -2154,7 +2154,7 @@ a narrower portrait framebuffer triggered a firmware console assertion.
 The resolution approximates a phone's aspect ratio, not the physical
 OnePlus panel or its density.
 
-SSH is `tester@127.0.0.1` on port **2223**, password **<legacy-test-password>**. The first
+SSH is `tester@127.0.0.1` on port **2223**, password **tester**. The first
 boot installs graphical/native-app dependencies and Rust through cloud-init;
 ARM CPU emulation makes this slow. The
 cloud-init seed HTTP server binds to loopback port **8001**. This ARM64 VM is
@@ -2263,7 +2263,7 @@ For example, from Windows PowerShell, copy a local document into the guest:
 scp -P 2223 .\example.txt tester@127.0.0.1:Documents/
 ```
 
-The legacy test password is omitted from this source snapshot. The file then has guest path
+The test password is `tester`. The file then has guest path
 `/home/tester/Documents/example.txt`; Refresh discovers it without importing
 another copy. Use the guest's Thunar file manager for directory operations
 outside the shell library. The cloud-init dependency list includes Thunar;
@@ -2480,6 +2480,35 @@ Do not infer that Android's A/B OTA protocol automatically supports a Debian
 rootfs. Native partition layout, slot activation, boot-success marking, and
 fallback still need implementation and validation. Never distribute a generic
 flashing script or firmware downgrade as a userspace update.
+
+#### Dual-boot storage and activation design (2026-12-05)
+
+The preferred deployment is dual boot, preserving LineageOS as the primary
+recovery target. Read-only phone topology shows separate A/B Android boot,
+`init_boot`, `vendor_boot`, recovery and logical-dynamic-super partitions.
+It does not show a spare physical partition for a TabulaOS root filesystem.
+The shared `userdata` volume is mounted over a 456 GiB dynamic volume; direct
+use or repartitioning of it was not attempted.
+
+The safe candidate design is:
+
+1. keep the current Android slot and all seven retained boot/recovery artifacts
+   unchanged;
+2. qualify a separate TabulaOS boot image set for the inactive slot only;
+3. store TabulaOS in a dedicated image or logical volume backed by a
+   deliberately reserved region, never by arbitrary writes through Android
+   userdata;
+4. implement an explicit boot chooser without weakening AVB or changing
+   firmware verification policy;
+5. require ADB/USB or UART proof, recovery-image health and A/B slot rollback
+   before activating it;
+6. preserve Android access to the shared userdata volume until a dedicated
+   filesystem and encryption boundary are qualified.
+
+No dual-boot partition was resized, no slot was changed and no Android or
+TabulaOS image was written. This design reduces replacement risk but does not
+yet provide a verified boot menu or a partition layout that the bootloader
+accepts.
 
 ### Verified native boot-stack baseline (2026-10-31)
 
