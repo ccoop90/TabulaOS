@@ -1,0 +1,14 @@
+@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained.css");
+
+headerbar {
+    background-image: none;
+    background-color: #f2f2f2;
+    color: #202020;
+    border-bottom: 1px solid #666666;
+    box-shadow: none;
+}
+
+headerbar:backdrop {
+    background-color: #f2f2f2;
+    color: #202020;
+}

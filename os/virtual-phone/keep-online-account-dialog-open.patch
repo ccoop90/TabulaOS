@@ -1,0 +1,14 @@
+Description: Keep Ubuntu's Online Accounts application alive during asynchronous account creation
+ The downstream quit-after-add change predates the asynchronous provider API.
+ It now quits before the provider dialog can be used. Retain the upstream
+ application lifetime so cancellation and completion are handled by the provider.
+--- a/panels/online-accounts/cc-online-accounts-panel.c
++++ b/panels/online-accounts/cc-online-accounts-panel.c
+@@ -514,7 +514,6 @@
+           else if (g_strcmp0 (first_arg, "add") == 0)
+             {
+               command_add (CC_ONLINE_ACCOUNTS_PANEL (object), parameters);
+-              g_application_quit (g_application_get_default ());
+             }
+           else if (first_arg != NULL)
+             {

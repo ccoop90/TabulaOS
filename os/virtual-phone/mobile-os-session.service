@@ -1,0 +1,25 @@
+[Unit]
+Description=Mobile OS graphical system session
+After=systemd-user-sessions.service
+Conflicts=getty@tty1.service display-manager.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+User=mobile
+PAMName=login
+Environment=HOME=/home/mobile
+Environment=XDG_SESSION_TYPE=x11
+WorkingDirectory=/home/mobile
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+ExecStart=/usr/bin/xinit /usr/local/lib/mobile-os-shell/mobile-os-session.sh -- :0 vt1 -keeptty -nolisten tcp -s 0 -dpms
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical.target

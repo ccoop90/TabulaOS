@@ -1,0 +1,399 @@
+{
+	"version": "2.0.0",
+	"presentation": {
+		"reveal": "never",
+		"focus": false,
+		"panel": "dedicated",
+		"close": false
+	},
+	"tasks": [
+		{
+			"label": "ARM64 build progress (live logs)",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-o",
+				"BatchMode=yes",
+				"-o",
+				"ConnectTimeout=15",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"tail -n 12 -F /home/mobile/oneplus12-build/toolchains/llvm-native-build/stage-1.log /home/mobile/oneplus12-build/out/waffle-diagnostic/build.log"
+			],
+			"isBackground": true,
+			"presentation": {
+				"reveal": "never",
+				"focus": false,
+				"panel": "dedicated",
+				"close": false
+			},
+			"problemMatcher": []
+		},
+		{
+			"label": "ARM64 mobile-app QA and dependency inspection",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-o",
+				"BatchMode=yes",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"uname -m; ls -d /home/mobile/mobile_os_shell /home/mobile/.cache/mobile-os-build/source/target /home/mobile/.cargo/bin/cargo; apt-get -s --no-install-recommends install geary epiphany-browser gnome-online-accounts gnome-control-center | head -n 28"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Sync mobile Linux app changes to ARM64",
+			"type": "shell",
+			"command": "powershell",
+			"args": [
+				"-NoProfile",
+				"-Command",
+				"$ErrorActionPreference='Stop'; $key='C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519'; $known='UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts'; scp -i $key -o $known -P 2224 scripts\\native-app-host.py scripts\\native-app-open.py scripts\\test-native-app-host.py scripts\\test-app-handoff.py scripts\\test-install-runtime.py mobile@127.0.0.1:/home/mobile/.cache/mobile-os-build/source/scripts/; if ($LASTEXITCODE -ne 0) { throw 'Script transfer failed' }; scp -i $key -o $known -P 2224 src\\main.rs src\\native_apps.rs mobile@127.0.0.1:/home/mobile/.cache/mobile-os-build/source/src/; if ($LASTEXITCODE -ne 0) { throw 'Rust transfer failed' }; scp -i $key -o $known -P 2224 os\\oneplus12\\install-runtime.sh os\\oneplus12\\mobile-os-open.desktop os\\oneplus12\\mobileos-mimeapps.list mobile@127.0.0.1:/home/mobile/.cache/mobile-os-build/source/os/oneplus12/; if ($LASTEXITCODE -ne 0) { throw 'Runtime asset transfer failed' }; ssh -i $key -o $known -p 2224 mobile@127.0.0.1 'command -v cargo; command -v rustfmt; ls /usr/bin/xwd /usr/bin/convert; printenv DISPLAY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR; ps -eo pid,args | grep mobile-os-shell'"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Run native ARM64 mobile-app QA",
+			"type": "shell",
+			"command": "powershell",
+			"args": [
+				"-NoProfile",
+				"-File",
+				"C:\\Users\\XERXES\\mobile_os_shell\\scripts\\qa-mobile-apps.ps1"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Build and test mobile app routing on ARM64",
+			"type": "shell",
+			"command": "powershell",
+			"args": [
+				"-NoProfile",
+				"-File",
+				"C:\\Users\\XERXES\\mobile_os_shell\\scripts\\qa-mobile-apps.ps1",
+				"-BuildShell"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		},
+		{
+			"label": "Stage native mobile clients for ARM64 QA",
+			"type": "shell",
+			"command": "powershell",
+			"args": [
+				"-NoProfile",
+				"-File",
+				"C:\\Users\\XERXES\\mobile_os_shell\\scripts\\qa-mobile-apps.ps1",
+				"-StageClients"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		},
+		{
+			"label": "Copy adaptive handoff GUI QA to ARM64",
+			"type": "shell",
+			"command": "scp",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-P",
+				"2224",
+				"C:\\Users\\XERXES\\.copilot\\session-state\\f9219142-99db-41b4-a362-8395741ff04c\\files\\qa-adaptive-handoff.py",
+				"mobile@127.0.0.1:/home/mobile/.cache/mobile-app-qa/qa-adaptive-handoff.py"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Observe adaptive mail browser handoff in ARM64 GUI",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-o",
+				"BatchMode=yes",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"dbus-run-session -- python3 /home/mobile/.cache/mobile-app-qa/qa-adaptive-handoff.py"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		},
+		{
+			"label": "Read native adaptive client GUI diagnostics",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"tail -n 20 /home/mobile/.cache/mobile-app-qa/handoff-host.log"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Close only adaptive QA fixture windows",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"python3 /home/mobile/.cache/mobile-app-qa/qa-adaptive-handoff.py --cleanup"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Inspect ARM64 native client window ownership",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"env DISPLAY=:0 wmctrl -lpG"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Read ARM64 build and handoff state",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-o",
+				"BatchMode=yes",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"ps -p 703,20987,22868,22888 -o pid,ppid,stat,etime,args; tail -n 3 /home/mobile/oneplus12-build/toolchains/llvm-native-build/stage-1.log; test ! -f /home/mobile/.cache/mobile-app-qa/handoff-result.json || cat /home/mobile/.cache/mobile-app-qa/handoff-result.json; env DISPLAY=:0 wmctrl -lpG"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Collect ARM64 adaptive handoff screenshots",
+			"type": "shell",
+			"command": "scp",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-P",
+				"2224",
+				"mobile@127.0.0.1:/home/mobile/.cache/mobile-app-qa/geary-phone.png",
+				"mobile@127.0.0.1:/home/mobile/.cache/mobile-app-qa/web-phone.png",
+				"mobile@127.0.0.1:/home/mobile/.cache/mobile-app-qa/handoff-result.json",
+				"C:\\Users\\XERXES\\.copilot\\session-state\\f9219142-99db-41b4-a362-8395741ff04c\\files\\"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Check safe ARM64 package QA environment",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"command -v bwrap; bwrap --ro-bind / / --unshare-user --uid 1000 --gid 1000 /usr/bin/id; ps -p 703,20987 -o pid,etime,args; find /home/mobile/.cache/mobile-app-qa/sysroot -name WebKitNetworkProcess -o -name WebKitWebProcess"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Inspect exact ARM build processes for safe maintenance",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"ps -eo pid,ppid,stat,args --forest | grep -E 'ninja|cmake|cargo|rustc|build-native-clang|native-app-host|geary|epiphany' | head -n 30; df -h /; free -h"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Inspect compiler queue before VM maintenance",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"pgrep -a timeout; pgrep -a tail; pgrep -a -P 4370; ps -p 20987 -o pid,etime; tail -n 3 /home/mobile/oneplus12-build/toolchains/llvm-native-build/stage-1.log"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Pause resumable ARM builds and close credential-free QA",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"cp /home/mobile/oneplus12-build/toolchains/llvm-native-build/stage-1.log /home/mobile/oneplus12-build/toolchains/llvm-native-build/pre-app-maintenance.log; kill -INT 4370 20987; python3 /home/mobile/.cache/mobile-app-qa/qa-adaptive-handoff.py --cleanup; sleep 5; ps -p 703,4370,20987,23743 -o pid,stat,args; sync"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "ARM64 sole VM native-client maintenance",
+			"type": "shell",
+			"command": "C:\\Program Files\\qemu\\qemu-system-aarch64.exe",
+			"args": [
+				"-name",
+				"Mobile OS ARM64 package maintenance",
+				"-machine",
+				"virt",
+				"-accel",
+				"tcg,thread=multi",
+				"-cpu",
+				"max",
+				"-m",
+				"6144",
+				"-smp",
+				"4",
+				"-kernel",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\kernel.gz",
+				"-initrd",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\initrd.img",
+				"-append",
+				"root=/dev/vda rw rootwait console=ttyAMA0 net.ifnames=0 init=/bin/bash",
+				"-drive",
+				"file=C:\\Users\\XERXES\\mobile-os-qemu\\mobile-os.qcow2,if=virtio,format=qcow2",
+				"-netdev",
+				"user,id=n0",
+				"-device",
+				"virtio-net-pci,netdev=n0",
+				"-display",
+				"none",
+				"-serial",
+				"tcp:127.0.0.1:4455,server=on,wait=off",
+				"-monitor",
+				"tcp:127.0.0.1:4444,server=on,wait=off"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		},
+		{
+			"label": "Install native clients with visible ARM64 serial progress",
+			"type": "shell",
+			"command": "powershell",
+			"args": [
+				"-NoProfile",
+				"-File",
+				"C:\\Users\\XERXES\\.copilot\\session-state\\f9219142-99db-41b4-a362-8395741ff04c\\files\\vm-serial-execute.ps1",
+				"-ScriptPath",
+				"C:\\Users\\XERXES\\.copilot\\session-state\\f9219142-99db-41b4-a362-8395741ff04c\\files\\install-native-clients-maintenance.sh"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		},
+		{
+			"label": "Boot updated sole ARM64 Mobile OS VM",
+			"type": "shell",
+			"command": "powershell",
+			"args": [
+				"-NoProfile",
+				"-File",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\Start-Mobile-OS.ps1"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		},
+		{
+			"label": "Verify fullscreen mobile session after client deployment",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"ps -C mobile-os-shell,Xorg,xinit,onboard -o pid,args; systemctl --failed --no-pager; ls /tmp/.X11-unix; tail -n 15 /home/mobile/.local/share/xorg/Xorg.0.log"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Build current ARM64 mobile shell for deployment QA",
+			"type": "shell",
+			"command": "ssh",
+			"args": [
+				"-i",
+				"C:\\Users\\XERXES\\mobile-os-qemu\\id_ed25519",
+				"-o",
+				"UserKnownHostsFile=C:\\Users\\XERXES\\mobile-os-qemu\\known_hosts",
+				"-p",
+				"2224",
+				"mobile@127.0.0.1",
+				"cd /home/mobile/.cache/mobile-os-build/source; env PATH=/home/mobile/.cache/mobile-os-build/rustup/toolchains/stable-aarch64-unknown-linux-gnu/bin:/usr/bin:/bin CARGO_HOME=/home/mobile/.cache/mobile-os-build/cargo RUSTUP_HOME=/home/mobile/.cache/mobile-os-build/rustup MAKEPAD_PACKAGE_DIR=/usr/local/lib/mobile-os-shell/assets cargo build --offline --bin mobile-os-shell -j2"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		}
+	]
+}

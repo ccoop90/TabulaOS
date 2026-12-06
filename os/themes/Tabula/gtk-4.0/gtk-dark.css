@@ -1,0 +1,14 @@
+@import url("resource:///org/gtk/libgtk/theme/Default/gtk-dark.css");
+
+headerbar {
+    background-image: none;
+    background-color: #3d3d3d;
+    color: #ffffff;
+    border-bottom: 1px solid #999999;
+    box-shadow: none;
+}
+
+headerbar:backdrop {
+    background-color: #3d3d3d;
+    color: #ffffff;
+}

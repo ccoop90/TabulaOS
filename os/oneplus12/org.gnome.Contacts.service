@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.gnome.Contacts
+Exec=/usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/native-app-open.py --service org.gnome.Contacts

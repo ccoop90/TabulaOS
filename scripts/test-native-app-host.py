@@ -1,0 +1,361 @@
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import subprocess
+import ctypes
+from unittest.mock import Mock
+
+spec = importlib.util.spec_from_file_location("native_host", Path(__file__).with_name("native-app-host.py"))
+host = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+
+class NativeAppHostTests(unittest.TestCase):
+    def test_scoped_theme_preserves_light_dark_and_existing_data_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for version in ("gtk-3.0", "gtk-4.0"):
+                theme = root / "themes" / "Tabula" / version
+                theme.mkdir(parents=True)
+                for filename in ("gtk.css", "gtk-dark.css"):
+                    (theme / filename).touch()
+            for source, expected in (("Adwaita", "Tabula"), ("Adwaita:dark", "Tabula:dark")):
+                environment = {"GTK_THEME": source, "XDG_DATA_DIRS": "/custom/share:/usr/share"}
+                host.configure_gtk_theme(environment, [root])
+                self.assertEqual(environment["GTK_THEME"], expected)
+                self.assertEqual(environment["XDG_DATA_DIRS"],
+                                 f"{root}:/custom/share:/usr/share")
+            environment = {"GTK_THEME": "Other"}
+            host.configure_gtk_theme(environment, [root])
+            self.assertEqual(environment, {"GTK_THEME": "Other"})
+
+    def test_missing_theme_assets_keep_adwaita_and_report_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            environment = {"GTK_THEME": "Adwaita:dark"}
+            with patch("sys.stderr") as stderr:
+                host.configure_gtk_theme(environment, [Path(directory)])
+            self.assertEqual(environment, {"GTK_THEME": "Adwaita:dark"})
+            self.assertIn("theme assets are missing", "".join(
+                call.args[0] for call in stderr.write.call_args_list))
+
+    def test_native_pointer_subscription_observes_releases_during_gtk_grabs(self):
+        x = host.XConnection.__new__(host.XConnection)
+        x.display = ctypes.c_void_p(1)
+        def call(name, *args):
+            if name == "XQueryExtension":
+                ctypes.cast(args[1], ctypes.POINTER(ctypes.c_int)).contents.value = 131
+            return 1
+        x.call = Mock(side_effect=call)
+        xi = Mock()
+        def query_version(display, major, minor):
+            self.assertEqual(ctypes.cast(major, ctypes.POINTER(ctypes.c_int)).contents.value, 2)
+            self.assertEqual(ctypes.cast(minor, ctypes.POINTER(ctypes.c_int)).contents.value, 1)
+            return 0
+        def select_events(display, root, mask_pointer, count):
+            mask = ctypes.cast(mask_pointer, ctypes.POINTER(host.InputEventMask)).contents
+            self.assertEqual(mask.deviceid, 1)
+            self.assertEqual(list(mask.mask[:mask.mask_len]), [0, 0, 1])
+            return 0
+        xi.XIQueryVersion.side_effect = query_version
+        xi.XISelectEvents.side_effect = select_events
+        with patch.object(host.C, "CDLL", return_value=xi):
+            x.watch_pointer()
+        self.assertEqual(x.pointer_opcode, 131)
+        xi.XISelectEvents.assert_called_once()
+
+    def test_native_pointer_selection_uses_left_release_and_frees_event_data(self):
+        x = host.XConnection.__new__(host.XConnection)
+        x.pointer_opcode, x.root = 131, 1
+        raw = host.RawPointerEvent()
+        raw.detail = 1
+        def call(name, *args):
+            if name == "XNextEvent":
+                event = ctypes.cast(args[0], ctypes.POINTER(host.XEvent)).contents
+                event.cookie.type, event.cookie.extension, event.cookie.evtype = 35, 131, 16
+            elif name == "XGetEventData":
+                cookie = ctypes.cast(args[0], ctypes.POINTER(host.EventCookie)).contents
+                cookie.data = ctypes.addressof(raw)
+                return 1
+            elif name == "XQueryPointer":
+                ctypes.cast(args[3], ctypes.POINTER(ctypes.c_int)).contents.value = 300
+                ctypes.cast(args[4], ctypes.POINTER(ctypes.c_int)).contents.value = 105
+                return 1
+        x.call = Mock(side_effect=call)
+        def selections():
+            pending = iter([1, 0])
+            x.call.side_effect = lambda name, *args: next(pending) if name == "XPending" else call(name, *args)
+            return x.pointer_selections()
+        self.assertEqual(selections(), [(300, 105)])
+        self.assertIn("XFreeEventData", [c.args[0] for c in x.call.call_args_list])
+        x.call.reset_mock()
+        raw.detail = 3
+        self.assertEqual(selections(), [])
+        self.assertNotIn("XQueryPointer", [c.args[0] for c in x.call.call_args_list])
+        self.assertIn("XFreeEventData", [c.args[0] for c in x.call.call_args_list])
+
+    def test_pointer_event_dispatch_is_bounded(self):
+        x = host.XConnection.__new__(host.XConnection)
+        x.pointer_opcode = 131
+        x.call = Mock(return_value=1)
+        self.assertEqual(x.pointer_selections(), [])
+        self.assertEqual(sum(c.args[0] == "XNextEvent" for c in x.call.call_args_list), 64)
+
+    def test_contained_apps_do_not_inherit_session_ambient_capabilities(self):
+        libc = Mock()
+        libc.prctl.return_value = 0
+        host.clear_ambient_capabilities(libc)
+        libc.prctl.assert_called_once_with(47, 4, 0, 0, 0)
+        libc.prctl.return_value = -1
+        self.assertRaises(OSError, host.clear_ambient_capabilities, libc)
+        if os.name == "posix":
+            script = ("import importlib.util,sys;s=importlib.util.spec_from_file_location('h',sys.argv[1]);"
+                      "h=importlib.util.module_from_spec(s);s.loader.exec_module(h);"
+                      "h.clear_ambient_capabilities();"
+                      "print([l for l in open('/proc/self/status') if l.startswith('CapAmb')][0].split()[1])")
+            result = subprocess.run(["python3", "-c", script, str(Path(__file__).with_name("native-app-host.py"))],
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(int(result.stdout.strip(), 16), 0)
+
+    def test_accessibility_dispatch_does_not_starve_window_containment(self):
+        context = Mock()
+        context.pending.return_value = True
+        host.dispatch_accessibility(context)
+        self.assertEqual(context.iteration.call_count, 16)
+        context.reset_mock()
+        context.pending.side_effect = [True, False]
+        host.dispatch_accessibility(context)
+        context.iteration.assert_called_once_with(False)
+
+    def test_pointer_hit_testing_finds_an_editor_without_a_focus_event(self):
+        window, panel, editor = Mock(), Mock(), Mock()
+        for node in (window, panel):
+            node.get_state_set.return_value.contains.return_value = False
+        editor.get_state_set.return_value.contains.return_value = True
+        window.get_component_iface.return_value.get_accessible_at_point.return_value = panel
+        panel.get_component_iface.return_value.get_accessible_at_point.return_value = editor
+        editor.get_component_iface.return_value.get_extents.return_value = Mock(
+            x=146, y=89, width=272, height=32)
+        self.assertIs(host.editable_at_point(window, 290, 105), editor)
+        self.assertIsNone(host.editable_at_point(window, 290, 200))
+
+    def test_pointer_hit_testing_stops_at_noneditable_leaves(self):
+        node = Mock()
+        node.get_state_set.return_value.contains.return_value = False
+        node.get_component_iface.return_value.get_accessible_at_point.return_value = node
+        self.assertIsNone(host.editable_at_point(node, 10, 20))
+        node.get_component_iface.return_value = None
+        self.assertIsNone(host.editable_at_point(node, 10, 20))
+
+    def test_native_reselection_is_limited_to_the_focused_editable_rectangle(self):
+        editor = Mock()
+        editor.get_component_iface.return_value.get_extents.return_value = Mock(
+            x=10, y=20, width=100, height=30)
+        self.assertTrue(host.editable_contains_point(editor, 10, 20))
+        self.assertTrue(host.editable_contains_point(editor, 109, 49))
+        self.assertFalse(host.editable_contains_point(editor, 110, 49))
+        self.assertFalse(host.editable_contains_point(editor, 10, 700))
+        editor.get_component_iface.return_value.get_extents.return_value.width = 0
+        self.assertFalse(host.editable_contains_point(editor, 10, 20))
+        editor.get_component_iface.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "accessibility bounds"):
+            host.editable_contains_point(editor, 10, 20)
+
+    def test_native_reveal_leaves_visible_focused_field_unchanged(self):
+        editor = Mock()
+        component = editor.get_component_iface.return_value
+        component.get_extents.return_value = Mock(y=100, height=40)
+        host.reveal_editor(editor, 200, 80)
+        component.scroll_to.assert_not_called()
+
+    def test_native_reveal_uses_nearest_vertical_scrollbar_for_clipped_field(self):
+        editor, pane, bar = Mock(), Mock(), Mock()
+        component = editor.get_component_iface.return_value
+        component.get_extents.return_value = Mock(y=-(2 ** 31), height=40)
+        component.scroll_to.return_value = False
+        editor.get_parent.return_value = pane
+        pane.get_role.return_value = host.Atspi.Role.SCROLL_PANE
+        pane.get_child_count.return_value = 1
+        pane.get_child_at_index.return_value = bar
+        bar.get_role.return_value = host.Atspi.Role.SCROLL_BAR
+        bar.get_state_set.return_value.contains.return_value = True
+        with patch.object(host.Atspi.Value, "get_current_value", return_value=140), \
+             patch.object(host.Atspi.Value, "get_maximum_value", return_value=490), \
+             patch.object(host.Atspi.Value, "set_current_value", return_value=True) as set_value:
+            host.reveal_editor(editor, 350, 350)
+        set_value.assert_called_once_with(bar.get_value_iface.return_value, 490)
+
+    def test_native_reveal_reports_unsupported_scrolling(self):
+        editor = Mock()
+        component = editor.get_component_iface.return_value
+        component.get_extents.return_value = Mock(y=500, height=40)
+        component.scroll_to.return_value = False
+        editor.get_parent.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "cannot scroll"):
+            host.reveal_editor(editor, 350, 190)
+
+    def test_literal_path_and_separate_office_profile(self):
+        path = Path("/tmp/-notes ; $(touch injected).docx")
+        command = host.command_for("office", path, Path("/tmp/private profile"))
+        self.assertEqual(command[-1], str(path))
+        self.assertIn("-env:UserInstallation=file:///tmp/private%20profile", command)
+
+    def test_routing_never_uses_a_shell(self):
+        for kind in host.APP_NAMES:
+            command = host.command_for(kind, Path("/tmp/file"), Path("/tmp/profile"))
+            self.assertIsInstance(command, list)
+            self.assertEqual(command[-1], "/tmp/file")
+        self.assertRaises(ValueError, host.command_for, "unknown", Path("/tmp/file"), Path("/tmp/profile"))
+
+    def test_windowless_resident_apps_are_stopped_after_grace(self):
+        self.assertIsNone(host.windowless_action(None, 100.0))
+        self.assertIsNone(host.windowless_action(100.0, 104.9))
+        self.assertEqual(host.windowless_action(100.0, 105.0), "term")
+        self.assertEqual(host.windowless_action(100.0, 110.0), "kill")
+
+    def test_client_apps_use_private_profiles_and_no_shell(self):
+        profile = Path("/tmp/private profile")
+        self.assertEqual(host.client_command_for("email", profile),
+            ["geary"])
+        self.assertEqual(host.client_command_for("browser", profile), ["epiphany"])
+        for kind in host.CLIENT_APPS:
+            command = host.client_command_for(kind, profile)
+            self.assertIsInstance(command, list)
+            self.assertIn(command[0], host.required_executables(command))
+            if command[0] == "dbus-run-session":
+                self.assertIn(command[2], host.required_executables(command))
+        self.assertTrue(set(host.CLIENT_APPS).isdisjoint(host.APP_NAMES))
+        self.assertRaises(ValueError, host.client_command_for, "unknown", profile)
+
+    def test_replacement_apps_are_launched_directly(self):
+        for kind, executable in (("calendar", "gnome-calendar"),
+                                 ("clock", "gnome-clocks"),
+                                 ("weather", "gnome-weather"),
+                                 ("settings", "gnome-control-center")):
+            with self.subTest(kind=kind):
+                self.assertEqual(host.client_command_for(kind, Path("/tmp/profile")), [executable])
+
+    def test_mobile_clients_and_online_accounts_do_not_launch_legacy_clients(self):
+        self.assertEqual(host.client_command_for("online-accounts", Path("/tmp/profile")),
+                         ["gnome-control-center", "online-accounts"])
+        commands = [host.client_command_for(kind, Path("/tmp/profile"))
+                    for kind in host.CLIENT_APPS]
+        self.assertFalse(any("thunderbird" in command or "firefox-esr" in command
+                             for command in commands))
+
+    def test_process_ownership_limits_captured_windows(self):
+        self.assertTrue(host.belongs_to(os.getpid(), os.getpid()))
+        self.assertFalse(host.belongs_to(os.getpid(), 99999999))
+        self.assertFalse(host.belongs_to(99999999, os.getpid()))
+
+    def test_service_dialog_must_be_transient_for_a_captured_same_user_window(self):
+        x = Mock()
+        owners = {"0x123": 10}
+        x.transient_for.return_value = 0x123
+        self.assertEqual(host.transient_owner(x, "0x456", os.getpid(), owners), 10)
+        x.transient_for.return_value = 0x999
+        self.assertIsNone(host.transient_owner(x, "0x456", os.getpid(), owners))
+        x.transient_for.return_value = 0x123
+        self.assertIsNone(host.transient_owner(x, "0x456", 99999999, owners))
+        with patch.object(host.os, "getuid", return_value=-1):
+            self.assertIsNone(host.transient_owner(x, "0x456", os.getpid(), owners))
+
+    def test_reparented_reader_remains_owned_by_launch_session(self):
+        with patch.object(host, "belongs_to", return_value=False), patch.object(host.os, "getsid", return_value=123):
+            self.assertTrue(host.owns_process(456, 123))
+            self.assertFalse(host.owns_process(456, 999))
+        with patch.object(host, "belongs_to", return_value=False), patch.object(host.os, "getsid", side_effect=ProcessLookupError):
+            self.assertFalse(host.owns_process(456, 123))
+
+    def test_launcher_exit_keeps_child_session_trackable(self):
+        host.become_subreaper()
+        launcher = subprocess.Popen(["/bin/sh", "-c", "sleep 1 &"], start_new_session=True)
+        launcher.wait(timeout=5)
+        self.assertTrue(host.session_processes(launcher.pid))
+        import time
+        deadline = time.monotonic() + 5
+        while host.session_processes(launcher.pid) and time.monotonic() < deadline:
+            host.reap_session(launcher.pid)
+            time.sleep(0.05)
+        self.assertFalse(host.session_processes(launcher.pid))
+
+    def test_valid_and_invalid_viewport_geometry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "surface"
+            path.write_text("28,162,470,510")
+            self.assertEqual(host.geometry_from(path), (28, 162, 470, 510))
+            for value in ["1,2", "1,2,0,500", "1,2,500,-1", "invalid"]:
+                path.write_text(value)
+                self.assertRaises(ValueError, host.geometry_from, path)
+
+    def test_app_fills_only_mobile_os_surface(self):
+        x = Mock()
+        with patch.object(host, "checked") as run, patch.object(host, "wait_for_withdrawal") as withdraw:
+            self.assertEqual(host.contain_window(x, "0x123", 999, (0, 0, 430, 868)), 0x123)
+            withdraw.assert_called_once_with(x, "0x123")
+            x.call.assert_any_call("XReparentWindow", 0x123, 999, 0, 0)
+            x.call.assert_any_call("XMoveResizeWindow", 0x123, 0, 0, 430, 868)
+            x.call.assert_any_call("XSync", 0)
+            self.assertFalse(any("fullscreen" in str(call) for call in run.call_args_list))
+
+    def test_host_failure_is_reported(self):
+        with patch.object(host, "wait_for_withdrawal"), patch.object(host, "checked", side_effect=subprocess.CalledProcessError(1, ["xdotool"])):
+            self.assertRaises(subprocess.CalledProcessError, host.contain_window, Mock(), "0x123", 999, (0, 0, 430, 868))
+
+    def test_window_manager_withdrawal_failure_is_reported(self):
+        x = Mock()
+        x.call.return_value = 1
+        with patch.object(host, "window_list", return_value=[("0x123", 10)]), \
+                patch.object(host.time, "monotonic", side_effect=[0, 11]):
+            self.assertRaises(RuntimeError, host.wait_for_withdrawal, x, "0x123")
+
+    def test_window_destroyed_during_startup_is_not_contained(self):
+        x = Mock()
+        x.call.return_value = 0
+        self.assertFalse(host.wait_for_withdrawal(x, "0x123"))
+        with patch.object(host, "wait_for_withdrawal", return_value=False):
+            self.assertIsNone(host.contain_window(x, "0x123", 999, (0, 0, 430, 868)))
+
+    def test_focus_errors_are_only_ignored_for_destroyed_windows(self):
+        x = Mock()
+        with patch.object(host, "checked", side_effect=RuntimeError("BadWindow")):
+            x.exists.return_value = False
+            self.assertFalse(host.activate_window(x, 0x123))
+            x.exists.return_value = True
+            self.assertRaises(RuntimeError, host.activate_window, x, 0x123)
+
+    def test_hidden_startup_window_is_tracked_without_forcing_focus(self):
+        x = Mock()
+        x.mapped.return_value = False
+        with patch.object(host, "checked") as run, \
+                patch.object(host, "wait_for_withdrawal", return_value=True):
+            self.assertEqual(host.contain_window(x, "0x123", 999, (0, 0, 430, 868)), 0x123)
+            self.assertFalse(any("windowfocus" in str(call) for call in run.call_args_list))
+
+    def test_failed_commands_report_stderr(self):
+        failure = subprocess.CalledProcessError(1, ["xdotool"], stderr="BadMatch")
+        with patch.object(host.subprocess, "run", side_effect=failure):
+            with self.assertRaisesRegex(RuntimeError, "BadMatch"):
+                host.checked("xdotool", "windowfocus", "123")
+
+    def test_client_message_fits_x11_storage(self):
+        self.assertLessEqual(ctypes.sizeof(host.ClientMessage), ctypes.sizeof(host.XEvent))
+
+    def test_native_auto_activation_requires_owned_editable_field(self):
+        source = Mock()
+        source.get_process_id.return_value = os.getpid()
+        source.get_state_set.return_value.contains.return_value = True
+        self.assertTrue(host.editable_source(source, os.getpid()))
+        self.assertFalse(host.editable_source(source, 99999999))
+        source.get_state_set.return_value.contains.return_value = False
+        self.assertFalse(host.editable_source(source, os.getpid()))
+
+    def test_destroyed_window_is_not_kept_as_keyboard_target(self):
+        x = host.XConnection.__new__(host.XConnection)
+        x.call = Mock(return_value=0)
+        self.assertIsNone(x.geometry(0x123))
+        self.assertFalse(x.exists(0x123))
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,14 @@
+[Unit]
+Description=Mobile OS clock scheduler
+After=local-fs.target
+
+[Service]
+Type=simple
+User=mobile
+Environment=HOME=/home/mobile
+ExecStart=/usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/clock-service.py run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

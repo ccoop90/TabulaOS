@@ -1,0 +1,5 @@
+[org.gnome.Contacts]
+did-initial-setup=true
+
+[org.gnome.Epiphany]
+ask-for-default=false

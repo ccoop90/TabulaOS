@@ -1,0 +1,14 @@
+[Unit]
+Description=Mobile OS physical power-menu combination
+After=systemd-logind.service
+Wants=systemd-logind.service
+
+[Service]
+ExecStart=/usr/bin/systemd-inhibit --what=handle-power-key --who=MobileOS --why=Power-menu-confirmation --mode=block /usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/power-key-monitor.py
+RuntimeDirectory=mobile-os-power
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
