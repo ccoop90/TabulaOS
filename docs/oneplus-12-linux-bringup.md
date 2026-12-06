@@ -2292,6 +2292,37 @@ packaged fonts, PulseAudio connection, contained GNOME Calculator at 448x938,
 Onboard show/hide, and Back closing the client. The native-host suite passes
 15 tests; Windows launcher syntax and offline checkpoint/restore tests pass.
 
+#### Rebuilding the boot bundle on a Linux x86_64 host (2026-12-06)
+
+Development moved to a Linux x86_64 host; the Windows machine and its
+artifacts are no longer available. The bundle can be recreated locally
+without an ARM64 virtual machine, using a qemu-user ARM64 build root:
+
+```sh
+sudo apt install debootstrap qemu-user-static binfmt-support gcc-aarch64-linux-gnu
+sudo bash os/virtual-phone/provision-build-root.sh ~/mobile-os-build/rootfs
+bash os/virtual-phone/build-shell-arm64.sh
+sudo bash os/virtual-phone/build-bundle-linux.sh ~/mobile-os-build/rootfs \
+  ~/mobile-os-build/out target/aarch64-unknown-linux-gnu/debug/mobile-os-shell \
+  ~/mobile-os-build/id_ed25519.pub
+scripts/virtual-phone.sh check -d ~/mobile-os-qemu
+```
+
+`provision-build-root.sh` debootstraps Ubuntu noble arm64 and installs the
+same package set as the former build guest, including the kernel used for
+direct `-kernel` boot. `build-shell-arm64.sh` cross-compiles the shell on
+the host against that root as sysroot, embedding the packaged asset path.
+`build-bundle-linux.sh` runs the unchanged `build-image.sh` inside the build
+root, where `uname -m` reports aarch64 and `QEMU_UNAME` pins `uname -r` to
+the build root's kernel release. Copy the finished `bundle/` contents and the
+optional key pair to `~/mobile-os-qemu` and launch with
+`scripts/virtual-phone.sh`.
+
+qemu-user emulation runs package maintainer scripts and `build-image.sh`
+under binfmt; this reproduces the image's file contents but is not evidence
+of native-hardware behavior, and each rebuilt bundle still requires the
+documented QEMU boot verification before use.
+
 The previous `~/mobile-os-virtual-phone` Ubuntu development VM was shut down
 and deleted after this validation. Only `~/mobile-os-qemu` remains.
 Older instructions below

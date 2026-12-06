@@ -61,8 +61,10 @@ not install them or produce a bootable phone OS.
 
 On a Linux host, `scripts/virtual-phone.sh` launches an existing virtual-phone
 boot bundle (default `~/mobile-os-qemu`); the PowerShell launchers remain for
-Windows hosts. Building the bundle itself still requires the ARM64 build
-guest described in the bring-up documentation.
+Windows hosts. The bundle itself can be rebuilt on a Linux x86_64 host with
+the `os/virtual-phone` scripts `provision-build-root.sh`,
+`build-shell-arm64.sh` and `build-bundle-linux.sh`; see the bring-up
+documentation for the procedure and its limits.
 
 Handset preparation scripts are intended for an ARM64 Linux build host.
 Read the bring-up documentation before running them. Rootfs archives and
