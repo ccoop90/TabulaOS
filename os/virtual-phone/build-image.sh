@@ -12,9 +12,13 @@ if [[ $(uname -m) != aarch64 || $(id -u) != 0 ]]; then
     echo "error: run as root in the native ARM64 build VM" >&2
     exit 1
 fi
-for tool in mkfs.ext4 mount tar chroot qemu-img readelf strip; do
+for tool in mkfs.ext4 mount tar chroot qemu-img readelf strip lsinitramfs; do
     command -v "$tool" >/dev/null || { echo "error: missing $tool" >&2; exit 1; }
 done
+if ! lsinitramfs "/boot/initrd.img-$kernel" | grep 'rtc-pl031\.ko' >/dev/null; then
+    echo "error: initramfs is missing the QEMU ARM RTC driver rtc-pl031" >&2
+    exit 1
+fi
 readelf -h "$binary" | grep -q 'Machine:.*AArch64'
 if ! grep -a -q '/usr/local/lib/mobile-os-shell/assets' "$binary"; then
     echo "error: rebuild with MAKEPAD_PACKAGE_DIR=/usr/local/lib/mobile-os-shell/assets cargo build" >&2
@@ -133,7 +137,7 @@ for service in lightdm.service display-manager.service snapd.service snapd.socke
     ln -s /dev/null "$root/etc/systemd/system/$service"
 done
 systemctl --root="$root" enable mobile-os-clock.service mobile-os-session.service NetworkManager.service \
-    bluetooth.service ModemManager.service systemd-resolved.service
+    bluetooth.service ModemManager.service systemd-resolved.service systemd-timesyncd.service
 systemctl --root="$root" set-default graphical.target
 
 if [[ -n $public_key ]]; then

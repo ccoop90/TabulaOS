@@ -10,6 +10,7 @@ User=mobile
 PAMName=login
 Environment=HOME=/home/mobile
 Environment=XDG_SESSION_TYPE=x11
+Environment=MOBILE_OS_VIRTUAL_PHONE=1
 WorkingDirectory=/home/mobile
 TTYPath=/dev/tty1
 StandardInput=tty

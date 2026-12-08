@@ -88,7 +88,10 @@ client reports an error instead of falling back to an Android app.
 The clients share the local Evolution Data Server address book. Native link
 and attachment handoff covers supported HTTP(S), email, SMS, geographic,
 folder and file requests; telephone links require confirmation. App windows
-are managed within the shell with a Back control. This visual containment is
+are managed within the shell with a Back control. Home backgrounds the
+current app; selecting its tile resumes it. Only one app session can be open
+at a time, so it must be closed before opening another. First launch can be
+slow under ARM software emulation. This visual containment is
 not a claim of security isolation between applications: clients share the
 local session bus and other desktop services.
 

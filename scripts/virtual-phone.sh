@@ -120,7 +120,7 @@ fi
 
 command -v qemu-system-aarch64 >/dev/null \
     || { echo 'error: install qemu-system-aarch64 first (package qemu-system-arm)' >&2; exit 1; }
-display=gtk
+display=gtk,zoom-to-fit=on
 $headless && display=none
 # Prefer PipeWire (Mint/Ubuntu default), falling back to PulseAudio.
 audiodev=pipewire

@@ -25,11 +25,6 @@ fi
 
 export LIBGL_ALWAYS_SOFTWARE=1
 export GALLIUM_DRIVER=llvmpipe
-modes=$(xrandr --query)
-if ! printf '%s\n' "$modes" | grep -q '^   448x1000_60.00'; then
-    xrandr --newmode 448x1000_60.00 36.75 448 480 520 592 1000 1003 1013 1038 -hsync +vsync
-    xrandr --addmode Virtual-1 448x1000_60.00
-fi
-xrandr --output Virtual-1 --scale 1x1 --mode 448x1000_60.00
+sh "$ROOT_DIR/os/virtual-phone/set-display-mode.sh"
 cd "$ROOT_DIR"
 exec "$BINARY"

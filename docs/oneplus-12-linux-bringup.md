@@ -2256,6 +2256,11 @@ On a Linux host, `scripts/virtual-phone.sh` provides the same `run`, `check`,
 `ssh`, `checkpoint` and `restore` actions (see `-h` for options); it selects
 a PipeWire or PulseAudio audio backend and a GTK display window, and
 `scripts/test-virtual-phone.sh` covers its validation and snapshot behavior.
+The GTK window uses zoom-to-fit, preserving the guest's portrait aspect ratio
+when resized. The virtual session selects the 448 x 1000 display mode at
+startup; the shared handset session does not force that mode. Existing VM
+images need the updated virtual session service, session script and display
+mode helper installed before this startup behavior applies.
 SSH is loopback-only on port 2224, public-key only, as `mobile`; passwords and
 root SSH login are disabled. Do not distribute the optional `id_ed25519`
 private key or `known_hosts` file with the image.
@@ -2302,9 +2307,17 @@ without an ARM64 virtual machine, using a qemu-user ARM64 build root:
 sudo apt install debootstrap qemu-user-static binfmt-support gcc-aarch64-linux-gnu
 sudo bash os/virtual-phone/provision-build-root.sh ~/mobile-os-build/rootfs
 bash os/virtual-phone/build-shell-arm64.sh
+# Generate a dedicated key first if SSH access is desired; omit the last
+# argument below otherwise.
+ssh-keygen -t ed25519 -f ~/mobile-os-build/id_ed25519
 sudo bash os/virtual-phone/build-bundle-linux.sh ~/mobile-os-build/rootfs \
   ~/mobile-os-build/out target/aarch64-unknown-linux-gnu/debug/mobile-os-shell \
   ~/mobile-os-build/id_ed25519.pub
+mkdir ~/mobile-os-qemu
+sudo install -o "$(id -un)" -g "$(id -gn)" -m 0644 \
+  ~/mobile-os-build/out/bundle/{mobile-os.qcow2,kernel.gz,initrd.img,SHA256SUMS,build-info.txt} \
+  ~/mobile-os-qemu/
+install -m 0600 ~/mobile-os-build/id_ed25519 ~/mobile-os-qemu/id_ed25519
 scripts/virtual-phone.sh check -d ~/mobile-os-qemu
 ```
 
@@ -2322,6 +2335,27 @@ qemu-user emulation runs package maintainer scripts and `build-image.sh`
 under binfmt; this reproduces the image's file contents but is not evidence
 of native-hardware behavior, and each rebuilt bundle still requires the
 documented QEMU boot verification before use.
+
+On 2026-12-07 the locally rebuilt bundle passed `qemu-img check` and booted
+headlessly on this Linux host. Key-based SSH reached an AArch64 guest, and
+the X11 shell window was viewable, fullscreen and 448 x 1000. The shell,
+Openbox and Onboard processes started; application interaction and audio were
+not tested. The session journal reported missing PAM/locale files. A guest
+power-off request from SSH required authentication and the monitor power-down
+request did not stop the guest; the guest was synced and QEMU was stopped via
+its monitor, so a clean guest shutdown was not verified. The disk passed
+`qemu-img check` afterward. None of these checks validate handset hardware.
+
+The virtual build now includes the `rtc-pl031` driver in its initramfs and
+enables systemd-timesyncd. This fixes a missing QEMU hardware clock that
+previously left the guest date incorrect and caused HTTPS certificate errors.
+In an isolated guest the RTC and NTP were active and an HTTPS request succeeded.
+Home backgrounds the current contained app rather than requesting it to close;
+selecting the same tile resumes it, while Back requests a normal close. The
+current host still supports one app session at a time: return to the open app
+and close it before starting a different one. In ARM software emulation a
+first app launch can take several minutes; Calculator was tested opening,
+backgrounding and resuming, but this does not certify every client.
 
 The previous `~/mobile-os-virtual-phone` Ubuntu development VM was shut down
 and deleted after this validation. Only `~/mobile-os-qemu` remains.

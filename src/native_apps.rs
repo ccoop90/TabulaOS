@@ -59,6 +59,7 @@ fn executable_on_path(name: &str) -> bool {
 pub struct NativeApps {
     pending: Option<Receiver<Result<String, String>>>,
     geometry: Option<PathBuf>,
+    active_client: Option<&'static str>,
     last_bounds: Option<(i32, i32, u32, u32)>,
     last_activity: Option<(String, String)>,
 }
@@ -72,16 +73,21 @@ impl NativeApps {
         data_root: PathBuf,
         light_theme: bool,
     ) -> Result<&'static str, String> {
-        if self.pending.is_some() {
-            return Err("Another app is already open. Close it first.".to_string());
-        }
         let (kind, name, executable) = client_for_app(app_id)
             .ok_or_else(|| format!("No open-source client is configured for {app_id}."))?;
+        if self.pending.is_some() {
+            if self.active_client == Some(kind) {
+                self.set_backgrounded(false)?;
+                return Ok(name);
+            }
+            return Err("Another app is already open. Return to it and close it first.".to_string());
+        }
         if !executable_on_path(executable) {
             return Err(format!("{name} is not installed ({executable})."));
         }
         let profile = data_root.join("native-apps").join("profiles").join(kind);
         self.spawn(kind, name, profile, &data_root, light_theme)?;
+        self.active_client = Some(kind);
         Ok(name)
     }
 
@@ -120,6 +126,7 @@ impl NativeApps {
             &geometry.with_extension("close"),
             &geometry.with_extension("input"),
             &geometry.with_extension("activity"),
+            &geometry.with_extension("hidden"),
         ] {
             match std::fs::remove_file(path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -196,6 +203,28 @@ impl NativeApps {
         Ok(())
     }
 
+    pub fn set_backgrounded(&mut self, backgrounded: bool) -> Result<(), String> {
+        let path = self.geometry.as_ref()
+            .ok_or_else(|| "No app is available to background.".to_string())?
+            .with_extension("hidden");
+        if backgrounded {
+            std::fs::write(&path, b"")
+                .map_err(|error| format!("Cannot return Home: {error}"))
+        } else {
+            match std::fs::remove_file(path) {
+                Ok(()) => {
+                    self.last_activity = None;
+                    Ok(())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.last_activity = None;
+                    Ok(())
+                }
+                Err(error) => Err(format!("Cannot reopen app: {error}")),
+            }
+        }
+    }
+
     pub fn activity(&mut self) -> Result<Option<(String, String)>, String> {
         let Some(path) = &self.geometry else {
             return Ok(None);
@@ -223,12 +252,14 @@ impl NativeApps {
             Err(TryRecvError::Disconnected) => Err("Native app task disconnected.".to_string()),
         };
         self.pending = None;
+        self.active_client = None;
         if let Some(path) = self.geometry.take() {
             for path in [
                 &path,
                 &path.with_extension("close"),
                 &path.with_extension("input"),
                 &path.with_extension("activity"),
+                &path.with_extension("hidden"),
             ] {
                 if let Err(error) = std::fs::remove_file(path) {
                     if error.kind() != std::io::ErrorKind::NotFound {
@@ -322,6 +353,11 @@ mod surface_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "28,162,1044,510");
         apps.request_close().unwrap();
         assert!(path.with_extension("close").is_file());
+        apps.set_backgrounded(true).unwrap();
+        assert!(path.with_extension("hidden").is_file());
+        apps.set_backgrounded(false).unwrap();
+        assert!(!path.with_extension("hidden").exists());
+        apps.set_backgrounded(false).unwrap();
         std::fs::remove_file(path.with_extension("close")).unwrap();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
@@ -339,5 +375,24 @@ mod surface_tests {
             .launch_client("email", PathBuf::from("test-data"), false)
             .unwrap_err()
             .contains("already open"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn backgrounded_app_can_be_resumed_without_starting_another_process() {
+        let directory = std::env::temp_dir().join(format!("mobile-app-resume-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("task.bounds");
+        let (_sender, receiver) = mpsc::channel();
+        let mut apps = NativeApps {
+            geometry: Some(path.clone()),
+            active_client: Some("email"),
+            pending: Some(receiver),
+            ..Default::default()
+        };
+        apps.set_backgrounded(true).unwrap();
+        assert_eq!(apps.launch_client("email", directory.clone(), false).unwrap(), "Geary");
+        assert!(!path.with_extension("hidden").exists());
+        std::fs::remove_dir(directory).unwrap();
     }
 }

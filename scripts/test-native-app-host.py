@@ -13,6 +13,20 @@ host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
 
 class NativeAppHostTests(unittest.TestCase):
+    def test_backgrounding_hides_and_resumes_the_container(self):
+        x = Mock()
+        state = host.set_container_backgrounded(x, 123, True, False)
+        self.assertTrue(state)
+        self.assertEqual(x.call.call_args_list, [
+            unittest.mock.call("XUnmapWindow", 123), unittest.mock.call("XFlush")])
+        x.reset_mock()
+        state = host.set_container_backgrounded(x, 123, True, state)
+        x.call.assert_not_called()
+        state = host.set_container_backgrounded(x, 123, False, state)
+        self.assertFalse(state)
+        self.assertEqual(x.call.call_args_list, [
+            unittest.mock.call("XMapWindow", 123), unittest.mock.call("XFlush")])
+
     def test_scoped_theme_preserves_light_dark_and_existing_data_directories(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

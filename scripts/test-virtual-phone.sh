@@ -56,6 +56,25 @@ if "$launcher" check -d "$dir" >/dev/null 2>&1; then
     exit 1
 fi
 
+printf 'kernel' > "$dir/kernel.gz"
+mkdir "$dir/bin"
+cat > "$dir/bin/qemu-system-aarch64" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-audiodev" ] && [ "$2" = "help" ]; then
+    echo pipewire
+else
+    printf '%s\n' "$@" > "$QEMU_LOG"
+fi
+EOF
+chmod +x "$dir/bin/qemu-system-aarch64"
+export PATH="$dir/bin:$PATH" QEMU_LOG="$dir/qemu.log"
+"$launcher" run -d "$dir"
+grep -qx 'gtk,zoom-to-fit=on' "$QEMU_LOG" \
+    || { echo 'FAIL: graphical display must scale to fit' >&2; exit 1; }
+"$launcher" run -H -d "$dir"
+grep -qx 'none' "$QEMU_LOG" \
+    || { echo 'FAIL: headless display must remain disabled' >&2; exit 1; }
+
 if "$launcher" run -d "$dir" -s 4444 -p 4444 2>/dev/null; then
     echo 'FAIL: equal SSH/monitor ports were accepted' >&2
     exit 1

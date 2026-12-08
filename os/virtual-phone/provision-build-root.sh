@@ -54,6 +54,15 @@ run apt-get install -y \
     dbus-user-session polkitd sudo locales tzdata ca-certificates \
     linux-image-virtual initramfs-tools \
     e2fsprogs qemu-utils binutils pigz mount tar
+# QEMU's ARM virt RTC driver is in the extra modules package. Include it in
+# the initramfs so the guest clock is correct before HTTPS clients start.
+kernels=("$root"/boot/vmlinuz-*)
+[[ ${#kernels[@]} -eq 1 && -f ${kernels[0]} ]] \
+    || { echo 'error: build root must contain exactly one kernel' >&2; exit 1; }
+kernel_release=${kernels[0]##*/vmlinuz-}
+run apt-get install -y "linux-modules-extra-$kernel_release"
+printf 'rtc-pl031\n' >> "$root/etc/initramfs-tools/modules"
+run update-initramfs -u -k "$kernel_release"
 # Networking, audio and session services selected for the image.
 run apt-get install -y \
     network-manager modemmanager bluez openssh-server openssh-client \

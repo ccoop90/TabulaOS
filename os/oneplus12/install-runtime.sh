@@ -21,7 +21,7 @@ for file in scripts/native-app-host.py scripts/native-app-open.py scripts/power-
         exit 1
     fi
 done
-for file in os/virtual-phone/mobile-os-session.sh os/virtual-phone/openbox.xml os/virtual-phone/dunstrc; do
+for file in os/virtual-phone/mobile-os-session.sh os/virtual-phone/set-display-mode.sh os/virtual-phone/openbox.xml os/virtual-phone/dunstrc; do
     if [ ! -f "$ROOT_DIR/$file" ]; then
         echo "error: missing session asset: $ROOT_DIR/$file" >&2
         exit 1
@@ -44,6 +44,8 @@ if [ "${2:-}" = "--clock-update" ]; then
         "$DEST/etc/systemd/system/mobile-os-clock.service"
     install -m 0755 "$ROOT_DIR/os/virtual-phone/mobile-os-session.sh" \
         "$DEST/usr/local/lib/mobile-os-shell/mobile-os-session.sh"
+    install -m 0755 "$ROOT_DIR/os/virtual-phone/set-display-mode.sh" \
+        "$DEST/usr/local/lib/mobile-os-shell/set-display-mode.sh"
     install -m 0644 "$ROOT_DIR/os/virtual-phone/dunstrc" \
         "$DEST/usr/local/lib/mobile-os-shell/dunstrc"
     echo "Clock runtime installed; ensure dunst, pulseaudio-utils and sound-theme-freedesktop are installed,"
@@ -92,6 +94,8 @@ install -D -m 0644 "$SCRIPT_DIR/mobile-os-hardware.rules" \
     "$DEST/etc/polkit-1/rules.d/50-mobile-os-hardware.rules"
 install -m 0755 "$ROOT_DIR/os/virtual-phone/mobile-os-session.sh" \
     "$DEST/usr/local/lib/mobile-os-shell/mobile-os-session.sh"
+install -m 0755 "$ROOT_DIR/os/virtual-phone/set-display-mode.sh" \
+    "$DEST/usr/local/lib/mobile-os-shell/set-display-mode.sh"
 install -m 0644 "$ROOT_DIR/os/virtual-phone/openbox.xml" \
     "$DEST/usr/local/lib/mobile-os-shell/openbox.xml"
 install -m 0644 "$ROOT_DIR/os/virtual-phone/dunstrc" \

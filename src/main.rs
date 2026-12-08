@@ -1084,7 +1084,14 @@ impl App {
 
     fn navigate_home(&mut self, cx: &mut Cx) {
         if self.current_screen == AppScreen::NativeReader {
-            self.close_native_app(cx);
+            match self.native_apps.set_backgrounded(true) {
+                Ok(()) => self.show_home(cx),
+                Err(error) => {
+                    log!("mobile-os-shell: {error}");
+                    self.ui.label(cx, ids!(native_app_status)).set_text(cx, &error);
+                    self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
+                }
+            }
             return;
         }
         if self.current_screen != AppScreen::Home
@@ -1172,13 +1179,13 @@ impl App {
             let _ = origin;
             let back = "Back to Home";
             self.show_workspace(cx, AppScreen::NativeReader);
-            self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, false);
+            self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
             self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
             self.ui.label(cx, ids!(native_app_title)).set_text(cx, name);
             self.ui.label(cx, ids!(navigation_title)).set_text(cx, name);
             self.ui.label(cx, ids!(native_app_status)).set_text(
                 cx,
-                &format!("App fills Mobile OS. Use {back} to close it safely."),
+                &format!("Opening {name}… First launch can be slow in the virtual phone."),
             );
             Ok(format!("Opening {name}…"))
         }
@@ -1199,18 +1206,20 @@ impl App {
                 } else {
                     &back
                 };
-                self.ui
-                    .label(cx, ids!(native_app_title))
-                    .set_text(cx, &title);
-                self.ui
-                    .label(cx, ids!(navigation_title))
-                    .set_text(cx, &title);
-                self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
-                self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, false);
-                self.ui.label(cx, ids!(native_app_status)).set_text(
-                    cx,
-                    "Links and attachments open here. Back returns to the previous app.",
-                );
+                if self.current_screen == AppScreen::NativeReader {
+                    self.ui
+                        .label(cx, ids!(native_app_title))
+                        .set_text(cx, &title);
+                    self.ui
+                        .label(cx, ids!(navigation_title))
+                        .set_text(cx, &title);
+                    self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
+                    self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, false);
+                    self.ui.label(cx, ids!(native_app_status)).set_text(
+                        cx,
+                        "Links and attachments open here. Back returns to the previous app.",
+                    );
+                }
                 if self.pending_app_usage.is_some_and(|(_, name)| name == title) {
                     if let Some((id, _)) = self.pending_app_usage.take() {
                         if let Err(error) = self.record_app_usage(id) {
@@ -1232,7 +1241,9 @@ impl App {
         }
         if let Some(result) = self.native_apps.poll() {
             self.pending_app_usage = None;
-            self.show_home(cx);
+            if self.current_screen == AppScreen::NativeReader {
+                self.show_home(cx);
+            }
             if result.is_err() {
                 self.ui
                     .widget(cx, ids!(apps_scroll))

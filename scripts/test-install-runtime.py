@@ -16,7 +16,8 @@ ASSETS = (
     "os/oneplus12/org.gnome.Contacts.service", "os/oneplus12/60-mobile-os-webkit-sandbox.conf",
     "os/oneplus12/org.gnome.Settings.service",
     "os/oneplus12/60_mobile-os-apps.gschema.override",
-    "os/virtual-phone/mobile-os-session.sh", "os/virtual-phone/openbox.xml", "os/virtual-phone/dunstrc",
+    "os/virtual-phone/mobile-os-session.sh", "os/virtual-phone/set-display-mode.sh",
+    "os/virtual-phone/openbox.xml", "os/virtual-phone/dunstrc",
     "os/themes/Tabula/gtk-3.0/gtk.css", "os/themes/Tabula/gtk-3.0/gtk-dark.css",
     "os/themes/Tabula/gtk-4.0/gtk.css", "os/themes/Tabula/gtk-4.0/gtk-dark.css",
 )
@@ -98,6 +99,40 @@ mount() {
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("MOBILE_OS_RENDERER", result.stderr)
 
+    def test_virtual_display_mode_is_created_once_and_failures_are_reported(self):
+        helper = ROOT / "os/virtual-phone/set-display-mode.sh"
+        mock_dir = self.root / "bin"
+        mock_dir.mkdir()
+        mock = mock_dir / "xrandr"
+        mock.write_text(
+            '#!/bin/sh\n'
+            'printf "%s\\n" "$*" >> "$XRANDR_LOG"\n'
+            'if [ "$1" = "--query" ] && [ "${MODE_EXISTS:-0}" = 1 ]; then\n'
+            '    printf "   448x1000_60.00 60.00\\n"\n'
+            'fi\n'
+            'if [ "$1" = "--newmode" ] && [ "${FAIL_MODE:-0}" = 1 ]; then exit 1; fi\n'
+        )
+        mock.chmod(0o755)
+        log = self.root / "xrandr.log"
+        env = dict(os.environ, PATH=f"{mock_dir}:{os.environ['PATH']}", XRANDR_LOG=str(log))
+        result = subprocess.run(["sh", str(helper)], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[0] for line in log.read_text().splitlines()],
+                         ["--query", "--newmode", "--addmode", "--output"])
+
+        log.unlink()
+        result = subprocess.run(["sh", str(helper)], env=dict(env, MODE_EXISTS="1"),
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[0] for line in log.read_text().splitlines()],
+                         ["--query", "--output"])
+
+        log.unlink()
+        result = subprocess.run(["sh", str(helper)], env=dict(env, FAIL_MODE="1"),
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("--output", log.read_text())
+
     def test_mobile_login_has_a_display_name_for_geary_account_setup(self):
         for name in ("os/oneplus12/build-rootfs.sh", "os/oneplus12/install-userspace.sh",
                      "os/virtual-phone/build-image.sh"):
@@ -154,6 +189,7 @@ mount() {
         self.assertTrue((self.destination / "etc/systemd/system/mobile-os-power-keys.service").is_file())
         self.assertTrue((self.destination / "etc/systemd/system/mobile-os-clock.service").is_file())
         self.assertTrue((self.destination / "usr/local/lib/mobile-os-shell/dunstrc").is_file())
+        self.assertTrue((self.destination / "usr/local/lib/mobile-os-shell/set-display-mode.sh").is_file())
         self.assertTrue((self.destination / "etc/polkit-1/rules.d/50-mobile-os-power.rules").is_file())
         self.assertTrue((self.destination / "etc/polkit-1/rules.d/50-mobile-os-hardware.rules").is_file())
         self.assertFalse((runtime / "cef").exists())

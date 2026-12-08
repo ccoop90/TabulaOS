@@ -30,7 +30,8 @@ for asset in scripts/native-app-host.py scripts/native-app-open.py scripts/hardw
     os/oneplus12/60-mobile-os-webkit-sandbox.conf \
     os/oneplus12/60_mobile-os-apps.gschema.override \
     os/oneplus12/mobile-os-hardware.rules os/oneplus12/update-userspace.sh \
-    os/virtual-phone/mobile-os-session.sh os/virtual-phone/dunstrc \
+    os/virtual-phone/mobile-os-session.sh os/virtual-phone/set-display-mode.sh \
+    os/virtual-phone/mobile-os-session.service os/virtual-phone/dunstrc \
     os/themes/Tabula/gtk-3.0/gtk.css os/themes/Tabula/gtk-3.0/gtk-dark.css \
     os/themes/Tabula/gtk-4.0/gtk.css os/themes/Tabula/gtk-4.0/gtk-dark.css; do
     if [ ! -f "$ROOT/$asset" ]; then
@@ -97,6 +98,11 @@ install -m 0644 "$ROOT/os/oneplus12/mobile-os-hardware.rules" \
     /etc/polkit-1/rules.d/50-mobile-os-hardware.rules
 install -m 0755 "$ROOT/os/virtual-phone/mobile-os-session.sh" \
     /usr/local/lib/mobile-os-shell/mobile-os-session.sh
+install -m 0755 "$ROOT/os/virtual-phone/set-display-mode.sh" \
+    /usr/local/lib/mobile-os-shell/set-display-mode.sh
+install -m 0644 "$ROOT/os/virtual-phone/mobile-os-session.service" \
+    /etc/systemd/system/mobile-os-session.service
+systemctl daemon-reload
 install -m 0644 "$ROOT/os/virtual-phone/dunstrc" \
     /usr/local/lib/mobile-os-shell/dunstrc
 install -D -m 0755 "$ROOT/os/oneplus12/update-userspace.sh" /usr/local/sbin/mobile-os-update

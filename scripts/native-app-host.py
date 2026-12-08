@@ -441,6 +441,12 @@ def windowless_action(since, now):
         return None
     return "kill" if now - since >= WINDOWLESS_KILL_AFTER else "term"
 
+def set_container_backgrounded(x, container, hidden, previous):
+    if hidden != previous:
+        x.call("XUnmapWindow" if hidden else "XMapWindow", container)
+        x.call("XFlush")
+    return hidden
+
 
 def navigation_activity(navigation, window_sessions, launcher_names):
     title = launcher_names[window_sessions[navigation[-1]]]
@@ -735,6 +741,8 @@ def main():
     x.call("XMapWindow", container)
     x.call("XFlush")
     closing = args.geometry.with_suffix(".close")
+    hidden = args.geometry.with_suffix(".hidden")
+    backgrounded = False
     opened = False
     close_request = None
     windowless_since = None
@@ -880,6 +888,8 @@ def main():
                         pending_handoffs.pop(process.pid, None)
             deadline = time.monotonic() + APP_WINDOW_TIMEOUT
             while True:
+                backgrounded = set_container_backgrounded(
+                    x, container, hidden.is_file(), backgrounded)
                 handoff.poll(launch_handoff)
                 status = child.poll()
                 for process in launchers:
@@ -994,7 +1004,7 @@ def main():
                     break
                 now = time.monotonic()
                 expire_handoffs(pending_handoffs, now, notify_handoff_error)
-                if opened and not any(x.mapped(wid) for wid in children.values()):
+                if opened and not backgrounded and not any(x.mapped(wid) for wid in children.values()):
                     windowless_since = windowless_since or now
                 else:
                     windowless_since = None

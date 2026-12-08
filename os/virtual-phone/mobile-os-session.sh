@@ -23,6 +23,10 @@ export GTK_THEME=Adwaita:dark
 export BROWSER='/usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/native-app-open.py'
 unset WAYLAND_DISPLAY
 
+if [ "${MOBILE_OS_VIRTUAL_PHONE:-0}" = 1 ]; then
+    /usr/local/lib/mobile-os-shell/set-display-mode.sh
+fi
+
 dbus-update-activation-environment DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP \
     XDG_DATA_DIRS XDG_CONFIG_DIRS
 
