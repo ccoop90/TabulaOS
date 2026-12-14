@@ -1,0 +1,1745 @@
+package org.tabula.remus;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.Manifest;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.database.sqlite.SQLiteException;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.WriterException;
+import com.google.zxing.common.BitMatrix;
+import com.journeyapps.barcodescanner.BarcodeView;
+import com.journeyapps.barcodescanner.CameraPreview;
+import com.journeyapps.barcodescanner.DefaultDecoderFactory;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.security.GeneralSecurityException;
+import java.security.ProviderException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public final class MainActivity extends Activity {
+    private static final int BACKGROUND = Color.rgb(61, 61, 61);
+    private static final int PANEL = Color.rgb(32, 33, 36);
+    private static final int HOVER = Color.rgb(80, 80, 80);
+    private static final int CAMERA_REQUEST = 1;
+    private static final int MICROPHONE_REQUEST = 2;
+    private static final ExecutorService historyWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService networkWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService sender = Executors.newSingleThreadExecutor();
+    private final ExecutorService credentialWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService connectionCloser = Executors.newSingleThreadExecutor();
+    private final ArrayDeque<String> messages = new ArrayDeque<>();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private RemusConnection connection;
+    private long generation;
+    private TextView status;
+    private String ownKey = "";
+    private TextView address;
+    private TextView transcript;
+    private TextView historyWarning;
+    private Button olderMessages;
+    private Button latestMessages;
+    private long oldestMessage;
+    private String peerKey = "";
+    private EditText peerAddress;
+    private EditText port;
+    private EditText message;
+    private EditText relayHost;
+    private EditText relayPort;
+    private EditText relayRoom;
+    private EditText turnAddress;
+    private EditText turnPort;
+    private EditText turnUser;
+    private EditText turnPassword;
+    private Button listen;
+    private Button connect;
+    private Button send;
+    private Button scan;
+    private Button showQr;
+    private Button relayListen;
+    private Button relayConnect;
+    private AlertDialog scannerDialog;
+    private AlertDialog incomingCallDialog;
+    AlertDialog qrDialog;
+    AlertDialog contactDialog;
+    private TextView callStatus;
+    private Button callButton;
+    private Button acceptCall;
+    private Button declineCall;
+    private Button hangupCall;
+    private Button muteCall;
+    private Button speakerCall;
+    private VoiceCall voiceCall;
+    private CallSignal incomingOffer;
+    private String callId;
+    private boolean outgoingCall;
+    private boolean waitingForMicrophone;
+    private boolean preparingCall;
+    private boolean microphoneGrantedPending;
+    private boolean callConnected;
+    private boolean muted;
+    private boolean speaker;
+    private boolean resumed;
+    private Wifi callWifi;
+    private Network callNetwork;
+    private TurnSettings callTurn;
+    private boolean relayMode;
+    private boolean automaticRelay;
+    private boolean automaticConnecting;
+    private boolean pendingContactCall;
+    private long contactsRevision;
+    private LinearLayout chatsPanel;
+    private LinearLayout messagesPanel;
+    private LinearLayout callsPanel;
+    private LinearLayout contactsPanel;
+    private LinearLayout settingsPanel;
+    private LinearLayout contactsList;
+    private LinearLayout chatsList;
+    private Button chatsTab;
+    private Button callsTab;
+    private Button contactsTab;
+    private Button settingsTab;
+    private ScrollView contentScroll;
+    private TextView selectedContact;
+    private JSONObject appData;
+    private boolean scanningSetup;
+
+    @Override
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        getWindow().setStatusBarColor(PANEL);
+        getWindow().setNavigationBarColor(PANEL);
+        buildInterface();
+        resetConnection();
+        loadAppData();
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private TextView label(String text, int size) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextColor(Color.WHITE);
+        view.setTextSize(size);
+        view.setPadding(0, dp(7), 0, dp(7));
+        return view;
+    }
+
+    private Button button(String text) {
+        Button view = new Button(this);
+        view.setText(text);
+        view.setTextColor(Color.WHITE);
+        view.setAllCaps(false);
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(HOVER);
+        background.setCornerRadius(0);
+        view.setBackground(background);
+        view.setMinHeight(dp(48));
+        return view;
+    }
+
+    private EditText field(String hint, int inputType) {
+        EditText view = new EditText(this);
+        view.setSingleLine(true);
+        view.setTextColor(Color.WHITE);
+        view.setHintTextColor(Color.LTGRAY);
+        view.setHint(hint);
+        view.setTextSize(15);
+        view.setInputType(inputType);
+        return view;
+    }
+
+    private void buildInterface() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BACKGROUND);
+        root.setPadding(dp(20), dp(12), dp(20), dp(20));
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            view.setPadding(dp(20) + insets.getSystemWindowInsetLeft(),
+                dp(12) + insets.getSystemWindowInsetTop(),
+                dp(20) + insets.getSystemWindowInsetRight(),
+                dp(20) + insets.getSystemWindowInsetBottom());
+            return insets;
+        });
+        setContentView(root);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = label(getString(R.string.title), 22);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        root.addView(header);
+        status = label(getString(R.string.starting), 12);
+        status.setTextColor(Color.LTGRAY);
+        root.addView(status);
+        selectedContact = label(getString(R.string.no_contact_selected), 14);
+        root.addView(selectedContact);
+        contentScroll = new ScrollView(this);
+        contentScroll.setFillViewport(true);
+        root.addView(contentScroll, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        LinearLayout content = panel();
+        contentScroll.addView(content);
+        chatsPanel = panel();
+        messagesPanel = panel();
+        callsPanel = panel();
+        contactsPanel = panel();
+        settingsPanel = panel();
+        content.addView(chatsPanel);
+        content.addView(messagesPanel);
+        content.addView(callsPanel);
+        content.addView(contactsPanel);
+        content.addView(settingsPanel);
+        LinearLayout tabs = new LinearLayout(this);
+        chatsTab = button(getString(R.string.messages_tab));
+        contactsTab = button(getString(R.string.contacts_tab));
+        callsTab = button(getString(R.string.calls_tab));
+        settingsTab = button(getString(R.string.settings));
+        for (Button tab : new Button[]{chatsTab, contactsTab, callsTab, settingsTab}) {
+            tab.setTextSize(12);
+            tab.setPadding(0, 0, 0, 0);
+            tabs.addView(tab, new LinearLayout.LayoutParams(0, dp(52), 1));
+        }
+        root.addView(tabs);
+        chatsTab.setOnClickListener(v -> showPanel(chatsPanel));
+        callsTab.setOnClickListener(v -> showPanel(callsPanel));
+        contactsTab.setOnClickListener(v -> showPanel(contactsPanel));
+        settingsTab.setOnClickListener(v -> showPanel(settingsPanel));
+
+        chatsList = panel();
+        chatsPanel.addView(chatsList);
+
+        address = label("", 14);
+        Button setupScan = button(getString(R.string.scan_setup));
+        setupScan.setOnClickListener(v -> { scanningSetup = true; requestScan(); });
+        settingsPanel.addView(label(getString(R.string.warning), 14));
+        Button advanced = button(getString(R.string.show_advanced));
+        settingsPanel.addView(advanced);
+        LinearLayout advancedPanel = panel();
+        advancedPanel.setVisibility(View.GONE);
+        advanced.setOnClickListener(v -> {
+            boolean show = advancedPanel.getVisibility() != View.VISIBLE;
+            advancedPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+            advanced.setText(show ? R.string.hide_advanced : R.string.show_advanced);
+        });
+        settingsPanel.addView(advancedPanel);
+        advancedPanel.addView(setupScan);
+        advancedPanel.addView(address);
+        showQr = button(getString(R.string.show_qr));
+        showQr.setOnClickListener(v -> showKeyQr());
+        advancedPanel.addView(showQr);
+        Button invite = button(getString(R.string.invite_contact));
+        invite.setOnClickListener(v -> showInviteQr());
+        scan = button(getString(R.string.scan_contact));
+        scan.setOnClickListener(v -> { scanningSetup = false; requestScan(); });
+        LinearLayout contactActions = new LinearLayout(this);
+        scan.setTextSize(13);
+        invite.setTextSize(13);
+        contactActions.addView(scan, new LinearLayout.LayoutParams(0, dp(48), 1));
+        contactActions.addView(invite, new LinearLayout.LayoutParams(0, dp(48), 1));
+        contactsPanel.addView(contactActions);
+        contactsList = panel();
+        contactsPanel.addView(contactsList);
+        advancedPanel.addView(label(getString(R.string.direct_settings), 14));
+        peerAddress = field(getString(R.string.peer_address_hint), InputType.TYPE_CLASS_PHONE);
+        advancedPanel.addView(peerAddress);
+        port = field(getString(R.string.port_hint), InputType.TYPE_CLASS_NUMBER);
+        port.setText(R.string.default_port);
+        advancedPanel.addView(port);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER);
+        listen = button(getString(R.string.listen));
+        connect = button(getString(R.string.connect));
+        actions.addView(listen, new LinearLayout.LayoutParams(0, dp(48), 1));
+        actions.addView(connect, new LinearLayout.LayoutParams(0, dp(48), 1));
+        advancedPanel.addView(actions);
+        listen.setOnClickListener(v -> open(false));
+        connect.setOnClickListener(v -> open(true));
+
+        Button reset = button(getString(R.string.reset));
+        reset.setOnClickListener(v -> resetConnection());
+        advancedPanel.addView(reset);
+
+        LinearLayout relayPanel = new LinearLayout(this);
+        relayPanel.setOrientation(LinearLayout.VERTICAL);
+        relayPanel.addView(label(getString(R.string.internet_section), 13));
+        relayHost = field(getString(R.string.relay_host), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        relayHost.setText(R.string.default_relay_host);
+        relayPanel.addView(relayHost);
+        relayPort = field(getString(R.string.relay_port), InputType.TYPE_CLASS_NUMBER);
+        relayPort.setText("41415");
+        relayPanel.addView(relayPort);
+        relayRoom = field(getString(R.string.relay_room), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        relayRoom.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        relayRoom.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        relayPanel.addView(relayRoom);
+        turnAddress = field(getString(R.string.turn_address), InputType.TYPE_CLASS_PHONE);
+        turnAddress.setText(R.string.default_turn_address);
+        relayPanel.addView(turnAddress);
+        turnPort = field(getString(R.string.turn_port), InputType.TYPE_CLASS_NUMBER);
+        turnPort.setText("3478");
+        relayPanel.addView(turnPort);
+        turnUser = field(getString(R.string.turn_user), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        relayPanel.addView(turnUser);
+        turnPassword = field(getString(R.string.turn_password), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        turnPassword.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        relayPanel.addView(turnPassword);
+        LinearLayout relayActions = new LinearLayout(this);
+        relayListen = button(getString(R.string.relay_listen));
+        relayConnect = button(getString(R.string.relay_connect));
+        relayActions.addView(relayListen, new LinearLayout.LayoutParams(0, dp(48), 1));
+        relayActions.addView(relayConnect, new LinearLayout.LayoutParams(0, dp(48), 1));
+        relayPanel.addView(relayActions);
+        relayListen.setOnClickListener(v -> openRelay(false));
+        relayConnect.setOnClickListener(v -> openRelay(true));
+        Button saveSettings = button(getString(R.string.save_settings));
+        saveSettings.setOnClickListener(v -> saveManualSettings());
+        relayPanel.addView(saveSettings);
+        advancedPanel.addView(relayPanel);
+
+        messagesPanel.addView(label(getString(R.string.messages), 13));
+        messagesPanel.addView(label(getString(R.string.messages_temporary), 13));
+        historyWarning = label("", 13);
+        messagesPanel.addView(historyWarning);
+        olderMessages = button(getString(R.string.older_messages));
+        olderMessages.setEnabled(false);
+        olderMessages.setOnClickListener(v -> loadHistory(peerKey, generation, oldestMessage, true));
+        messagesPanel.addView(olderMessages);
+        latestMessages = button(getString(R.string.latest_messages));
+        latestMessages.setEnabled(false);
+        latestMessages.setOnClickListener(v -> loadHistory(peerKey, generation, Long.MAX_VALUE, false));
+        messagesPanel.addView(latestMessages);
+        transcript = label(getString(R.string.no_messages), 15);
+        messagesPanel.addView(transcript);
+        message = field(getString(R.string.message_hint), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        message.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        message.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        messagesPanel.addView(message);
+        send = button(getString(R.string.send));
+        send.setEnabled(false);
+        send.setOnClickListener(v -> sendMessage());
+        messagesPanel.addView(send);
+
+        callsPanel.addView(label(getString(R.string.calls), 13));
+        callsPanel.addView(label(getString(R.string.calls_warning), 13));
+        callStatus = label(getString(R.string.call_idle), 14);
+        callsPanel.addView(callStatus);
+        callButton = button(getString(R.string.call_start));
+        callButton.setOnClickListener(v -> requestCall());
+        callsPanel.addView(callButton);
+        acceptCall = button(getString(R.string.call_accept));
+        acceptCall.setOnClickListener(v -> requestMicrophone(false));
+        callsPanel.addView(acceptCall);
+        declineCall = button(getString(R.string.call_decline));
+        declineCall.setOnClickListener(v -> endCall(true, getString(R.string.call_declined)));
+        callsPanel.addView(declineCall);
+        hangupCall = button(getString(R.string.call_hangup));
+        hangupCall.setOnClickListener(v -> {
+            if (pendingContactCall) {
+                pendingContactCall = false;
+                callStatus.setText(R.string.call_cancelled);
+                updateCallButtons();
+            } else {
+                endCall(true, getString(R.string.call_ended));
+            }
+        });
+        callsPanel.addView(hangupCall);
+        muteCall = button(getString(R.string.call_mute));
+        muteCall.setOnClickListener(v -> {
+            muted = !muted;
+            voiceCall.setMuted(muted);
+            muteCall.setText(muted ? R.string.call_unmute : R.string.call_mute);
+        });
+        callsPanel.addView(muteCall);
+        speakerCall = button(getString(R.string.call_speaker));
+        speakerCall.setOnClickListener(v -> {
+            speaker = !speaker;
+            voiceCall.setSpeaker(speaker);
+            speakerCall.setText(speaker ? R.string.call_earpiece : R.string.call_speaker);
+        });
+        callsPanel.addView(speakerCall);
+        showPanel(contactsPanel);
+        updateCallButtons();
+    }
+
+    private LinearLayout panel() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        return panel;
+    }
+
+    private void showPanel(LinearLayout selected) {
+        if (selected != callsPanel && pendingContactCall) {
+            pendingContactCall = false;
+            callStatus.setText(R.string.call_cancelled);
+            updateCallButtons();
+        }
+        chatsPanel.setVisibility(selected == chatsPanel ? View.VISIBLE : View.GONE);
+        messagesPanel.setVisibility(selected == messagesPanel ? View.VISIBLE : View.GONE);
+        callsPanel.setVisibility(selected == callsPanel ? View.VISIBLE : View.GONE);
+        contactsPanel.setVisibility(selected == contactsPanel ? View.VISIBLE : View.GONE);
+        settingsPanel.setVisibility(selected == settingsPanel ? View.VISIBLE : View.GONE);
+        selectedContact.setVisibility(selected == messagesPanel || selected == callsPanel ? View.VISIBLE : View.GONE);
+        updateTab(chatsTab, selected == chatsPanel || selected == messagesPanel);
+        updateTab(contactsTab, selected == contactsPanel);
+        updateTab(callsTab, selected == callsPanel);
+        updateTab(settingsTab, selected == settingsPanel);
+        if (selected == chatsPanel && appData != null) refreshChats();
+        contentScroll.scrollTo(0, 0);
+    }
+
+    private void updateTab(Button tab, boolean selected) {
+        tab.setSelected(selected);
+        tab.setTypeface(Typeface.DEFAULT, selected ? Typeface.BOLD : Typeface.NORMAL);
+        tab.setBackgroundColor(selected ? HOVER : PANEL);
+    }
+
+    private void loadAppData() {
+        try {
+            appData = new AppStore(this).load();
+            if (appData.has("setup")) applySetup(SetupQr.decode(appData.getString("setup")));
+            JSONArray contacts = appData.has("contacts") ? appData.getJSONArray("contacts") : new JSONArray();
+            for (int i = 0; i < contacts.length(); i++) {
+                JSONObject contact = contacts.getJSONObject(i);
+                if (contact.getString("alias").trim().isEmpty()) throw new JSONException("Empty contact alias");
+                parseKey(contact.getString("key"));
+            }
+            refreshContacts();
+        } catch (IOException | GeneralSecurityException | JSONException | IllegalArgumentException | ProviderException error) {
+            appData = null;
+            Log.e("TabulaRemus", "Could not load settings and contacts", error);
+            status.setText(R.string.settings_load_failed);
+        }
+    }
+
+    private void applySetup(SetupQr setup) {
+        relayHost.setText(setup.host);
+        relayPort.setText(Integer.toString(setup.relayPort));
+        relayRoom.setText(setup.room);
+        turnAddress.setText(setup.address);
+        turnPort.setText(Integer.toString(setup.turnPort));
+        turnUser.setText(setup.user);
+        turnPassword.setText(setup.password);
+    }
+
+    private boolean saveData(JSONObject updated) {
+        if (appData == null) {
+            status.setText(R.string.settings_load_failed);
+            return false;
+        }
+        try {
+            new AppStore(this).save(updated);
+            appData = updated;
+            return true;
+        } catch (IOException | GeneralSecurityException | ProviderException error) {
+            Log.e("TabulaRemus", "Could not save settings and contacts", error);
+            status.setText(R.string.settings_save_failed);
+            return false;
+        }
+    }
+
+    private void saveSetup(SetupQr setup) {
+        if (appData == null) {
+            status.setText(R.string.settings_load_failed);
+            return;
+        }
+        try {
+            JSONObject updated = new JSONObject(appData.toString());
+            updated.put("setup", setup.encode());
+            if (saveData(updated)) {
+                applySetup(setup);
+                status.setText(R.string.settings_saved);
+                showPanel(contactsPanel);
+            }
+        } catch (JSONException error) {
+            Log.e("TabulaRemus", "Could not update setup", error);
+            status.setText(R.string.settings_save_failed);
+        }
+    }
+
+    void importSetup(String payload) {
+        try {
+            saveSetup(SetupQr.decode(payload));
+        } catch (IllegalArgumentException error) {
+            status.setText(R.string.invalid_setup);
+        }
+    }
+
+    private void saveManualSettings() {
+        try {
+            saveSetup(new SetupQr(relayHost.getText().toString().trim(),
+                parseRelayPort(relayPort.getText().toString()), relayRoom.getText().toString().trim().toLowerCase(Locale.ROOT),
+                turnAddress.getText().toString().trim(), parseRelayPort(turnPort.getText().toString()),
+                turnUser.getText().toString().trim(), turnPassword.getText().toString()));
+        } catch (IOException | IllegalArgumentException error) {
+            status.setText(R.string.invalid_setup);
+        }
+    }
+
+    private void refreshContacts() throws JSONException {
+        contactsRevision++;
+        contactsList.removeAllViews();
+        JSONArray contacts = appData.has("contacts") ? appData.getJSONArray("contacts") : new JSONArray();
+        for (int i = 0; i < contacts.length(); i++) {
+            JSONObject contact = contacts.getJSONObject(i);
+            String alias = contact.getString("alias");
+            String key = contact.getString("key");
+            int index = i;
+            LinearLayout row = contactRow(alias);
+            Button entry = rowName(alias);
+            entry.setOnClickListener(v -> selectContact(alias, key));
+            entry.setOnLongClickListener(v -> {
+                new AlertDialog.Builder(this).setTitle(alias)
+                    .setItems(new String[]{getString(R.string.edit_contact), getString(R.string.delete_contact)},
+                        (dialog, choice) -> {
+                            if (choice == 0) editContact(index, alias, key);
+                            else deleteContact(index);
+                        }).show();
+                return true;
+            });
+            row.addView(entry, new LinearLayout.LayoutParams(0, dp(56), 1));
+            Button call = rowAction(getString(R.string.call_start));
+            call.setContentDescription(getString(R.string.call_contact, alias));
+            call.setOnClickListener(v -> selectContact(alias, key, true));
+            row.addView(call, new LinearLayout.LayoutParams(dp(54), dp(48)));
+            Button message = rowAction(getString(R.string.message_action));
+            message.setContentDescription(getString(R.string.message_contact, alias));
+            message.setOnClickListener(v -> selectContact(alias, key));
+            row.addView(message, new LinearLayout.LayoutParams(dp(72), dp(48)));
+            contactsList.addView(row);
+            contactsList.addView(divider());
+        }
+        if (contacts.length() == 0) contactsList.addView(label(getString(R.string.no_contacts), 14));
+        else contactsList.addView(label(getString(R.string.contact_instructions), 13));
+    }
+
+    private LinearLayout contactRow(String alias) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(7), 0, dp(7));
+        TextView avatar = label(initials(alias), 18);
+        avatar.setGravity(Gravity.CENTER);
+        avatar.setPadding(0, 0, 0, 0);
+        avatar.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(PANEL);
+        background.setStroke(dp(1), Color.LTGRAY);
+        avatar.setBackground(background);
+        LinearLayout.LayoutParams avatarSize = new LinearLayout.LayoutParams(dp(48), dp(48));
+        avatarSize.setMarginEnd(dp(10));
+        row.addView(avatar, avatarSize);
+        return row;
+    }
+
+    private String initials(String alias) {
+        String[] parts = alias.trim().split("\\s+");
+        StringBuilder text = new StringBuilder();
+        text.appendCodePoint(parts[0].codePointAt(0));
+        if (parts.length > 1) text.appendCodePoint(parts[parts.length - 1].codePointAt(0));
+        return text.toString().toUpperCase(Locale.getDefault());
+    }
+
+    private Button rowName(String alias) {
+        Button name = button(alias);
+        name.setBackgroundColor(Color.TRANSPARENT);
+        name.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        name.setPadding(0, 0, dp(4), 0);
+        name.setMinWidth(0);
+        name.setTextSize(16);
+        name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        return name;
+    }
+
+    private Button rowAction(String text) {
+        Button action = button(text);
+        action.setBackgroundColor(Color.TRANSPARENT);
+        action.setPadding(0, 0, 0, 0);
+        action.setMinWidth(0);
+        action.setTextSize(12);
+        return action;
+    }
+
+    private View divider() {
+        View divider = new View(this);
+        divider.setBackgroundColor(HOVER);
+        divider.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+        return divider;
+    }
+
+    private void refreshChats() {
+        LinkedHashMap<String, String> aliases = new LinkedHashMap<>();
+        try {
+            JSONArray contacts = appData.has("contacts") ? appData.getJSONArray("contacts") : new JSONArray();
+            for (int i = 0; i < contacts.length(); i++) {
+                JSONObject contact = contacts.getJSONObject(i);
+                aliases.put(contact.getString("key"), contact.getString("alias"));
+            }
+        } catch (JSONException error) {
+            Log.e("TabulaRemus", "Could not load contacts for chats", error);
+            chatsList.removeAllViews();
+            chatsList.addView(label(getString(R.string.settings_load_failed), 14));
+            return;
+        }
+        chatsList.removeAllViews();
+        chatsList.addView(label(getString(R.string.chats_loading), 14));
+        long revision = contactsRevision;
+        Context context = getApplicationContext();
+        historyWorker.execute(() -> {
+            LinkedHashMap<String, ConversationStore.Entry> previews = new LinkedHashMap<>();
+            try (ConversationStore store = new ConversationStore(context)) {
+                for (String key : aliases.keySet()) {
+                    ConversationStore.Entry entry = store.latest(key);
+                    if (entry != null) previews.put(key, entry);
+                }
+                List<Map.Entry<String, ConversationStore.Entry>> ordered = new ArrayList<>(previews.entrySet());
+                ordered.sort((first, second) -> Long.compare(second.getValue().id, first.getValue().id));
+                runOnUiThread(() -> {
+                    if (revision != contactsRevision || isFinishing() || isDestroyed()) return;
+                    chatsList.removeAllViews();
+                    if (ordered.isEmpty()) chatsList.addView(label(getString(R.string.no_chats), 14));
+                    for (Map.Entry<String, ConversationStore.Entry> chat : ordered) {
+                        String key = chat.getKey();
+                        String alias = aliases.get(key);
+                        ConversationStore.Entry last = chat.getValue();
+                        LinearLayout row = contactRow(alias);
+                        LinearLayout details = panel();
+                        Button name = rowName(alias);
+                        name.setOnClickListener(v -> selectContact(alias, key));
+                        details.addView(name, new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
+                        TextView preview = label(last.own ? getString(R.string.own_message, last.text) : last.text, 13);
+                        preview.setTextColor(Color.LTGRAY);
+                        preview.setPadding(0, 0, 0, 0);
+                        preview.setSingleLine(true);
+                        preview.setEllipsize(TextUtils.TruncateAt.END);
+                        details.addView(preview);
+                        row.addView(details, new LinearLayout.LayoutParams(0,
+                            LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+                        row.setOnClickListener(v -> selectContact(alias, key));
+                        chatsList.addView(row);
+                        chatsList.addView(divider());
+                    }
+                });
+            } catch (IOException | GeneralSecurityException | SQLiteException | ProviderException | IllegalStateException error) {
+                Log.e("TabulaRemus", "Could not load chat previews", error);
+                runOnUiThread(() -> {
+                    if (revision != contactsRevision || isFinishing() || isDestroyed()) return;
+                    chatsList.removeAllViews();
+                    chatsList.addView(label(getString(R.string.history_load_failed), 14));
+                });
+            }
+        });
+    }
+
+    private void selectContact(String alias, String key) {
+        selectContact(alias, key, false);
+    }
+
+    private void selectContact(String alias, String key, boolean call) {
+        if (appData == null) {
+            status.setText(R.string.settings_load_failed);
+            return;
+        }
+        if (ownKey.equalsIgnoreCase(key)) {
+            status.setText(R.string.contact_own_key);
+            return;
+        }
+        if (key.equalsIgnoreCase(peerKey) && connection != null
+                && (connection.isConnected() || automaticConnecting)) {
+            selectedContact.setText(getString(R.string.selected_contact, alias));
+            showPanel(call ? callsPanel : messagesPanel);
+            if (call && callId == null) {
+                if (connection.isConnected()) {
+                    requestCall();
+                } else {
+                    pendingContactCall = true;
+                    callStatus.setText(R.string.call_waiting_contact);
+                    updateCallButtons();
+                }
+            }
+            return;
+        }
+        peerKey = key;
+        resetConnection();
+        if (connection == null) return;
+        selectedContact.setText(getString(R.string.selected_contact, alias));
+        showPanel(call ? callsPanel : messagesPanel);
+        loadHistory(key, generation, Long.MAX_VALUE, false);
+        if (call) {
+            pendingContactCall = true;
+            callStatus.setText(R.string.call_waiting_contact);
+            updateCallButtons();
+        }
+        openAutomatic(key);
+    }
+
+    private void editContact(int index, String alias, String key) {
+        editContact(index, alias, key, null, false);
+    }
+
+    private void editContact(int index, String alias, String key, SetupQr invitedSetup) {
+        editContact(index, alias, key, invitedSetup, true);
+    }
+
+    private void editContact(int index, String alias, String key, SetupQr invitedSetup, boolean reply) {
+        LinearLayout form = panel();
+        EditText aliasField = field(getString(R.string.contact_alias), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        aliasField.setText(alias);
+        form.addView(aliasField);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(index < 0 ? R.string.add_contact : R.string.edit_contact)
+            .setView(form).setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.save, null).create();
+        contactDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (contactDialog == dialog) contactDialog = null;
+        });
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String name = aliasField.getText().toString().trim();
+            String publicKey = key.replaceAll("\\s", "").toLowerCase(Locale.ROOT);
+            try {
+                if (appData == null) throw new IOException(getString(R.string.settings_load_failed));
+                if (name.isEmpty() || name.length() > 80) throw new IOException(getString(R.string.invalid_alias));
+                parseKey(publicKey);
+                if (publicKey.equals(ownKey)) throw new IOException(getString(R.string.contact_own_key));
+                JSONObject updated = new JSONObject(appData.toString());
+                JSONArray contacts = updated.has("contacts") ? updated.getJSONArray("contacts") : new JSONArray();
+                for (int i = 0; i < contacts.length(); i++) {
+                    if (i != index && publicKey.equals(contacts.getJSONObject(i).getString("key"))) {
+                        throw new IOException(getString(R.string.contact_duplicate));
+                    }
+                }
+                JSONObject contact = new JSONObject().put("alias", name).put("key", publicKey);
+                if (index < 0) contacts.put(contact);
+                else contacts.put(index, contact);
+                updated.put("contacts", contacts);
+                boolean setupChanged = invitedSetup != null
+                    && !invitedSetup.encode().equals(updated.optString("setup"));
+                if (invitedSetup != null) updated.put("setup", invitedSetup.encode());
+                if (saveData(updated)) {
+                    if (invitedSetup != null) applySetup(invitedSetup);
+                    if (setupChanged) {
+                        resetConnection();
+                        selectedContact.setText(R.string.no_contact_selected);
+                    }
+                    refreshContacts();
+                    dialog.dismiss();
+                    status.setText(R.string.contact_saved);
+                    if (reply) showKeyQr(true);
+                }
+            } catch (IOException | JSONException error) {
+                aliasField.setError(error.getMessage());
+            }
+        }));
+        dialog.show();
+    }
+
+    private void deleteContact(int index) {
+        if (appData == null) return;
+        try {
+            JSONObject updated = new JSONObject(appData.toString());
+            JSONArray contacts = updated.getJSONArray("contacts");
+            contacts.remove(index);
+            if (saveData(updated)) {
+                refreshContacts();
+                status.setText(R.string.contact_deleted);
+            }
+        } catch (JSONException error) {
+            Log.e("TabulaRemus", "Could not remove contact", error);
+            status.setText(R.string.settings_save_failed);
+        }
+    }
+
+    private void resetConnection() {
+        endCall(false, getString(R.string.call_idle));
+        long current = ++generation;
+        closeConnection();
+        callWifi = null;
+        callNetwork = null;
+        callTurn = null;
+        relayMode = false;
+        automaticRelay = false;
+        automaticConnecting = false;
+        messages.clear();
+        transcript.setText(R.string.no_messages);
+        historyWarning.setText("");
+        olderMessages.setEnabled(false);
+        latestMessages.setEnabled(false);
+        oldestMessage = 0;
+        send.setEnabled(false);
+        scan.setEnabled(false);
+        showQr.setEnabled(false);
+        listen.setEnabled(false);
+        connect.setEnabled(false);
+        relayListen.setEnabled(false);
+        relayConnect.setEnabled(false);
+        ownKey = "";
+        final String messagePeer = peerKey;
+        RemusConnection.Listener listener = new RemusConnection.Listener() {
+            private void update(Runnable action) {
+                runOnUiThread(() -> {
+                    if (generation == current && !isFinishing() && !isDestroyed()) action.run();
+                });
+            }
+            @Override public void onConnected() {
+                update(() -> {
+                    automaticConnecting = false;
+                    status.setText(R.string.connected);
+                    send.setEnabled(true);
+                    if (pendingContactCall && resumed && callsPanel.getVisibility() == View.VISIBLE) {
+                        pendingContactCall = false;
+                        requestCall();
+                    }
+                    updateCallButtons();
+                });
+            }
+            @Override public void onMessage(String text) {
+                saveMessage(messagePeer, current, false, text, null);
+            }
+            @Override public void onCallSignal(CallSignal signal) {
+                update(() -> receiveCallSignal(signal));
+            }
+            @Override public void onError(String error) {
+                update(() -> status.setText(error));
+            }
+            @Override public void onClosed() {
+                update(() -> {
+                    automaticConnecting = false;
+                    send.setEnabled(false);
+                    listen.setEnabled(false);
+                    connect.setEnabled(false);
+                    relayListen.setEnabled(false);
+                    relayConnect.setEnabled(false);
+                    status.append(getString(R.string.disconnected));
+                    endCall(false, getString(R.string.call_connection_lost));
+                });
+            }
+        };
+        try {
+            byte[] privateKey = new IdentityStore(this).loadOrCreate();
+            try {
+                connection = new RemusConnection(listener, privateKey);
+            } finally {
+                Arrays.fill(privateKey, (byte) 0);
+            }
+            ownKey = hex(connection.publicKey());
+            scan.setEnabled(true);
+            showQr.setEnabled(true);
+            listen.setEnabled(true);
+            connect.setEnabled(true);
+            relayListen.setEnabled(true);
+            relayConnect.setEnabled(true);
+            status.setText(R.string.exchange_keys);
+            updateAddress();
+        } catch (IOException | GeneralSecurityException | IllegalStateException | ProviderException error) {
+            Log.e("TabulaRemus", "Could not load identity", error);
+            closeConnection();
+            status.setText(R.string.identity_unavailable);
+        }
+        updateCallButtons();
+    }
+
+    private void closeConnection() {
+        RemusConnection old = connection;
+        connection = null;
+        if (old != null) connectionCloser.execute(old::close);
+    }
+
+    private void updateAddress() {
+        try {
+            Wifi wifi = wifi();
+            address.setText(getString(R.string.wifi_address, wifi.address.getHostAddress()));
+        } catch (IOException error) {
+            address.setText(error.getMessage());
+        }
+    }
+
+    private void open(boolean initiator) {
+        final byte[] key;
+        final int selectedPort;
+        final Wifi wifi;
+        final Inet4Address remote;
+        try {
+            key = parseKey(peerKey);
+            selectedPort = Integer.parseInt(port.getText().toString());
+            if (selectedPort < 1024 || selectedPort > 65535) throw new IOException(getString(R.string.invalid_port_range));
+            wifi = wifi();
+            remote = initiator ? parseAddress(peerAddress.getText().toString()) : null;
+            if (initiator && (!sameSubnet(wifi.address, remote, wifi.prefix)
+                    || wifi.address.equals(remote))) {
+                throw new IOException(getString(R.string.wrong_subnet));
+            }
+        } catch (NumberFormatException error) {
+            status.setText(R.string.invalid_port);
+            return;
+        } catch (IOException error) {
+            status.setText(error.getMessage());
+            return;
+        }
+        address.setText(getString(R.string.wifi_address, wifi.address.getHostAddress()));
+        callWifi = wifi;
+        callNetwork = wifi.network;
+        callTurn = null;
+        relayMode = false;
+        automaticRelay = false;
+        listen.setEnabled(false);
+        connect.setEnabled(false);
+        relayListen.setEnabled(false);
+        relayConnect.setEnabled(false);
+        status.setText(initiator ? R.string.connecting : R.string.listening);
+        RemusConnection active = connection;
+        long current = generation;
+        networkWorker.execute(() -> {
+            try {
+                Socket socket;
+                if (initiator) {
+                    socket = wifi.network.getSocketFactory().createSocket();
+                    active.setSocket(socket);
+                    socket.connect(new InetSocketAddress(remote, selectedPort), 10000);
+                } else {
+                    ServerSocket server = new ServerSocket();
+                    active.setServer(server);
+                    server.bind(new InetSocketAddress(wifi.address, selectedPort), 1);
+                    server.setSoTimeout(120000);
+                    socket = server.accept();
+                    if (!(socket.getInetAddress() instanceof Inet4Address)
+                            || !sameSubnet(wifi.address, (Inet4Address) socket.getInetAddress(), wifi.prefix)) {
+                        socket.close();
+                        throw new IOException(getString(R.string.wrong_incoming_subnet));
+                    }
+                }
+                active.run(socket, key, initiator);
+            } catch (IOException | SecurityException error) {
+                active.close();
+                runOnUiThread(() -> {
+                    if (generation == current && !isFinishing() && !isDestroyed()) {
+                        status.setText(getString(R.string.connection_failed, error.getMessage()));
+                    }
+                });
+            }
+        });
+    }
+
+    private void openAutomatic(String peer) {
+        final byte[] key;
+        final Network network;
+        final String turnIp;
+        try {
+            key = parseKey(peer);
+            turnIp = parseAddress(getString(R.string.default_turn_address)).getHostAddress();
+            ConnectivityManager manager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            network = manager.getActiveNetwork();
+            NetworkCapabilities capabilities = network == null ? null : manager.getNetworkCapabilities(network);
+            if (capabilities == null || !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    || (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))) {
+                throw new IOException(getString(R.string.relay_network_unavailable));
+            }
+        } catch (IOException error) {
+            status.setText(error.getMessage());
+            if (pendingContactCall) {
+                pendingContactCall = false;
+                callStatus.setText(R.string.call_could_not_connect);
+                updateCallButtons();
+            }
+            return;
+        }
+        callWifi = null;
+        callNetwork = network;
+        relayMode = true;
+        automaticRelay = true;
+        automaticConnecting = true;
+        listen.setEnabled(false);
+        connect.setEnabled(false);
+        relayListen.setEnabled(false);
+        relayConnect.setEnabled(false);
+        status.setText(R.string.relay_connecting);
+        RemusConnection active = connection;
+        long current = generation;
+        boolean initiator = RelayTransport.initiatorFor(ownKey, peer);
+        networkWorker.execute(() -> {
+            try {
+                AutoRelayTransport.Connected connected = AutoRelayTransport.connect(network, active,
+                    getString(R.string.default_relay_host), 41415, key, turnIp, 3479);
+                runOnUiThread(() -> {
+                    if (generation == current && !isFinishing() && !isDestroyed()) callTurn = connected.turn;
+                });
+                active.run(connected.socket, key, initiator);
+            } catch (IOException | SecurityException | IllegalStateException error) {
+                active.close();
+                runOnUiThread(() -> {
+                    if (generation == current && !isFinishing() && !isDestroyed()) {
+                        automaticConnecting = false;
+                        status.setText(getString(R.string.connection_failed, error.getMessage()));
+                        if (pendingContactCall) {
+                            pendingContactCall = false;
+                            callStatus.setText(R.string.call_could_not_connect);
+                            updateCallButtons();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void openRelay(boolean initiator) {
+        openRelay(initiator, false);
+    }
+
+    private void openRelay(boolean initiator, boolean contactRouting) {
+        final byte[] key;
+        final byte[] room;
+        final byte[] localKey;
+        final String host;
+        final int selectedPort;
+        final TurnSettings turn;
+        final Network network;
+        try {
+            key = parseKey(peerKey);
+            localKey = contactRouting ? parseKey(ownKey) : null;
+            try {
+                room = parseKey(relayRoom.getText().toString());
+            } catch (IOException error) {
+                throw new IOException(getString(R.string.relay_invalid_room), error);
+            }
+            host = relayHost.getText().toString().trim();
+            if (!host.matches("[A-Za-z0-9.-]{1,253}")) throw new IOException(getString(R.string.relay_invalid_host));
+            selectedPort = parseRelayPort(relayPort.getText().toString());
+            String turnIp = parseAddress(turnAddress.getText().toString()).getHostAddress();
+            int turnPortNumber = parseRelayPort(turnPort.getText().toString());
+            String user = turnUser.getText().toString().trim();
+            String password = turnPassword.getText().toString();
+            if (user.isEmpty() || user.length() > 256 || password.isEmpty() || password.length() > 256) {
+                throw new IOException(getString(R.string.turn_invalid_credentials));
+            }
+            turn = new TurnSettings(turnIp, turnPortNumber, user, password);
+            ConnectivityManager manager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            network = manager.getActiveNetwork();
+            NetworkCapabilities capabilities = network == null ? null : manager.getNetworkCapabilities(network);
+            if (capabilities == null || !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    || (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))) {
+                throw new IOException(getString(R.string.relay_network_unavailable));
+            }
+        } catch (IOException error) {
+            status.setText(error.getMessage());
+            return;
+        }
+        callWifi = null;
+        callNetwork = network;
+        callTurn = turn;
+        relayMode = true;
+        automaticRelay = false;
+        listen.setEnabled(false);
+        connect.setEnabled(false);
+        relayListen.setEnabled(false);
+        relayConnect.setEnabled(false);
+        status.setText(R.string.relay_connecting);
+        RemusConnection active = connection;
+        long current = generation;
+        networkWorker.execute(() -> {
+            try {
+                Socket socket = contactRouting
+                    ? RelayTransport.connectContact(network, active, host, selectedPort, room,
+                        localKey, key, initiator)
+                    : RelayTransport.connect(network, active, host, selectedPort, room, initiator);
+                active.run(socket, key, initiator);
+            } catch (IOException | SecurityException error) {
+                active.close();
+                runOnUiThread(() -> {
+                    if (generation == current && !isFinishing() && !isDestroyed()) {
+                        status.setText(getString(R.string.connection_failed, error.getMessage()));
+                    }
+                });
+            } finally {
+                Arrays.fill(room, (byte) 0);
+            }
+        });
+    }
+
+    private int parseRelayPort(String text) throws IOException {
+        try {
+            int value = Integer.parseInt(text);
+            if (value >= 1 && value <= 65535) return value;
+        } catch (NumberFormatException ignored) {
+            // Report the same validation error for malformed and out-of-range ports.
+        }
+        throw new IOException(getString(R.string.relay_invalid_port));
+    }
+
+    private void sendMessage() {
+        String text = message.getText().toString();
+        RemusConnection active = connection;
+        long current = generation;
+        String target = peerKey;
+        send.setEnabled(false);
+        sender.execute(() -> {
+            try {
+                active.send(text);
+                saveMessage(target, current, true, text, () -> {
+                        if (message.getText().toString().equals(text)) message.setText("");
+                        send.setEnabled(active.isConnected());
+                });
+            } catch (IOException | IllegalStateException error) {
+                runOnUiThread(() -> {
+                    if (generation == current && !isFinishing() && !isDestroyed()) {
+                        status.setText(getString(R.string.send_failed, error.getMessage()));
+                        send.setEnabled(active.isConnected());
+                    }
+                });
+            }
+        });
+    }
+
+    private void updateCallButtons() {
+        boolean connected = connection != null && connection.isConnected();
+        boolean pending = incomingOffer != null && voiceCall == null && !waitingForMicrophone && !preparingCall;
+        callButton.setEnabled(connected && callId == null && !pendingContactCall);
+        acceptCall.setEnabled(connected && pending);
+        declineCall.setEnabled(connected && pending);
+        hangupCall.setText(pendingContactCall ? R.string.call_cancel : R.string.call_hangup);
+        hangupCall.setEnabled(pendingContactCall || (callId != null && !pending));
+        muteCall.setEnabled(voiceCall != null);
+        speakerCall.setEnabled(voiceCall != null);
+    }
+
+    private void requestCall() {
+        if (connection == null || !connection.isConnected() || callId != null) return;
+        callId = CallSignal.newId();
+        outgoingCall = true;
+        startCallTimeout(callId);
+        requestMicrophone(true);
+    }
+
+    private void requestMicrophone(boolean outgoing) {
+        if (callId == null || outgoing != outgoingCall) return;
+        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_MICROPHONE)) {
+            endCall(!outgoing, getString(R.string.microphone_unavailable));
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            waitingForMicrophone = true;
+            callStatus.setText(R.string.call_permission_request);
+            updateCallButtons();
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MICROPHONE_REQUEST);
+        } else {
+            beginCall();
+        }
+    }
+
+    private void beginCall() {
+        if (preparingCall) return;
+        waitingForMicrophone = false;
+        microphoneGrantedPending = false;
+        final String id = callId;
+        if (id == null || connection == null || !connection.isConnected()) {
+            endCall(false, getString(R.string.call_connection_lost));
+            return;
+        }
+        if (automaticRelay) {
+            preparingCall = true;
+            updateCallButtons();
+            RemusConnection active = connection;
+            Network network = callNetwork;
+            long current = generation;
+            callStatus.setText(R.string.call_connecting);
+            credentialWorker.execute(() -> {
+                try {
+                    TurnSettings fresh = AutoRelayTransport.refreshTurn(network, active,
+                        getString(R.string.default_relay_host), 41415,
+                        getString(R.string.default_turn_address), 3479);
+                    runOnUiThread(() -> {
+                        if (generation == current && id.equals(callId) && resumed && !isDestroyed()) {
+                            callTurn = fresh;
+                            startVoiceCall(id);
+                        }
+                    });
+                } catch (IOException | IllegalStateException | SecurityException error) {
+                    runOnUiThread(() -> {
+                        if (generation == current && id.equals(callId) && !isDestroyed()) {
+                            endCall(true, getString(R.string.call_failed, error.getMessage()));
+                        }
+                    });
+                }
+            });
+            return;
+        }
+        startVoiceCall(id);
+    }
+
+    private void startVoiceCall(String id) {
+        preparingCall = false;
+        try {
+            if (!relayMode && (callWifi == null || !callWifi.address.getHostAddress().equals(connection.localAddress()))) {
+                throw new IOException("The connected Wi-Fi address has changed.");
+            }
+            voiceCall = new VoiceCall(this, callNetwork, connection.localAddress(), connection.remoteAddress(), callTurn,
+                new VoiceCall.Listener() {
+                    @Override public void onDescription(String type, String sdp) {
+                        if (!id.equals(callId)) return;
+                        sendCallSignal(id, type, sdp);
+                    }
+                    @Override public void onConnected() {
+                        if (!id.equals(callId)) return;
+                        callConnected = true;
+                        callStatus.setText(R.string.call_connected);
+                        updateCallButtons();
+                    }
+                    @Override public void onFailure(String error) {
+                        if (id.equals(callId)) endCall(true, getString(R.string.call_failed, error));
+                    }
+                });
+            muted = false;
+            speaker = false;
+            muteCall.setText(R.string.call_mute);
+            speakerCall.setText(R.string.call_speaker);
+            callStatus.setText(outgoingCall ? R.string.call_connecting : R.string.call_answering);
+            if (outgoingCall) voiceCall.makeOffer();
+            else voiceCall.answer(incomingOffer.payload);
+            updateCallButtons();
+        } catch (IOException | IllegalStateException error) {
+            endCall(true, getString(R.string.call_failed, error.getMessage()));
+        }
+    }
+
+    private void receiveCallSignal(CallSignal signal) {
+        if (signal.type.equals("offer")) {
+            if (!resumed || callId != null) {
+                sendCallSignal(signal.id, "decline", "");
+                return;
+            }
+            try {
+                if (relayMode) CallSdp.restrictRelay(signal.payload, callTurn.address, false);
+                else CallSdp.restrict(signal.payload, connection.remoteAddress(), false);
+            } catch (IOException error) {
+                sendCallSignal(signal.id, "decline", "");
+                callStatus.setText(getString(R.string.call_failed, error.getMessage()));
+                return;
+            }
+            callId = signal.id;
+            incomingOffer = signal;
+            outgoingCall = false;
+            callStatus.setText(R.string.call_incoming);
+            startCallTimeout(callId);
+            updateCallButtons();
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.call_incoming_title)
+                .setMessage(R.string.call_incoming)
+                .setPositiveButton(R.string.call_accept, (ignored, which) -> requestMicrophone(false))
+                .setNegativeButton(R.string.call_decline, (ignored, which) ->
+                    endCall(true, getString(R.string.call_declined)))
+                .setOnCancelListener(ignored -> endCall(true, getString(R.string.call_declined)))
+                .create();
+            dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+            incomingCallDialog = dialog;
+            dialog.setOnDismissListener(ignored -> {
+                if (incomingCallDialog == dialog) incomingCallDialog = null;
+            });
+            dialog.show();
+        } else if (signal.id.equals(callId)) {
+            if (signal.type.equals("answer") && outgoingCall && voiceCall != null && !callConnected) {
+                try {
+                    voiceCall.receiveAnswer(signal.payload);
+                    callStatus.setText(R.string.call_answering);
+                } catch (IOException | IllegalStateException error) {
+                    endCall(true, getString(R.string.call_failed, error.getMessage()));
+                }
+            } else if (signal.type.equals("decline")) {
+                endCall(false, getString(R.string.call_peer_declined));
+            } else if (signal.type.equals("hangup")) {
+                endCall(false, getString(R.string.call_peer_ended));
+            }
+        }
+    }
+
+    private void startCallTimeout(String id) {
+        main.postDelayed(() -> {
+            if (id.equals(callId) && !callConnected) endCall(true, getString(R.string.call_timeout));
+        }, 45000);
+    }
+
+    private void sendCallSignal(String id, String type, String payload) {
+        final CallSignal signal;
+        try {
+            signal = new CallSignal(id, type, payload);
+        } catch (IOException error) {
+            if (id.equals(callId)) endCall(false, getString(R.string.call_failed, error.getMessage()));
+            return;
+        }
+        RemusConnection active = connection;
+        long current = generation;
+        if (active == null) return;
+        sender.execute(() -> {
+            try {
+                active.sendCallSignal(signal);
+            } catch (IOException | IllegalStateException error) {
+                runOnUiThread(() -> {
+                    if (generation == current && !isFinishing() && !isDestroyed()) {
+                        if (id.equals(callId)) endCall(false, getString(R.string.call_failed, error.getMessage()));
+                        else callStatus.setText(getString(R.string.call_failed, error.getMessage()));
+                    }
+                });
+            }
+        });
+    }
+
+    private void endCall(boolean notifyPeer, String reason) {
+        String oldId = callId;
+        boolean decline = incomingOffer != null && voiceCall == null;
+        pendingContactCall = false;
+        callId = null;
+        incomingOffer = null;
+        waitingForMicrophone = false;
+        preparingCall = false;
+        microphoneGrantedPending = false;
+        callConnected = false;
+        if (incomingCallDialog != null) {
+            incomingCallDialog.dismiss();
+            incomingCallDialog = null;
+        }
+        if (voiceCall != null) {
+            VoiceCall oldCall = voiceCall;
+            voiceCall = null;
+            try {
+                oldCall.close();
+            } catch (IOException error) {
+                reason = getString(R.string.call_failed, error.getMessage());
+            }
+        }
+        if (notifyPeer && oldId != null && connection != null && connection.isConnected()) {
+            sendCallSignal(oldId, decline ? "decline" : "hangup", "");
+        }
+        callStatus.setText(reason);
+        updateCallButtons();
+    }
+
+    private void showKeyQr() {
+        showKeyQr(false);
+    }
+
+    private void showKeyQr(boolean reply) {
+        try {
+            String localAddress;
+            try {
+                localAddress = reply ? null : wifi().address.getHostAddress();
+            } catch (IOException error) {
+                localAddress = null;
+            }
+            BitMatrix matrix = KeyQr.encode(ownKey, localAddress, 512);
+            showQrImage(matrix, getString(reply ? R.string.finish_adding_title : R.string.qr_title),
+                getString(reply ? R.string.finish_adding_message
+                    : localAddress == null ? R.string.qr_key_only_warning : R.string.qr_share_warning),
+                getString(R.string.qr_description));
+        } catch (WriterException | IllegalArgumentException error) {
+            status.setText(R.string.qr_generation_failed);
+        }
+    }
+
+    private void showInviteQr() {
+        try {
+            BitMatrix matrix = KeyQr.encodeInvitation(ownKey, 512);
+            showQrImage(matrix, getString(R.string.invite_contact),
+                getString(R.string.invite_display_message), getString(R.string.invite_description));
+        } catch (IllegalArgumentException | WriterException error) {
+            Log.e("TabulaRemus", "Could not create invitation", error);
+            status.setText(R.string.qr_generation_failed);
+        }
+    }
+
+    private void showQrImage(BitMatrix matrix, String title, String message, String description) {
+        int width = matrix.getWidth();
+        int height = matrix.getHeight();
+        int[] pixels = new int[width * height];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                pixels[y * width + x] = matrix.get(x, y) ? Color.BLACK : Color.WHITE;
+            }
+        }
+        ImageView image = new ImageView(this);
+        image.setImageBitmap(Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888));
+        image.setAdjustViewBounds(true);
+        image.setContentDescription(description);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(title).setMessage(message).setView(image)
+            .setPositiveButton(android.R.string.ok, null).create();
+        dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        qrDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (qrDialog == dialog) qrDialog = null;
+        });
+        dialog.show();
+    }
+
+    private void requestScan() {
+        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            status.setText(R.string.camera_unavailable);
+        } else if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, CAMERA_REQUEST);
+        } else {
+            startScan();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == CAMERA_REQUEST) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                startScan();
+            } else {
+                status.setText(R.string.camera_permission_denied);
+            }
+        } else if (requestCode == MICROPHONE_REQUEST && waitingForMicrophone) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                if (resumed) beginCall();
+                else microphoneGrantedPending = true;
+            } else {
+                endCall(!outgoingCall, getString(R.string.microphone_permission_denied));
+            }
+        }
+    }
+
+    private void startScan() {
+        BarcodeView camera = new BarcodeView(this);
+        camera.setDecoderFactory(new DefaultDecoderFactory(Collections.singletonList(BarcodeFormat.QR_CODE)));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(scanningSetup ? R.string.scan_setup : R.string.scan_qr)
+            .setMessage(scanningSetup ? R.string.setup_scan_prompt : R.string.scan_prompt)
+            .setView(camera)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create();
+        dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        scannerDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            camera.pause();
+            if (scannerDialog == dialog) scannerDialog = null;
+        });
+        camera.addStateListener(new CameraPreview.StateListener() {
+            @Override public void previewSized() {}
+            @Override public void previewStarted() {}
+            @Override public void previewStopped() {}
+            @Override public void cameraClosed() {}
+            @Override public void cameraError(Exception error) {
+                if (scannerDialog != dialog || !dialog.isShowing()) return;
+                dialog.dismiss();
+                status.setText(getString(R.string.camera_error, error.getMessage()));
+            }
+        });
+        camera.decodeSingle(result -> {
+            if (scannerDialog != dialog || !dialog.isShowing()) return;
+            try {
+                if (scanningSetup) {
+                    dialog.dismiss();
+                    importSetup(result.getText());
+                    return;
+                }
+                if (InviteQr.isInvite(result.getText())) {
+                    InviteQr invite = InviteQr.decode(result.getText());
+                    dialog.dismiss();
+                    acceptInvitation(invite);
+                    return;
+                }
+                KeyQr.SharedKey shared = KeyQr.decode(result.getText());
+                dialog.dismiss();
+                acceptSharedKey(shared);
+                return;
+            } catch (IllegalArgumentException error) {
+                status.setText(scanningSetup ? R.string.invalid_setup : R.string.invalid_qr);
+            }
+            dialog.dismiss();
+        });
+        dialog.show();
+        camera.getLayoutParams().height = dp(320);
+        camera.resume();
+    }
+
+    void acceptSharedKey(KeyQr.SharedKey shared) {
+        if (appData == null) {
+            status.setText(R.string.settings_load_failed);
+            return;
+        }
+        peerAddress.setText(shared.address == null ? "" : shared.address);
+        status.setText(shared.address == null ? R.string.qr_scanned_key_only : R.string.qr_scanned);
+        try {
+            JSONArray contacts = appData.has("contacts") ? appData.getJSONArray("contacts") : new JSONArray();
+            for (int i = 0; i < contacts.length(); i++) {
+                JSONObject contact = contacts.getJSONObject(i);
+                if (contact.getString("key").equalsIgnoreCase(shared.key)) {
+                    editContact(i, contact.getString("alias"), shared.key, null, shared.invitation);
+                    return;
+                }
+            }
+            editContact(-1, "", shared.key, null, shared.invitation);
+        } catch (JSONException error) {
+            Log.e("TabulaRemus", "Could not load scanned contact", error);
+            status.setText(R.string.settings_load_failed);
+        }
+    }
+
+    void acceptInvitation(InviteQr invite) {
+        if (appData == null) {
+            status.setText(R.string.settings_load_failed);
+            return;
+        }
+        String current = appData.optString("setup", "");
+        if (!current.isEmpty() && !current.equals(invite.setup.encode())) {
+            new AlertDialog.Builder(this)
+                .setTitle(R.string.invite_replace_title)
+                .setMessage(R.string.invite_replace_message)
+                .setPositiveButton(R.string.invite_replace,
+                    (dialog, which) -> editInvitedContact(invite))
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+        } else {
+            editInvitedContact(invite);
+        }
+    }
+
+    private void editInvitedContact(InviteQr invite) {
+        try {
+            JSONArray contacts = appData.has("contacts") ? appData.getJSONArray("contacts") : new JSONArray();
+            for (int i = 0; i < contacts.length(); i++) {
+                JSONObject contact = contacts.getJSONObject(i);
+                if (contact.getString("key").equalsIgnoreCase(invite.key)) {
+                    editContact(i, contact.getString("alias"), invite.key, invite.setup);
+                    return;
+                }
+            }
+            editContact(-1, "", invite.key, invite.setup);
+        } catch (JSONException error) {
+            Log.e("TabulaRemus", "Could not load invited contact", error);
+            status.setText(R.string.settings_load_failed);
+        }
+    }
+
+    private void addMessage(String text) {
+        if (messages.size() == 50) messages.removeFirst();
+        messages.addLast(text);
+        StringBuilder builder = new StringBuilder();
+        for (String line : messages) {
+            if (builder.length() != 0) builder.append("\n\n");
+            builder.append(line);
+        }
+        transcript.setText(builder.toString());
+    }
+
+    private void loadHistory(String peer, long current, long before, boolean older) {
+        olderMessages.setEnabled(false);
+        latestMessages.setEnabled(false);
+        Context context = getApplicationContext();
+        historyWorker.execute(() -> {
+            try (ConversationStore store = new ConversationStore(context)) {
+                ConversationStore.Page page = store.load(peer, before);
+                runOnUiThread(() -> {
+                    if (generation == current && !isFinishing() && !isDestroyed()) showHistory(page, older);
+                });
+            } catch (IOException | GeneralSecurityException | SQLiteException | ProviderException | IllegalStateException error) {
+                Log.e("TabulaRemus", "Could not load conversation history", error);
+                runOnUiThread(() -> {
+                    if (generation == current && !isFinishing() && !isDestroyed()) {
+                        historyWarning.setText(R.string.history_load_failed);
+                    }
+                });
+            }
+        });
+    }
+
+    private void saveMessage(String peer, long current, boolean own, String text, Runnable completed) {
+        Context context = getApplicationContext();
+        historyWorker.execute(() -> {
+            ConversationStore.Page page = null;
+            boolean saved = false;
+            try (ConversationStore store = new ConversationStore(context)) {
+                store.append(peer, own, text);
+                saved = true;
+                page = store.load(peer, Long.MAX_VALUE);
+            } catch (IOException | GeneralSecurityException | SQLiteException | ProviderException | IllegalStateException error) {
+                Log.e("TabulaRemus", saved ? "Could not reload conversation history" : "Could not save message", error);
+            }
+            ConversationStore.Page result = page;
+            boolean wasSaved = saved;
+            runOnUiThread(() -> {
+                if (generation != current || isFinishing() || isDestroyed()) return;
+                if (result != null) {
+                    showHistory(result, false);
+                    if (chatsPanel.getVisibility() == View.VISIBLE && appData != null) refreshChats();
+                } else {
+                    addMessage(getString(own ? R.string.own_message : R.string.peer_message, text));
+                    historyWarning.setText(wasSaved ? R.string.history_load_failed : R.string.history_save_failed);
+                }
+                if (completed != null) completed.run();
+            });
+        });
+    }
+
+    private void showHistory(ConversationStore.Page page, boolean older) {
+        messages.clear();
+        transcript.setText(R.string.no_messages);
+        for (ConversationStore.Entry entry : page.entries) {
+            addMessage(getString(entry.own ? R.string.own_message : R.string.peer_message, entry.text));
+        }
+        oldestMessage = page.oldest;
+        olderMessages.setEnabled(page.hasOlder);
+        latestMessages.setEnabled(older);
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder out = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) out.append(String.format(Locale.ROOT, "%02x", value & 0xff));
+        return out.toString();
+    }
+
+    private byte[] parseKey(String value) throws IOException {
+        String input = value.replaceAll("\\s", "");
+        if (input.length() != 64) throw new IOException(getString(R.string.key_length));
+        byte[] key = new byte[32];
+        for (int i = 0; i < key.length; i++) {
+            int high = Character.digit(input.charAt(i * 2), 16);
+            int low = Character.digit(input.charAt(i * 2 + 1), 16);
+            if (high < 0 || low < 0) throw new IOException(getString(R.string.key_hex));
+            key[i] = (byte) ((high << 4) | low);
+        }
+        return key;
+    }
+
+    private Inet4Address parseAddress(String value) throws IOException {
+        String[] parts = value.trim().split("\\.", -1);
+        if (parts.length != 4) throw new IOException(getString(R.string.invalid_address));
+        byte[] bytes = new byte[4];
+        for (int i = 0; i < 4; i++) {
+            if (!parts[i].matches("[0-9]{1,3}")) throw new IOException(getString(R.string.invalid_address));
+            int octet = Integer.parseInt(parts[i]);
+            if (octet > 255) throw new IOException(getString(R.string.invalid_address));
+            bytes[i] = (byte) octet;
+        }
+        return (Inet4Address) InetAddress.getByAddress(bytes);
+    }
+
+    private static boolean sameSubnet(Inet4Address left, Inet4Address right, int prefix) {
+        byte[] a = left.getAddress();
+        byte[] b = right.getAddress();
+        for (int i = 0; i < prefix; i++) {
+            int bit = 7 - (i % 8);
+            if (((a[i / 8] >> bit) & 1) != ((b[i / 8] >> bit) & 1)) return false;
+        }
+        return true;
+    }
+
+    private Wifi wifi() throws IOException {
+        ConnectivityManager manager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        for (Network network : manager.getAllNetworks()) {
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
+            LinkProperties properties = manager.getLinkProperties(network);
+            if (capabilities == null || properties == null
+                    || !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+            for (LinkAddress link : properties.getLinkAddresses()) {
+                InetAddress address = link.getAddress();
+                if (address instanceof Inet4Address && !address.isLoopbackAddress()
+                        && !address.isLinkLocalAddress() && link.getPrefixLength() > 0) {
+                    return new Wifi(network, (Inet4Address) address, link.getPrefixLength());
+                }
+            }
+        }
+        throw new IOException(getString(R.string.wifi_unavailable));
+    }
+
+    private static final class Wifi {
+        final Network network;
+        final Inet4Address address;
+        final int prefix;
+        Wifi(Network network, Inet4Address address, int prefix) {
+            this.network = network;
+            this.address = address;
+            this.prefix = prefix;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (contactDialog != null) contactDialog.dismiss();
+        if (qrDialog != null) qrDialog.dismiss();
+        endCall(false, getString(R.string.call_ended));
+        ++generation;
+        closeConnection();
+        networkWorker.shutdownNow();
+        sender.shutdownNow();
+        credentialWorker.shutdownNow();
+        connectionCloser.shutdown();
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        if (pendingContactCall) {
+            pendingContactCall = false;
+            callStatus.setText(R.string.call_cancelled);
+            updateCallButtons();
+        }
+        if (callId != null && !waitingForMicrophone) endCall(true, getString(R.string.call_background));
+        if (scannerDialog != null) scannerDialog.dismiss();
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        resumed = true;
+        if (microphoneGrantedPending && waitingForMicrophone) beginCall();
+    }
+}

@@ -1,4 +1,9 @@
 /target
+/crates/remus-core/target/
+/crates/remus-android/target/
+/apps/remus-android/.gradle/
+/apps/remus-android/app/build/
+/apps/remus-android/local.properties
 
 
 # Added by cargo

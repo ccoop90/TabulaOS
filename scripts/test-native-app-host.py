@@ -13,6 +13,17 @@ host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
 
 class NativeAppHostTests(unittest.TestCase):
+    def test_surface_hit_testing_uses_the_moved_shell_screen_origin(self):
+        x = Mock()
+        bounds = (0, 31, 430, 600)
+        x.screen_position.return_value = (1600, 331)
+        self.assertTrue(host.point_in_surface(x, 123, bounds, 1610, 341))
+        self.assertFalse(host.point_in_surface(x, 123, bounds, 10, 41))
+        self.assertFalse(host.point_in_surface(x, 123, bounds, 2030, 341))
+        x.screen_position.assert_called_with(123, 0, 31)
+        x.screen_position.return_value = (-200, -100)
+        self.assertTrue(host.point_in_surface(x, 123, bounds, -190, -90))
+
     def test_backgrounding_hides_and_resumes_the_container(self):
         x = Mock()
         state = host.set_container_backgrounded(x, 123, True, False)
@@ -26,6 +37,22 @@ class NativeAppHostTests(unittest.TestCase):
         self.assertFalse(state)
         self.assertEqual(x.call.call_args_list, [
             unittest.mock.call("XMapWindow", 123), unittest.mock.call("XFlush")])
+
+    def test_backgrounded_children_receive_map_events_on_resume(self):
+        x = Mock()
+        x.mapped.side_effect = lambda wid: wid == 42
+        suspended = []
+        host.set_container_backgrounded(x, 123, True, False, [42, 43], suspended)
+        self.assertEqual(suspended, [42])
+        self.assertEqual(x.call.call_args_list, [
+            unittest.mock.call("XUnmapWindow", 42),
+            unittest.mock.call("XUnmapWindow", 123), unittest.mock.call("XFlush")])
+        x.reset_mock()
+        host.set_container_backgrounded(x, 123, False, True, [42, 43], suspended)
+        self.assertEqual(suspended, [])
+        self.assertEqual(x.call.call_args_list, [
+            unittest.mock.call("XMapWindow", 123),
+            unittest.mock.call("XMapWindow", 42), unittest.mock.call("XFlush")])
 
     def test_scoped_theme_preserves_light_dark_and_existing_data_directories(self):
         with tempfile.TemporaryDirectory() as directory:

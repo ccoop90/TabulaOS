@@ -1,0 +1,232 @@
+package org.tabula.remus;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.os.Bundle;
+
+import java.net.Inet4Address;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+public final class CallSmokeRunner extends Instrumentation {
+    private boolean incoming;
+    private TurnSettings turn;
+    private Bundle arguments;
+
+    @Override public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        this.arguments = arguments;
+        incoming = "incoming".equals(arguments.getString("role"));
+        String turnAddress = arguments.getString("turn_address");
+        if (turnAddress != null) {
+            turn = new TurnSettings(turnAddress, Integer.parseInt(arguments.getString("turn_port")),
+                arguments.getString("turn_user"), arguments.getString("turn_password"));
+        }
+        start();
+    }
+
+    @Override public void onStart() {
+        if ("true".equals(arguments.getString("call_notification_delivery_test"))) {
+            String result = CallNotificationDeliverySmoke.run(getTargetContext());
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("call_notification_test"))) {
+            String result = CallNotificationSmoke.run(getTargetContext(),
+                "true".equals(arguments.getString("notification_denied")));
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("mailbox_live_test"))) {
+            String result = MailboxSyncSmoke.runLive(getTargetContext(), arguments.getString("mailbox_host"),
+                Integer.parseInt(arguments.getString("mailbox_port")), arguments.getString("mailbox_certificate"));
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("mailbox_sync_test"))) {
+            String result = MailboxSyncSmoke.run(getTargetContext());
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("conversation_ui_test"))) {
+            String result = ConversationUiSmoke.run(this);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("conversation_store_test"))) {
+            String result = ConversationStoreSmoke.run(getTargetContext());
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("identity_restore_test"))) {
+            String result = IdentityWipeSmoke.run(getTargetContext());
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        String autoTurnHost = arguments.getString("auto_turn_host");
+        if (autoTurnHost != null) {
+            try (RemusConnection identity = new RemusConnection(new RemusConnection.Listener() {
+                @Override public void onConnected() {}
+                @Override public void onMessage(String text) {}
+                @Override public void onError(String error) {}
+                @Override public void onClosed() {}
+            })) {
+                ConnectivityManager manager = (ConnectivityManager) getTargetContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+                Network network = manager.getActiveNetwork();
+                if (network == null) throw new java.io.IOException("No active network");
+                turn = AutoRelayTransport.refreshTurn(network, identity, autoTurnHost,
+                    Integer.parseInt(arguments.getString("auto_relay_port")),
+                    arguments.getString("auto_turn_address"), Integer.parseInt(arguments.getString("auto_turn_port")));
+            } catch (Exception error) {
+                Bundle output = new Bundle();
+                output.putString("result", "Automatic TURN enrollment failed: " + error);
+                finish(Activity.RESULT_CANCELED, output);
+                return;
+            }
+        }
+        if ("true".equals(arguments.getString("app_ui"))) {
+            String result = AppUiSmoke.run(this);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if (arguments.getString("cross_role") != null) {
+            String result = CrossNetworkSmoke.run(this, arguments, turn);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if (arguments.getString("relay_host") != null) {
+            String result = RelaySmoke.run(getTargetContext(), arguments.getString("relay_host"),
+                Integer.parseInt(arguments.getString("relay_port")), arguments.getString("relay_certificate"),
+                "true".equals(arguments.getString("auto_relay")));
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<String> result = new AtomicReference<>();
+        AtomicReference<VoiceCall> caller = new AtomicReference<>();
+        AtomicReference<TestRemoteCall> receiver = new AtomicReference<>();
+        AtomicInteger connected = new AtomicInteger();
+        ConnectivityManager manager = (ConnectivityManager) getTargetContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+        String address = null;
+        Network selectedNetwork = null;
+        for (Network network : manager.getAllNetworks()) {
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
+            LinkProperties properties = manager.getLinkProperties(network);
+            if (capabilities == null || properties == null
+                    || (turn == null && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+                    || (turn != null && !network.equals(manager.getActiveNetwork()))) continue;
+            for (LinkAddress link : properties.getLinkAddresses()) {
+                if (link.getAddress() instanceof Inet4Address && !link.getAddress().isLoopbackAddress()) {
+                    address = link.getAddress().getHostAddress();
+                    selectedNetwork = network;
+                    break;
+                }
+            }
+        }
+        final String wifiAddress = address;
+        final Network wifi = selectedNetwork;
+        final NetworkCapabilities selected = wifi == null ? null : manager.getNetworkCapabilities(wifi);
+        final boolean cellular = selected != null && selected.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+        if (wifiAddress == null) {
+            result.set("No Wi-Fi IPv4 address");
+            done.countDown();
+        } else {
+            runOnMainSync(() -> {
+                try {
+                    VoiceCall voice = new VoiceCall(getTargetContext(), wifi, wifiAddress, wifiAddress, turn, new VoiceCall.Listener() {
+                        @Override public void onDescription(String type, String sdp) {
+                            try {
+                                if (type.equals("offer")) receiver.get().answer(sdp);
+                                else receiver.get().receiveAnswer(sdp);
+                            } catch (Exception error) {
+                                result.set(error.toString());
+                                done.countDown();
+                            }
+                        }
+                        @Override public void onConnected() {
+                            if (connected.incrementAndGet() == 2) {
+                                result.set("PASS: both WebRTC peers connected");
+                                done.countDown();
+                            }
+                        }
+                        @Override public void onFailure(String error) { result.set("VoiceCall: " + error); done.countDown(); }
+                    });
+                    caller.set(voice);
+                    TestRemoteCall peer = new TestRemoteCall(getTargetContext(), wifiAddress, turn, cellular, new TestRemoteCall.Listener() {
+                        @Override public void onDescription(String type, String sdp) {
+                            try {
+                                if (type.equals("offer")) caller.get().answer(sdp);
+                                else caller.get().receiveAnswer(sdp);
+                            } catch (Exception error) {
+                                result.set(error.toString());
+                                done.countDown();
+                            }
+                        }
+                        @Override public void onConnected() {
+                            if (connected.incrementAndGet() == 2) {
+                                result.set("PASS: both WebRTC peers connected");
+                                done.countDown();
+                            }
+                        }
+                        @Override public void onFailure(String error) { result.set("Remote: " + error); done.countDown(); }
+                    });
+                    receiver.set(peer);
+                    if (incoming) peer.makeOffer();
+                    else voice.makeOffer();
+                } catch (Exception error) {
+                    result.set(error.toString());
+                    done.countDown();
+                }
+            });
+        }
+        try {
+            if (!done.await(40, TimeUnit.SECONDS)) result.set("WebRTC offer timed out");
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            result.set("Test interrupted");
+        }
+        runOnMainSync(() -> {
+            VoiceCall first = caller.get();
+            TestRemoteCall second = receiver.get();
+            if (first != null) {
+                try {
+                    first.close();
+                } catch (java.io.IOException error) {
+                    result.set(error.toString());
+                }
+            }
+            if (second != null) second.close();
+        });
+        Bundle output = new Bundle();
+        output.putString("result", result.get());
+        finish(result.get() != null && result.get().startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+    }
+}

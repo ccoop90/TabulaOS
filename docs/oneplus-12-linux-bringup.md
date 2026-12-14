@@ -2,10 +2,13 @@
 
 ## Target and platform boundary
 
-**Primary recovery target:** the last verified working LineageOS installation,
-not a return to OnePlus stock. Its matching signed installer and boot/recovery
-bundle have now been verified offline; see the LineageOS rollback assessment
-below. OEM stock/bootloader restoration is a separate last-resort contingency,
+**Recovery objective:** make the test phone usable again, not necessarily
+restore the exact previous installation. The user accepts a newer LineageOS
+reinstall rather than requiring a perfect rollback. The matching historical
+signed bundle is not currently located; a newer signed installer and companion
+images were verified offline, but reinstall and firmware compatibility remain
+unverified. See the LineageOS rollback assessment below. OEM stock/bootloader
+restoration is a separate last-resort contingency,
 not the normal rollback target. The user has now granted all phone permissions;
 that does not establish technical readiness for experimental boots or writes.
 The authorized ordinary recovery reboot reached its screen. Recovery ADB
@@ -16,6 +19,100 @@ with ADB UID 2000. On 2026-12-03, a later sideload-mode check succeeded, but
 return to Android after a normal reboot request was not observed. The user
 subsequently reported that the sideload screen remained displayed; Android
 later returned and was independently verified on the original build and slot.
+
+### LineageOS-hosted Termux test (2026-12-12)
+
+The test phone runs an ARM64 Ubuntu 24.04 userspace named `tabulaos` through
+Termux `proot-distro`, displayed with Termux:X11. The installed launcher,
+`~/bin/tabulaos`, is sourced from `os/termux/start-tabula.sh`. Open Termux
+and run `~/bin/tabulaos`; Android's Home gesture leaves the session in the
+background. To stop it, return to Termux and press its CTRL key and then C.
+The launcher rejects an already occupied X11 display `:1`, uses the Android
+timezone and cleans up its X11 server when the session exits.
+
+The configured phone has Termux packages `proot-distro`,
+`termux-x11-nightly`, and `xorg-xdpyinfo`, plus the separately installed
+Termux:X11 Android app. The guest has the shell runtime, Openbox, D-Bus,
+Onboard, Thunar, GNOME Calculator, `libglib2.0-bin` and CA certificates.
+This is a record of the configured device, not a complete automated
+installer for a fresh phone. Termux:X11 uses simulated touchscreen input and
+display scale 335, producing a roughly 424-by-872 X11 viewport on this phone.
+
+The guest's llvmpipe renderer crashed, including in an independent graphics
+test. The launcher uses Mesa softpipe instead; rendering and rapid taps are
+slow. Calculator touch input produced 7+8=15, Files opened while Calculator
+remained running, and Calculator resumed with its result. Onboard entered
+digits, but complete keyboard behavior remains unverified. Most Home clients
+are not installed or tested. The Android status bar remains visible; guest
+battery access, audio and Android integration are not established.
+
+PRoot's guest root identity is not Android root or a security sandbox: its
+isolated mode still exposes selected system paths such as `/dev`, `/proc` and
+`/sys`. Android retains its kernel and services. This test does not validate
+a standalone boot, physical Linux drivers, telephony or recovery.
+
+### Current x86 diagnostic rebuild (2026-12-12)
+
+The five pinned source trees were checked and the handset kernel was rebuilt
+on the current Linux x86 host with the official Android `clang-r563880c`
+archive from compiler repository revision
+`9916fb51ccb914d62d35ad9a7b9b21d2ef046928`. The archive passed gzip integrity;
+its locally calculated SHA-256 is
+`a9d1bc41c8961de96f28b58b97eb15b2bf400cc694c93600a2382c30950b51c8`.
+Clang's version matches the reference kernel configuration exactly and its
+ARM64 and ARM test objects have the expected architectures. Flex 2.6.4,
+Bison 3.8.2, M4 1.4.19, pahole 1.25, and libelf development files were staged
+privately; this is not a hermetic host environment.
+
+The reference configuration's SHA-256 is
+`33281c8b60f96682d179745f7a6dc43595c59ef9706530c64404a1898d195fad`.
+After merging the diagnostic fragment and running `olddefconfig`, seven
+configuration entries differed. The intended runtime change is
+`CONFIG_DEVTMPFS=y`; automatic mounting remains disabled. The other
+differences concern link and Rust-availability probes, devtmpfs options, and
+the UAPI header test. The complete comparison and source revisions are recorded
+in `~/tabulaos-oneplus12-build/out/waffle-cross-diagnostic/build-provenance.json`.
+BTF, module versioning, and GKI module protection remain enabled.
+
+The build produced release `6.1.177-g311084c0cf6d`, 376 in-tree modules, and
+161 device trees. The Image and every module passed ARM64 format checks, every
+module reports the expected release, every tree has a valid FDT header and
+size, and all 542 recorded artifact checksums were rechecked. Image SHA-256:
+`68b6f07d745555c0ae1517d328898f895f3dde593614ceebd3311e84fbb89704`.
+The rebuilt Image and current diagnostic ramdisk reached the waiting loop in
+diskless, networkless ARM64 QEMU without the earlier devtmpfs mount error.
+This tests QEMU's virtual hardware, not the handset.
+
+An offline comparison checked all 374 modules in the signed OTA's vendor
+ramdisk. Of 18,400 versioned imports, 17,974 matched an export in the rebuilt
+in-tree symbol table, and the remaining 426 had a matching CRC among exports
+of other modules in that vendor ramdisk. There were no protected-export
+conflicts against the rebuilt kernel's generated GKI list. These are candidate
+matches, not a load-order or complete ABI proof: 310 stock module filenames
+also occur among the rebuilt modules, so the sets must not be blindly mixed.
+Signature policy, dependencies, mutually exclusive modules, firmware,
+device-tree selection and physical driver behavior remain unverified. The
+two detailed offline reports are retained alongside the build output.
+
+For an additional offline check, 376 rebuilt modules and the 64 official
+vendor modules without matching rebuilt filenames were staged separately.
+`depmod` reported no unknown symbols or version disagreements in that
+particular set. It did report three duplicate aliases: two repeated aliases
+within `qcom_q6v5_pas` and a normalized pair within `qcom-i2c-pmic`. This
+mixed set is not a selected boot profile: the vendor module order, GKI load
+policy, firmware, and actual module loading were not validated. The audit
+logs are retained with the kernel output.
+
+The rebuilt Image and tested legacy-LZ4 ramdisk were also packed into a
+boot-v4 experiment, unpacked and byte-compared. Its unsigned image is named
+`UNSIGNED-UNVALIDATED-DO-NOT-BOOT.img` under
+`out/waffle-cross-diagnostic/offline-experiment-NOT-FOR-DEVICE`; SHA-256:
+`e3a086f249836fdb81ccfba23efc3912cb40a2ca65cf390f2540ba18e836764f`.
+The preserved OS/patch header fields are layout metadata, not a security-update
+claim. This image has no verified physical diagnostic path, bootloader
+ramdisk selection, AVB handling, or recovery procedure and is **not for
+handset boot or installation**. No phone reboot, flash, or slot change was
+performed; a subsequent read-only check found Android booted on slot B.
 
 ### Current build validation (2026-11-15)
 
@@ -114,6 +211,51 @@ firmware, reference ABI and physical-device gates remain unresolved. No
 experimental handset boot, flash, sideload or slot change has been performed.
 Phone permissions are now granted; the remaining experiment gates are technical.
 
+#### Offline official-kernel experiment (2026-12-12)
+
+The verified 2026-11-12 LineageOS images were unpacked offline. Their boot-v4
+kernel is an ARM64 image reporting `6.1.177-g311084c0cf6d`, matching the
+running phone's release string, but the OTA incremental build differs. A
+matching release string does not prove identical configuration, ABI, firmware,
+or compatibility. Both reference generic and vendor ramdisks use legacy LZ4.
+
+An unsigned boot-v4 experiment was assembled from that official kernel and the
+storage-nonwriting diagnostic legacy-LZ4 ramdisk. Its unpacked kernel and
+ramdisk match the inputs byte-for-byte; the 35,938,304-byte experimental image
+has SHA-256 `e26c7c3ae66ae00ec5a8e319428a940a3387110a70dd26aea33a7892dc8336e1`.
+It is retained only in session storage under
+`offline-boot-experiment-NOT-FOR-DEVICE/UNVALIDATED-DO-NOT-BOOT.img`.
+It lacks AVB signing and is **not a handset boot or installation image**.
+
+The exact unpacked payload reached the diagnostic waiting loop in diskless,
+networkless generic ARM64 QEMU using its emulated PL011 serial console.
+The official kernel has `CONFIG_DEVTMPFS` disabled, so init reported
+`mount /dev: No such device`; it nevertheless opened a console and reported
+the kernel and `aarch64` in this virtual environment. This does not establish
+which device nodes or console are available on the handset. Its embedded
+configuration has the DWC3 MSM driver modular; no handset USB path was tested.
+The virtual serial result does not resolve physical observability, bootloader
+ramdisk selection, driver safety, recovery, or firmware compatibility.
+No phone boot, flash, or slot change was attempted.
+
+On 2026-12-12, a diskless QEMU `virt` experiment also concatenated the exact
+official vendor legacy-LZ4 ramdisk before the diagnostic legacy-LZ4 ramdisk
+and supplied the result directly to that official kernel. The diagnostic init
+reached its waiting loop. This verifies this particular kernel's handling of
+that composition on virtual hardware, not what the phone's bootloader selects
+or whether its vendor drivers can safely initialize.
+
+The diagnostic init has an explicit `--virtual-usb-test` PID 1 option. It
+binds only `dummy_udc.0`, refuses an existing `/dev/ttyGS0`, and sends the
+diagnostic report over a virtual ACM serial gadget; it does not load modules
+or enable physical USB. The default init path is unchanged. With matching
+Ubuntu ARM64 modules and a separately built `dummy_hcd`, a diskless,
+networkless QEMU guest exercised the option through the virtual CDC-ACM host,
+including disconnect and reconnect. Missing-controller and already-used serial
+device checks fail before configuring a gadget. These are virtual-only tests:
+the normal diagnostic archive does not include those test modules, and this
+option cannot configure the phone's DWC3 controller or provide USB ADB.
+
 #### Diagnostic init and boot-observability review
 
 All three existing diagnostic image hashes were rechecked. Safe newc inspection
@@ -183,6 +325,80 @@ firmware activation, physical USB, full rootfs startup or recovery readiness.
 | Generic/vendor ramdisk selection | Header-v4 `boot` contains 35,645,952 kernel bytes and zero generic ramdisk bytes; the original `init_boot` contains 297,888 generic ramdisk bytes and no kernel. A corrected successor is described above. No verified RAM-only handset procedure selects both the diagnostic generic and native vendor ramdisks. Booting only the kernel component must not be assumed to avoid installed Android ramdisks |
 | Whole-kernel storage behavior | Init does not mount or operate on block devices, but this is not proof that every builtin kernel/driver path is nonwriting |
 | Recovery/authorization | Matching official LineageOS artifacts, current build/slot, all twelve A/B capacities and six active-slot image prefixes verify. Recovery UI and subsequent Android return are confirmed; recovery ADB remains unauthorized. Direct bootloader checks confirm unlocked, non-userspace fastboot on slot B; all twelve capacities match and Android returns successfully at UID 2000. Actual reinstall/rollback counters remain unverified. User granted phone permissions; OEM recovery is separate and experimental-boot technical gates remain |
+
+#### Independent mainline port assessment (2026-12-12)
+
+An independent [OnePlus 12 mainline Linux project at revision
+`d2b54e225963cc1ee2ef06ff22f2937b2e2f9d6a`](https://github.com/advokat11/oneplus12-arch-mainline/tree/d2b54e225963cc1ee2ef06ff22f2937b2e2f9d6a)
+reports working display, touch and USB networking on PJD110/CPH2581
+hardware. These are its author's reports, not validation of this CPH2583,
+TabulaOS, its firmware, or recovery. It also reports missing audio and
+incomplete modem support.
+
+Its installation design writes boot-chain partitions in slot B, disables AVB
+verification in its flash command and uses storage carved from userdata.
+The reported fallback selects slot A. A
+read-only ADB check on this handset on 2026-12-12 found its current working
+LineageOS on **slot B**, so that procedure would target the active recovery
+baseline and its slot-A fallback has not been established here. Do not run
+its installation or recovery scripts on this handset. Port compatibility,
+licensing, a safe storage plan, a verified recovery path and diagnostic
+observability must be established independently before considering any
+adaptation. The report does not authorize or establish a safe temporary boot.
+The locally retained 2026-12-06 workspace and clean rootfs archives passed
+their recorded SHA-256 checks on 2026-12-12. Neither is a verified handset
+recovery image or a current personal-data backup.
+
+The official download server no longer offered the exact 2026-10-29 release
+on 2026-12-12. Its available 2026-11-12 LineageOS 23.2 OTA and six matching
+published boot/recovery images were obtained locally; all seven match the
+official download API's SHA-256 values. The OTA's whole-file signature
+passed the official LineageOS verifier using its published public key, and
+its signed metadata includes `OP595DL1`. Its incremental build is
+`74a0111c47`, not the installed `11b0ffe9d1`. This is a different release:
+firmware/rollback compatibility and the actual reinstall procedure remain
+unverified. Do not treat possession of the files as proof of recoverability.
+
+On 2026-12-12, a read-only comparison confirmed that all six newer standalone
+boot-related images differ from the active slot B partition prefixes of the
+running `11b0ffe9d1` installation. The entire image length was compared in
+each case; `vbmeta.img` covers only 12,288 bytes of its 65,536-byte partition.
+The matching historical installer is not present in the retained workspace
+archive or the checked mounted locations.
+
+The newer signed OTA's payload metadata hash was also verified against its
+signed properties. Its full A/B payload lists 40 target partitions. The target
+hashes for 20 selected firmware images matched the corresponding active-slot
+partition prefixes: `abl`, `xbl`, `hyp`, `tz`, `modem`, `aop`, `aop_config`,
+`bluetooth`, `cpucp`, `cpucp_dtb`, `devcfg`, `dsp`, `featenabler`, `imagefv`,
+`qupfw`, `shrm`, `uefi`, `uefisecapp`, `xbl_config`, and `xbl_ramdump`.
+This compares only each target image's stated length, not any trailing partition
+bytes. Other payload targets, inactive-slot contents, rollback counters and
+actual update or reinstall behavior were not verified. These matches narrow
+the firmware comparison; they do not prove the newer bundle is a safe restore
+or authorize writing it. The device hashes were calculated on-device; no
+partition contents were copied. ADB was returned to UID 2000, and Android
+remained boot-complete on slot B.
+
+On 2026-12-12, a fresh virtual-phone bundle passed image and checksum checks.
+An isolated ARM64 QEMU overlay reached the 448 x 1000 Home screen, and
+HTTPS returned 200. Calculator rendered after more than three minutes and
+pointer input `1+2` produced `3`. Home created the app's hidden marker, but
+the Calculator window remained mapped and visible during the subsequent
+observation; ARM64 app background/resume is not yet verified. The test guest
+was shut down separately; the existing VM bundle and phone were not modified.
+
+On the current x86_64 Linux host, the five pinned kernel, device-tree, module
+and device-configuration source repositories were restored and checked clean
+under `~/tabulaos-oneplus12-build/sources`. Source fetching now supports Linux
+on x86_64 as well as ARM64; this does not change the ARM-only requirements of
+the native kernel and external-module build scripts. The available newer
+official kernel's embedded configuration has the same SHA-256 as both the
+previously recorded configuration and a read-only hash of the running phone's
+`/proc/config.gz` contents
+(`33281c8b60f96682d179745f7a6dc43595c59ef9706530c64404a1898d195fad`).
+Identical configurations and kernel release strings do not prove identical
+kernel binaries, module ABI, firmware, or handset behavior.
 
 #### UART route review (2026-12-03)
 
@@ -2842,17 +3058,30 @@ from `diagnostic-init.c`, a root-owned newc archive, a gzip copy, and SHA256
 checksums in a new output directory. It refuses to overwrite existing output.
 Pass `--legacy-lz4` after the directory to also produce and roundtrip-check a
 legacy-LZ4 archive; this requires the `lz4` and `cmp` tools.
-Run on the Linux host:
+Run on ARM64 Linux with a native C compiler or x86_64 Linux with
+`aarch64-linux-gnu-gcc` and ARM64 static C libraries. `CC` may select another
+compiler executable; the resulting static binary must still be AArch64.
+On x86_64, run the self-test with QEMU user emulation:
 
 ```sh
 sh os/oneplus12/build-diagnostic-initramfs.sh /path/to/new-output
 qemu-aarch64 /path/to/new-output/root/init --self-test
 ```
 
-At PID 1, init attempts only devtmpfs/proc/sysfs mounts, connects the kernel
-console, reports kernel/architecture, and waits. It does not mount block
-devices or start Android, a UI, USB ADB, networking, or radios. It is not a
-complete boot image and must not be flashed directly.
+The diagnostic archive is a development artifact, not an installable image.
+On ARM64, run the init self-test directly instead of using `qemu-aarch64`.
+
+On 2026-12-12, a cross-built archive passed checksums, gzip and legacy-LZ4
+roundtrips, and the init self-test under QEMU user emulation. A diskless,
+networkless QEMU `virt` boot with Ubuntu's generic ARM64 6.8 kernel reached
+the diagnostic PID 1 waiting loop without init mount or console errors.
+This tests neither the handset kernel nor physical hardware or recovery.
+
+By default, PID 1 attempts only devtmpfs/proc/sysfs mounts, connects the kernel
+console, reports kernel/architecture, and waits. The explicit virtual USB test
+option is described above. Init does not mount block devices or start Android,
+a UI, USB ADB, networking, or radios. It is not a complete boot image and
+must not be flashed directly.
 
 The prototype was built in the x86 VM and its AArch64 self-test executed
 under QEMU user emulation. Archive entries, gzip integrity, static ELF
@@ -2963,12 +3192,15 @@ Therefore the matching release string alone does **not** establish an
 identical configuration or reproducible full build.
 
 Both installed and host-baseline kernels have `CONFIG_DEVTMPFS` disabled.
-The storage-nonwriting diagnostic init needs devtmpfs for its device nodes,
-so `os/oneplus12/diagnostic-kernel.config` intentionally enables it in a
+The diagnostic init attempts to mount devtmpfs to provide device nodes, so
+`os/oneplus12/diagnostic-kernel.config` intentionally enables it in a
 **separate diagnostic configuration**. It leaves automatic devtmpfs mounting
 disabled: the diagnostic PID 1 explicitly mounts `/dev`. Merge this fragment
 after the baseline fragments in a separate output directory and rerun
 `olddefconfig` and the core-object test. Preserve the baseline for comparison.
+The later official-kernel QEMU experiment above reached the waiting loop
+without devtmpfs, but device-node and console availability on the handset
+remain unproven.
 This separate test passed under `out/waffle-diagnostic`: devtmpfs is enabled,
 automatic devtmpfs mounting is disabled, and the compiled `init/main.o` is
 AArch64. Its configuration/object hashes are retained in `SMOKE-SHA256SUMS`.

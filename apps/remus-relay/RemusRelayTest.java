@@ -1,0 +1,347 @@
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManagerFactory;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.SecureRandom;
+import java.security.spec.NamedParameterSpec;
+import java.security.spec.XECPublicKeySpec;
+import java.security.interfaces.XECPublicKey;
+import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
+import javax.crypto.KeyAgreement;
+import java.io.DataInputStream;
+
+public final class RemusRelayTest {
+    public static void main(String[] args) throws Exception {
+        Path directory = Files.createTempDirectory("remus-relay-test");
+        Path keystore = directory.resolve("test.p12");
+        try {
+            Process keytool = new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
+                "-genkeypair", "-alias", "test", "-keyalg", "RSA", "-storetype", "PKCS12",
+                "-keystore", keystore.toString(), "-storepass", "testpassword",
+                "-keypass", "testpassword", "-dname", "CN=localhost",
+                "-ext", "SAN=dns:localhost", "-validity", "1")
+                .redirectErrorStream(true).start();
+            keytool.getInputStream().transferTo(OutputStreamSink.INSTANCE);
+            if (!keytool.waitFor(30, TimeUnit.SECONDS) || keytool.exitValue() != 0) {
+                throw new AssertionError("Could not create test certificate");
+            }
+            KeyStore store = KeyStore.getInstance("PKCS12");
+            try (InputStream input = Files.newInputStream(keystore)) {
+                store.load(input, "testpassword".toCharArray());
+            }
+            KeyManagerFactory keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            keys.init(store, "testpassword".toCharArray());
+            TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            trust.init(store);
+            SSLContext context = SSLContext.getInstance("TLS");
+            context.init(keys.getKeyManagers(), trust.getTrustManagers(), null);
+            byte[] room = new byte[32];
+            new SecureRandom().nextBytes(room);
+            byte[] turnSecret = new byte[32];
+            new SecureRandom().nextBytes(turnSecret);
+            Thread thread;
+            try (SSLServerSocket server = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0)) {
+                thread = new Thread(() -> {
+                    try {
+                        new RemusRelay(room, turnSecret).serve(server);
+                    } catch (Exception error) {
+                        if (!server.isClosed()) throw new RuntimeException(error);
+                    }
+                });
+                thread.start();
+                byte[] wrongRoom = room.clone();
+                wrongRoom[0] ^= 1;
+                try (SSLSocket rejected = connect(context, server.getLocalPort(), wrongRoom, 0)) {
+                    if (rejected.getInputStream().read() != -1) throw new AssertionError("Wrong room accepted");
+                }
+                try (SSLSocket first = connect(context, server.getLocalPort(), room, 0);
+                     SSLSocket duplicate = connect(context, server.getLocalPort(), room, 0)) {
+                    if (duplicate.getInputStream().read() != -1) throw new AssertionError("Duplicate role accepted");
+                    try (SSLSocket second = connect(context, server.getLocalPort(), room, 1)) {
+                        if (first.getInputStream().read() != 1 || second.getInputStream().read() != 1) {
+                            throw new AssertionError("Pairing failed");
+                        }
+                        byte[] payload = new byte[4096];
+                        new SecureRandom().nextBytes(payload);
+                        first.getOutputStream().write(payload);
+                        first.getOutputStream().flush();
+                        if (!Arrays.equals(payload, second.getInputStream().readNBytes(payload.length))) {
+                            throw new AssertionError("Forward payload changed");
+                        }
+                        second.getOutputStream().write(payload);
+                        second.getOutputStream().flush();
+                        if (!Arrays.equals(payload, first.getInputStream().readNBytes(payload.length))) {
+                            throw new AssertionError("Reverse payload changed");
+                        }
+                    }
+                    KeyPairGenerator generator = KeyPairGenerator.getInstance("X25519");
+                    KeyPair alice = generator.generateKeyPair();
+                    KeyPair bob = generator.generateKeyPair();
+                    KeyPair impostor = generator.generateKeyPair();
+                    byte[] aliceKey = AutoAuth.encode((XECPublicKey) alice.getPublic());
+                    byte[] bobKey = AutoAuth.encode((XECPublicKey) bob.getPublic());
+                    try (SSLSocket forged = connectAuto(context, server.getLocalPort(), "TRLY3",
+                            aliceKey, bobKey, impostor)) {
+                        if (forged.getInputStream().read() != -1) throw new AssertionError("Forged identity accepted");
+                    }
+                    try (SSLSocket autoFirst = connectAuto(context, server.getLocalPort(), "TRLY3", aliceKey, bobKey, alice);
+                         SSLSocket autoSecond = connectAuto(context, server.getLocalPort(), "TRLY3", bobKey, aliceKey, bob)) {
+                        assertTurn(autoFirst, turnSecret, aliceKey);
+                        assertTurn(autoSecond, turnSecret, bobKey);
+                        autoFirst.getOutputStream().write(87);
+                        autoFirst.getOutputStream().flush();
+                        if (autoSecond.getInputStream().read() != 87) throw new AssertionError("Automatic route failed");
+                    }
+                    try (SSLSocket refresh = connectAuto(context, server.getLocalPort(), "TAUT1",
+                            aliceKey, new byte[32], alice)) {
+                        assertTurn(refresh, turnSecret, aliceKey);
+                    }
+                    byte[] routeA = new byte[32];
+                    byte[] routeB = new byte[32];
+                    Arrays.fill(routeA, (byte) 1);
+                    Arrays.fill(routeB, (byte) 2);
+                    try (SSLSocket a0 = connectContact(context, server.getLocalPort(), room, routeA, 0);
+                         SSLSocket b1 = connectContact(context, server.getLocalPort(), room, routeB, 1);
+                         SSLSocket a1 = connectContact(context, server.getLocalPort(), room, routeA, 1);
+                         SSLSocket b0 = connectContact(context, server.getLocalPort(), room, routeB, 0)) {
+                        if (a0.getInputStream().read() != 1 || a1.getInputStream().read() != 1
+                                || b0.getInputStream().read() != 1 || b1.getInputStream().read() != 1) {
+                            throw new AssertionError("Contact routes did not pair");
+                        }
+                        a0.getOutputStream().write(42);
+                        a0.getOutputStream().flush();
+                        b0.getOutputStream().write(43);
+                        b0.getOutputStream().flush();
+                        if (a1.getInputStream().read() != 42 || b1.getInputStream().read() != 43) {
+                            throw new AssertionError("Contact routes crossed");
+                        }
+                    }
+                }
+            }
+            thread.join(5000);
+            if (thread.isAlive()) throw new AssertionError("Server did not stop");
+            testMailbox(context, directory, room, turnSecret);
+            System.out.println("PASS: relay authentication, pairing, TURN credentials and mailbox protocol");
+        } finally {
+            Files.deleteIfExists(keystore);
+            Files.deleteIfExists(directory);
+        }
+    }
+
+    private static void testMailbox(SSLContext context, Path directory, byte[] room, byte[] turnSecret)
+            throws Exception {
+        Path mailboxDirectory = directory.resolve("mailbox");
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("X25519");
+        KeyPair alice = generator.generateKeyPair();
+        KeyPair bob = generator.generateKeyPair();
+        KeyPair impostor = generator.generateKeyPair();
+        byte[] aliceKey = AutoAuth.encode((XECPublicKey) alice.getPublic());
+        byte[] bobKey = AutoAuth.encode((XECPublicKey) bob.getPublic());
+        byte[] id = new byte[16];
+        id[0] = 4;
+        byte[] ciphertext = new byte[160];
+        new SecureRandom().nextBytes(ciphertext);
+        Thread serverThread;
+        try {
+        try (MailboxStore mailbox = new MailboxStore(mailboxDirectory);
+             SSLServerSocket server = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0)) {
+            serverThread = new Thread(() -> {
+                try {
+                    new RemusRelay(room, turnSecret, mailbox).serve(server);
+                } catch (Exception error) {
+                    if (!server.isClosed()) throw new RuntimeException(error);
+                }
+            });
+            serverThread.start();
+            int port = server.getLocalPort();
+            try (SSLSocket forged = connectAuto(context, port, "TMBX1", aliceKey, bobKey, impostor)) {
+                if (forged.getInputStream().read() != -1) throw new AssertionError("Forged mailbox identity accepted");
+            }
+            sendMailbox(context, port, aliceKey, bobKey, alice, id, ciphertext, 5);
+            try (SSLSocket register = connectAuto(context, port, "TMBX1", bobKey, new byte[32], bob)) {
+                java.io.DataOutputStream output = new java.io.DataOutputStream(register.getOutputStream());
+                output.writeByte(4);
+                output.writeShort(1);
+                output.write(aliceKey);
+                output.flush();
+                if (register.getInputStream().read() != 1) throw new AssertionError("Mailbox registration failed");
+            }
+            sendMailbox(context, port, aliceKey, bobKey, alice, id, ciphertext, 1);
+            sendMailbox(context, port, aliceKey, bobKey, alice, id, ciphertext, 1);
+            byte[] changed = ciphertext.clone();
+            changed[0] ^= 1;
+            sendMailbox(context, port, aliceKey, bobKey, alice, id, changed, 3);
+            if (mailboxCount(context, port, aliceKey, alice) != 0) {
+                throw new AssertionError("Sender read recipient mailbox");
+            }
+            long firstCreated;
+            try (SSLSocket receiver = connectAuto(context, port, "TMBX1", bobKey, new byte[32], bob)) {
+                receiver.getOutputStream().write(2);
+                receiver.getOutputStream().flush();
+                DataInputStream input = new DataInputStream(receiver.getInputStream());
+                if (input.readUnsignedByte() != 1 || input.readUnsignedByte() != 1
+                        || !Arrays.equals(input.readNBytes(32), aliceKey)
+                        || !Arrays.equals(input.readNBytes(16), id)) {
+                    throw new AssertionError("Mailbox record identity changed");
+                }
+                firstCreated = input.readLong();
+                int length = input.readUnsignedShort();
+                if (firstCreated <= 0 || length != ciphertext.length
+                        || !Arrays.equals(input.readNBytes(length), ciphertext)) {
+                    throw new AssertionError("Mailbox record contents changed");
+                }
+            }
+            byte[] nextId = id.clone();
+            nextId[0]++;
+            sendMailbox(context, port, aliceKey, bobKey, alice, nextId, ciphertext, 1);
+            try (SSLSocket receiver = connectAuto(context, port, "TMBX1", bobKey, new byte[32], bob)) {
+                receiver.getOutputStream().write(3);
+                receiver.getOutputStream().write(aliceKey);
+                receiver.getOutputStream().write(id);
+                receiver.getOutputStream().flush();
+                if (receiver.getInputStream().read() != 1) throw new AssertionError("Mailbox ack failed");
+            }
+            try (SSLSocket receiver = connectAuto(context, port, "TMBX1", bobKey, new byte[32], bob)) {
+                java.io.DataOutputStream output = new java.io.DataOutputStream(receiver.getOutputStream());
+                output.writeByte(5);
+                output.writeLong(firstCreated);
+                output.write(aliceKey);
+                output.write(id);
+                output.flush();
+                DataInputStream input = new DataInputStream(receiver.getInputStream());
+                if (input.readUnsignedByte() != 1 || input.readUnsignedByte() != 1
+                        || !Arrays.equals(input.readNBytes(32), aliceKey)
+                        || !Arrays.equals(input.readNBytes(16), nextId)) {
+                    throw new AssertionError("Mailbox cursor fetch failed after acknowledgement");
+                }
+            }
+            try (SSLSocket receiver = connectAuto(context, port, "TMBX1", bobKey, new byte[32], bob)) {
+                receiver.getOutputStream().write(3);
+                receiver.getOutputStream().write(aliceKey);
+                receiver.getOutputStream().write(nextId);
+                receiver.getOutputStream().flush();
+                if (receiver.getInputStream().read() != 1) throw new AssertionError("Second mailbox ack failed");
+            }
+            if (mailboxCount(context, port, bobKey, bob) != 0) throw new AssertionError("Mailbox ack did not persist");
+        }
+        serverThread.join(5000);
+        if (serverThread.isAlive()) throw new AssertionError("Mailbox server did not stop");
+        } finally {
+            if (Files.exists(mailboxDirectory)) {
+                try (var files = Files.newDirectoryStream(mailboxDirectory)) {
+                    for (Path file : files) Files.delete(file);
+                }
+                Files.delete(mailboxDirectory);
+            }
+        }
+    }
+
+    private static void sendMailbox(SSLContext context, int port, byte[] sender, byte[] recipient,
+            KeyPair signer, byte[] id, byte[] ciphertext, int expected) throws Exception {
+        try (SSLSocket socket = connectAuto(context, port, "TMBX1", sender, recipient, signer)) {
+            java.io.DataOutputStream output = new java.io.DataOutputStream(socket.getOutputStream());
+            output.writeByte(1);
+            output.write(id);
+            output.writeShort(ciphertext.length);
+            output.write(ciphertext);
+            output.flush();
+            if (socket.getInputStream().read() != expected) throw new AssertionError("Mailbox put failed");
+        }
+    }
+
+    private static int mailboxCount(SSLContext context, int port, byte[] identity, KeyPair signer)
+            throws Exception {
+        try (SSLSocket socket = connectAuto(context, port, "TMBX1", identity, new byte[32], signer)) {
+            socket.getOutputStream().write(2);
+            socket.getOutputStream().flush();
+            DataInputStream input = new DataInputStream(socket.getInputStream());
+            if (input.readUnsignedByte() != 1) throw new AssertionError("Mailbox fetch failed");
+            return input.readUnsignedByte();
+        }
+    }
+
+    private static SSLSocket connectAuto(SSLContext context, int port, String magic,
+            byte[] own, byte[] target, KeyPair signer) throws Exception {
+        SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket("localhost", port);
+        socket.setSoTimeout(10000);
+        SSLParameters parameters = socket.getSSLParameters();
+        parameters.setEndpointIdentificationAlgorithm("HTTPS");
+        socket.setSSLParameters(parameters);
+        socket.startHandshake();
+        socket.getOutputStream().write(magic.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        socket.getOutputStream().write(own);
+        socket.getOutputStream().write(target);
+        socket.getOutputStream().flush();
+        DataInputStream input = new DataInputStream(socket.getInputStream());
+        byte[] ephemeral = new byte[32];
+        byte[] nonce = new byte[32];
+        input.readFully(ephemeral);
+        input.readFully(nonce);
+        KeyAgreement agreement = KeyAgreement.getInstance("X25519");
+        agreement.init(signer.getPrivate());
+        agreement.doPhase(KeyFactory.getInstance("X25519").generatePublic(
+            new XECPublicKeySpec(NamedParameterSpec.X25519, AutoAuth.decode(ephemeral))), true);
+        byte[] shared = agreement.generateSecret();
+        try {
+            socket.getOutputStream().write(AutoAuth.proof(shared, ephemeral, nonce, own, target));
+            socket.getOutputStream().flush();
+        } finally {
+            Arrays.fill(shared, (byte) 0);
+        }
+        return socket;
+    }
+
+    private static void assertTurn(SSLSocket socket, byte[] secret, byte[] identity) throws Exception {
+        DataInputStream input = new DataInputStream(socket.getInputStream());
+        if (input.readUnsignedByte() != 1) throw new AssertionError("Automatic enrollment failed");
+        String username = input.readUTF();
+        String password = input.readUTF();
+        String[] parts = username.split(":", -1);
+        long expiry = Long.parseLong(parts[0]);
+        if (parts.length != 2 || expiry < System.currentTimeMillis() / 1000 + 86300
+                || !Arrays.equals(new String[]{username, password}, AutoAuth.turnCredentials(secret, identity, expiry))) {
+            throw new AssertionError("Invalid TURN credentials");
+        }
+    }
+
+    private static SSLSocket connect(SSLContext context, int port, byte[] room, int role) throws Exception {
+        return connect(context, port, room, null, role);
+    }
+
+    private static SSLSocket connectContact(SSLContext context, int port, byte[] room, byte[] route, int role)
+            throws Exception {
+        return connect(context, port, room, route, role);
+    }
+
+    private static SSLSocket connect(SSLContext context, int port, byte[] room, byte[] route, int role)
+            throws Exception {
+        SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket("localhost", port);
+        socket.setSoTimeout(10000);
+        SSLParameters parameters = socket.getSSLParameters();
+        parameters.setEndpointIdentificationAlgorithm("HTTPS");
+        socket.setSSLParameters(parameters);
+        socket.startHandshake();
+        socket.getOutputStream().write((route == null ? "TRLY1" : "TRLY2").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        socket.getOutputStream().write(room);
+        if (route != null) socket.getOutputStream().write(route);
+        socket.getOutputStream().write(role);
+        socket.getOutputStream().flush();
+        return socket;
+    }
+
+    private static final class OutputStreamSink extends java.io.OutputStream {
+        static final OutputStreamSink INSTANCE = new OutputStreamSink();
+        @Override public void write(int value) {}
+    }
+}

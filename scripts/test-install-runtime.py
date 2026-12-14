@@ -1,3 +1,4 @@
+import gzip
 import os
 from pathlib import Path
 import shutil
@@ -25,6 +26,88 @@ ASSETS = (
 
 @unittest.skipUnless(os.name == "posix", "runtime installer requires Linux/POSIX tools")
 class RuntimeInstallTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cpio") and shutil.which("lsinitramfs"),
+                         "requires cpio and lsinitramfs")
+    def test_virtual_image_rtc_check_handles_compressed_and_uncompressed_initramfs(self):
+        script = (ROOT / "os/virtual-phone/build-image.sh").read_text()
+        start = script.index("has_rtc_driver() {")
+        end = script.index("\n}\n", start) + len("\n}")
+        function = script[start:end]
+        contents = self.root / "archive"
+        driver = contents / "usr/lib/modules/test/rtc-pl031.ko.zst"
+        driver.parent.mkdir(parents=True)
+        driver.write_bytes(b"test driver")
+
+        def archive(names):
+            return subprocess.run(
+                ["cpio", "-o", "--format=newc", "--quiet"],
+                input="".join(f"{name}\n" for name in names).encode(),
+                cwd=contents, capture_output=True, check=True,
+            ).stdout
+
+        with_driver = archive(["usr/lib/modules/test/rtc-pl031.ko.zst"])
+        early = archive(["usr"])
+        mock_dir = self.root / "no-fallback"
+        mock_dir.mkdir()
+        mock = mock_dir / "lsinitramfs"
+        mock.write_text("#!/bin/sh\nexit 42\n")
+        mock.chmod(0o755)
+        for name, image, expected in (
+            ("uncompressed", with_driver, True),
+            ("compressed", gzip.compress(with_driver), True),
+            ("concatenated", early + gzip.compress(with_driver), True),
+            ("missing", early, False),
+            ("truncated", with_driver[:200], False),
+        ):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.write_bytes(image)
+                env = dict(os.environ)
+                if name == "uncompressed":
+                    env["PATH"] = f"{mock_dir}:{env['PATH']}"
+                result = subprocess.run(
+                    ["bash", "-o", "pipefail", "-c",
+                     function + '\nhas_rtc_driver "$1"', "test", str(path)],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+    def test_existing_system_installer_selects_available_abi_packages(self):
+        script = (ROOT / "os/oneplus12/install-userspace.sh").read_text()
+        start = script.index("select_abi_packages() {")
+        end = script.index("\n}\n", start) + len("\n}")
+        function = script[start:end]
+        mock_dir = self.root / "mock-bin"
+        mock_dir.mkdir()
+        mock = mock_dir / "apt-cache"
+        mock.write_text('''#!/bin/sh
+    name=$2
+    case " $AVAILABLE " in
+        *" $name "*) printf '%s\\n' "$name:" "  Candidate: 1.0" ;;
+        *) printf '%s\\n' "$name:" "  Candidate: (none)" ;;
+    esac
+''')
+        mock.chmod(0o755)
+        env = dict(os.environ, PATH=f"{mock_dir}:{os.environ['PATH']}")
+        legacy = "libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2"
+        modern = "libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64"
+        mixed = "libasound2t64 libatk1.0-0 libatk-bridge2.0-0t64 libcups2"
+        for available in (legacy, modern, mixed):
+            with self.subTest(available=available):
+                result = subprocess.run(
+                    ["sh", "-eu", "-c", function +
+                     '\nselect_abi_packages\nprintf "%s" "$ABI_PACKAGES"'],
+                    env=dict(env, AVAILABLE=available), capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), available)
+        result = subprocess.run(
+            ["sh", "-eu", "-c", function + "\nselect_abi_packages"],
+            env=dict(env, AVAILABLE=""), capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libasound2", result.stderr)
+
     def test_rootfs_remounts_pseudofilesystems_after_debootstrap(self):
         script = (ROOT / "os/oneplus12/build-rootfs.sh").read_text()
         start = script.index("mount_rootfs_pseudofs() {")

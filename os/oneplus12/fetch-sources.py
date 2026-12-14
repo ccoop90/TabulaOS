@@ -1,4 +1,4 @@
-"""Restore manifest-pinned port sources on ARM64 Linux without touching the phone."""
+"""Restore manifest-pinned port sources on Linux without touching the phone."""
 
 import argparse
 import importlib.util
@@ -60,8 +60,8 @@ def main():
     parser.add_argument("build_root", type=Path)
     args = parser.parse_args()
     try:
-        if platform.system() != "Linux" or platform.machine() != "aarch64":
-            raise ValueError("Use the ARM64 Linux build environment.")
+        if platform.system() != "Linux":
+            raise ValueError("Use a Linux build environment.")
         root = args.build_root.resolve()
         sources = root / "sources"
         results = {}

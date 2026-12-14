@@ -196,8 +196,9 @@ def dispatch_accessibility(context):
         context.iteration(False)
 
 class AppHandoff:
-    def __init__(self):
-        self.path = app_open.socket_path()
+    def __init__(self, path=None):
+        self.default_path = app_open.socket_path()
+        self.path = path or self.default_path
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         bound = False
         try:
@@ -218,6 +219,19 @@ class AppHandoff:
             if bound:
                 self.path.unlink()
             raise
+
+    def activate(self):
+        if self.path == self.default_path:
+            return
+        if self.default_path.exists() and not self.default_path.is_symlink():
+            raise RuntimeError("Another legacy app host owns the shared handoff socket.")
+        temporary = self.default_path.with_name(f"{self.default_path.name}.{os.getpid()}.tmp")
+        temporary.symlink_to(self.path)
+        try:
+            temporary.replace(self.default_path)
+        finally:
+            if temporary.is_symlink():
+                temporary.unlink()
 
     def stale_socket(self):
         if not stat.S_ISSOCK(self.path.lstat().st_mode):
@@ -280,6 +294,8 @@ class AppHandoff:
 
     def close(self):
         self.server.close()
+        if self.default_path.is_symlink() and self.default_path.readlink() == self.path:
+            self.default_path.unlink()
         self.path.unlink()
 
 def required_executables(command):
@@ -441,9 +457,19 @@ def windowless_action(since, now):
         return None
     return "kill" if now - since >= WINDOWLESS_KILL_AFTER else "term"
 
-def set_container_backgrounded(x, container, hidden, previous):
+def set_container_backgrounded(x, container, hidden, previous, children=(), suspended=None):
     if hidden != previous:
+        if hidden and suspended is not None:
+            suspended[:] = [wid for wid in children if x.mapped(wid)]
+            for wid in suspended:
+                x.call("XUnmapWindow", wid)
         x.call("XUnmapWindow" if hidden else "XMapWindow", container)
+        if not hidden and suspended is not None:
+            # GTK needs its own map notification to restart painting after resume.
+            for wid in suspended:
+                if x.exists(wid):
+                    x.call("XMapWindow", wid)
+            suspended.clear()
         x.call("XFlush")
     return hidden
 
@@ -690,6 +716,10 @@ def geometry_from(path):
         raise ValueError("Invalid Mobile OS reader surface geometry.")
     return tuple(values)
 
+def point_in_surface(x, parent, bounds, px, py):
+    left, top = x.screen_position(parent, bounds[0], bounds[1])
+    return left <= px < left + bounds[2] and top <= py < top + bounds[3]
+
 def parent_window():
     result = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "^mobile-os-shell$"],
         capture_output=True, text=True, check=True)
@@ -743,6 +773,7 @@ def main():
     closing = args.geometry.with_suffix(".close")
     hidden = args.geometry.with_suffix(".hidden")
     backgrounded = False
+    suspended_windows = []
     opened = False
     close_request = None
     windowless_since = None
@@ -802,9 +833,8 @@ def main():
     def field_selected(px, py):
         nonlocal focus_serial, editable, focused_editor, focused_window
         try:
-            if active_window not in children or not (
-                    bounds[0] <= px < bounds[0] + bounds[2]
-                    and bounds[1] <= py < bounds[1] + bounds[3]):
+            if hidden.is_file() or active_window not in children or not point_in_surface(
+                    x, parent, bounds, px, py):
                 return
             wid = children[active_window]
             if checked("xdotool", "getwindowfocus", "-f").stdout.strip() != str(wid):
@@ -860,7 +890,10 @@ def main():
                 environment["SAL_USE_VCLPLUGIN"] = "gtk3"
             become_subreaper()
             clear_ambient_capabilities()
-            handoff = AppHandoff()
+            handoff = AppHandoff(app_open.socket_path().with_name(
+                f"mobile-os-app-open-{args.geometry.stem}.sock"))
+            handoff.activate()
+            environment["MOBILE_OS_APP_SOCKET"] = str(handoff.path)
             child = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, stdout=output,
                 stderr=output, start_new_session=True)
             launchers.append(child)
@@ -888,8 +921,18 @@ def main():
                         pending_handoffs.pop(process.pid, None)
             deadline = time.monotonic() + APP_WINDOW_TIMEOUT
             while True:
+                if backgrounded and not hidden.is_file():
+                    handoff.activate()
+                was_backgrounded = backgrounded
                 backgrounded = set_container_backgrounded(
-                    x, container, hidden.is_file(), backgrounded)
+                    x, container, hidden.is_file(), backgrounded,
+                    children.values(), suspended_windows)
+                if backgrounded != was_backgrounded:
+                    active_window = None
+                    focused_editor = None
+                    editable = False
+                    focus_serial += 1
+                    publish_input()
                 handoff.poll(launch_handoff)
                 status = child.poll()
                 for process in launchers:
@@ -924,6 +967,9 @@ def main():
                         if wid is None:
                             continue
                         children[window] = wid
+                        if backgrounded:
+                            x.call("XUnmapWindow", wid)
+                            suspended_windows.append(wid)
                         window_sessions[window] = owner
                         window_pids[window] = pid
                         navigation.append(window)

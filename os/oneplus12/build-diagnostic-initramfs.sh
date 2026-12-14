@@ -1,10 +1,15 @@
 #!/bin/sh
 set -eu
 
-if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != aarch64 ]; then
-    echo "error: build diagnostic initramfs on ARM64 Linux" >&2
+if [ "$(uname -s)" != Linux ]; then
+    echo "error: build diagnostic initramfs on Linux" >&2
     exit 1
 fi
+case "$(uname -m)" in
+    aarch64) compiler=${CC:-cc} ;;
+    x86_64) compiler=${CC:-aarch64-linux-gnu-gcc} ;;
+    *) echo "error: supported build hosts are ARM64 and x86_64 Linux" >&2; exit 1 ;;
+esac
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
     echo "usage: sh build-diagnostic-initramfs.sh NEW_OUTPUT_DIRECTORY [--legacy-lz4]" >&2
@@ -20,7 +25,7 @@ case "${2-}" in
     --legacy-lz4) LEGACY_LZ4=1 ;;
     *) echo "error: unknown option '$2'" >&2; exit 1 ;;
 esac
-for tool in cc readelf cpio gzip sha256sum; do
+for tool in "$compiler" readelf cpio gzip sha256sum; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: required tool '$tool' is missing" >&2
         exit 1
@@ -40,9 +45,12 @@ if [ -e "$OUTPUT_DIR" ]; then
 fi
 mkdir -p "$OUTPUT_DIR/root/dev" "$OUTPUT_DIR/root/proc" "$OUTPUT_DIR/root/sys"
 OUTPUT_DIR=$(CDPATH= cd -- "$OUTPUT_DIR" && pwd)
-cc -static -Os -Wall -Wextra -Werror \
+"$compiler" -static -Os -Wall -Wextra -Werror \
     "$SCRIPT_DIR/diagnostic-init.c" -o "$OUTPUT_DIR/root/init"
-readelf -h "$OUTPUT_DIR/root/init" | grep -q 'Machine:.*AArch64'
+if ! readelf -h "$OUTPUT_DIR/root/init" | grep -q 'Machine:.*AArch64'; then
+    echo "error: diagnostic init must be an AArch64 executable" >&2
+    exit 1
+fi
 if readelf -l "$OUTPUT_DIR/root/init" | grep -q INTERP; then
     echo "error: diagnostic init must not require a dynamic loader" >&2
     exit 1

@@ -100,27 +100,17 @@ struct ShellColors {
     toolbar: Vec4,
 }
 
-fn shell_colors(cx: &mut Cx) -> ShellColors {
-    shell_colors_for(base_theme(cx))
+fn shell_colors(_cx: &mut Cx) -> ShellColors {
+    shell_colors_dark()
 }
 
-fn shell_colors_for(theme: BaseTheme) -> ShellColors {
-    if theme == BaseTheme::Light {
-        ShellColors {
-            background: vec4(0.949, 0.949, 0.949, 1.0),
-            text: vec4(0.125, 0.125, 0.125, 1.0),
-            hover: vec4(0.84, 0.84, 0.84, 1.0),
-            line: vec4(0.40, 0.40, 0.40, 1.0),
-            toolbar: vec4(0.90, 0.90, 0.90, 1.0),
-        }
-    } else {
-        ShellColors {
-            background: vec4(0.239, 0.239, 0.239, 1.0),
-            text: vec4(1.0, 1.0, 1.0, 1.0),
-            hover: vec4(0.314, 0.314, 0.314, 1.0),
-            line: vec4(0.6, 0.6, 0.6, 1.0),
-            toolbar: vec4(0.125, 0.129, 0.141, 1.0),
-        }
+fn shell_colors_dark() -> ShellColors {
+    ShellColors {
+        background: vec4(0.239, 0.239, 0.239, 1.0),
+        text: vec4(1.0, 1.0, 1.0, 1.0),
+        hover: vec4(0.314, 0.314, 0.314, 1.0),
+        line: vec4(0.6, 0.6, 0.6, 1.0),
+        toolbar: vec4(0.125, 0.129, 0.141, 1.0),
     }
 }
 
@@ -309,6 +299,17 @@ script_mod! {
                                 }
                                 return #x202124
                             }
+                        }
+                    }
+                    system_status := View{
+                        visible: false
+                        width: Fill height: 28 flow: Right
+                        padding: Inset{left: 12 right: 12}
+                        show_bg: true draw_bg.color: ShellToolbar
+                        View{width: Fill height: Fill}
+                        status_battery := Label{
+                            width: Fit height: Fill align: Align{y: 0.5}
+                            text: "Battery unavailable" draw_text +: {color: ShellText}
                         }
                     }
                     shell_content_scroll := ScrollYView{
@@ -719,6 +720,8 @@ script_mod! {
                                     visible: false
                                     width: Fill height: Fit flow: Down spacing: 8
                                     Label{width: Fill height: Fit text: "SETTINGS"}
+                                    battery_percentage_toggle := PhoneActionButton{text: "Battery percentage: Off"}
+                                    system_settings := PhoneActionButton{text: "GNOME Settings"}
                                     settings_refresh := PhoneActionButton{text: "Refresh hardware status"}
                                     settings_result := Label{width: Fill height: Fit max_lines: 80 text: "Actions require supported drivers and authorized system services."}
                                     Label{width: Fill height: Fit text: "WI-FI"}
@@ -806,7 +809,7 @@ script_mod! {
                             View{width: Fill height: 68 flow: Right spacing: 12
                                 settings_button := UtilityTile{text: "SETTINGS"}
                                 connectivity_button := UtilityTile{text: "DEVICE STATUS"}
-                                appearance_button := UtilityTile{text: "LIGHT THEME"}
+                                View{width: Fill height: 68}
                             }
                             Label{
                                 width: Fill height: Fit max_lines: 8
@@ -931,7 +934,7 @@ pub struct App {
     #[rust]
     battery_display: Option<(f32, battery::Band)>,
     #[rust]
-    theme_refresh_pending: bool,
+    show_battery_percentage: bool,
     #[rust]
     app_usage: Option<AppUsage>,
     #[rust]
@@ -956,7 +959,42 @@ fn first_run_needed(state: Option<&str>) -> Result<bool, &'static str> {
     }
 }
 
+fn battery_percentage_setting(state: Option<&str>) -> Result<bool, &'static str> {
+    match state {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err("Invalid battery percentage setting."),
+    }
+}
+
+fn format_clock_time(hour: u32, minute: u32) -> String {
+    let display_hour = match hour % 12 {
+        0 => 12,
+        value => value,
+    };
+    format!("{display_hour}:{minute:02} {}", if hour < 12 { "AM" } else { "PM" })
+}
+
 impl App {
+    fn refresh_navigation_clock(&mut self, cx: &mut Cx) {
+        let now = makepad_civil_time::local_now();
+        let text = if self.current_screen == AppScreen::Home
+            && !self.ui.widget(cx, ids!(power_settings)).visible()
+        {
+            "Home".to_string()
+        } else {
+            format_clock_time(now.hour, now.minute)
+        };
+        self.ui.label(cx, ids!(navigation_title)).set_text(cx, &text);
+    }
+
+    fn refresh_battery_preference(&mut self, cx: &mut Cx) {
+        self.ui.widget(cx, ids!(system_status)).set_visible(cx, self.show_battery_percentage);
+        self.ui.button(cx, ids!(battery_percentage_toggle)).set_text(
+            cx, if self.show_battery_percentage { "Battery percentage: On" } else { "Battery percentage: Off" });
+        self.update_battery_bar(cx);
+    }
+
     fn refresh_app_tiles(&mut self, cx: &mut Cx) {
         let ordered = self.app_usage.clone().unwrap_or_default().ordered();
         for (slot, (_, _, label)) in home_app_slots().into_iter().zip(ordered) {
@@ -982,17 +1020,6 @@ impl App {
         Ok(())
     }
 
-    fn apply_shell_theme(&mut self, cx: &mut Cx, theme: BaseTheme) {
-        set_base_theme(cx, theme);
-        self.ui.button(cx, ids!(appearance_button)).set_text(
-            cx,
-            if theme == BaseTheme::Light { "DARK THEME" } else { "LIGHT THEME" },
-        );
-        self.calendar_day = None;
-        self.theme_refresh_pending = true;
-        cx.request_style_reload();
-    }
-
     fn show_home(&mut self, cx: &mut Cx) {
         self.refresh_app_tiles(cx);
         self.pending_power = None;
@@ -1015,6 +1042,7 @@ impl App {
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: true});
         scroll.set_scroll_pos(cx, dvec2(0.0, 0.0));
         self.ui.label(cx, ids!(navigation_title)).set_text(cx, "Home");
+        self.ui.redraw(cx);
     }
 
     /// Contained apps hide the scrolling shell; every non-app screen must undo that.
@@ -1043,13 +1071,7 @@ impl App {
             .set_visible(cx, true);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: false});
-        self.ui.label(cx, ids!(navigation_title)).set_text(cx, match screen {
-            AppScreen::Home => "Home",
-            AppScreen::Calendar => "Old Calendar",
-            AppScreen::Clock => "Old Clock",
-            AppScreen::Weather => "Old Weather",
-            AppScreen::NativeReader => "App",
-        });
+        self.refresh_navigation_clock(cx);
         for (id, visible) in [
             (ids!(calendar_app_panel), screen == AppScreen::Calendar),
             (ids!(clock_app_panel), screen == AppScreen::Clock),
@@ -1170,7 +1192,7 @@ impl App {
                 .ok_or_else(|| "Persistent app storage is unavailable.".to_string())
                 .and_then(|store| {
                     self.native_apps
-                        .launch_client(app_id, store.root().to_path_buf(), base_theme(cx) == BaseTheme::Light)
+                        .launch_client(app_id, store.root().to_path_buf())
                 })?;
             self.pending_app_usage = HOME_APPS
                 .iter()
@@ -1182,7 +1204,6 @@ impl App {
             self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
             self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
             self.ui.label(cx, ids!(native_app_title)).set_text(cx, name);
-            self.ui.label(cx, ids!(navigation_title)).set_text(cx, name);
             self.ui.label(cx, ids!(native_app_status)).set_text(
                 cx,
                 &format!("Opening {name}… First launch can be slow in the virtual phone."),
@@ -1210,9 +1231,6 @@ impl App {
                     self.ui
                         .label(cx, ids!(native_app_title))
                         .set_text(cx, &title);
-                    self.ui
-                        .label(cx, ids!(navigation_title))
-                        .set_text(cx, &title);
                     self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
                     self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, false);
                     self.ui.label(cx, ids!(native_app_status)).set_text(
@@ -1239,7 +1257,14 @@ impl App {
             }
             Ok(None) => {}
         }
-        if let Some(result) = self.native_apps.poll() {
+        if let Some((foreground, result)) = self.native_apps.poll() {
+            if !foreground {
+                if let Err(error) = result {
+                    log!("mobile-os-shell: background app failed: {error}");
+                    self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
+                }
+                return;
+            }
             self.pending_app_usage = None;
             if self.current_screen == AppScreen::NativeReader {
                 self.show_home(cx);
@@ -1743,17 +1768,13 @@ impl App {
 
     fn update_clock(&mut self, cx: &mut Cx) {
         let now = makepad_civil_time::local_now();
-        let hour = match now.hour % 12 {
-            0 => 12,
-            hour => hour,
-        };
-        let period = if now.hour < 12 { "AM" } else { "PM" };
-        let time = format!("{hour}:{:02} {period}", now.minute);
+        let time = format_clock_time(now.hour, now.minute);
         let minute_key = (now.year, now.month, now.day, now.hour, now.minute);
 
         if self.event_minute != Some(minute_key) {
             self.ui.button(cx, ids!(time_label)).set_text(cx, &time);
         }
+        self.refresh_navigation_clock(cx);
         let day_key = (now.year, now.month, now.day);
         if self.calendar_day != Some(day_key) {
             self.calendar_day = Some(day_key);
@@ -1802,6 +1823,10 @@ impl App {
     }
 
     fn activate_utility(&mut self, cx: &mut Cx, name: &str, app_id: &str) {
+        if app_id == "settings" {
+            self.open_power_settings(cx);
+            return;
+        }
         let status = match self.open_client_app(cx, app_id, AppScreen::Home) {
             Ok(status) => status,
             Err(error) => {
@@ -1826,7 +1851,6 @@ impl App {
         self.ui.widget(cx, ids!(header)).set_visible(cx, false);
         self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, false);
         self.ui.widget(cx, ids!(utility_title)).set_visible(cx, false);
-        self.ui.label(cx, ids!(navigation_title)).set_text(cx, "Hardware / Power");
         self.ui
             .widget(cx, ids!(calendar_panel))
             .set_visible(cx, false);
@@ -1837,6 +1861,7 @@ impl App {
         self.ui
             .widget(cx, ids!(power_settings))
             .set_visible(cx, true);
+        self.refresh_navigation_clock(cx);
         self.ui.label(cx, ids!(power_status)).set_text(
             cx,
             "Choose Restart or Shut down, then Confirm. Unsaved work may be lost.",
@@ -1908,6 +1933,11 @@ impl App {
             }
         };
         let (charge, band) = battery::display(state);
+        let text = match state {
+            Some(state) => format!("{}%{}", state.percentage, if state.charging { " charging" } else { "" }),
+            None => "Battery unavailable".to_string(),
+        };
+        self.ui.label(cx, ids!(status_battery)).set_text(cx, &text);
         if self.battery_display == Some((charge, band)) {
             return;
         }
@@ -1927,6 +1957,7 @@ impl App {
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
+        set_base_theme(cx, BaseTheme::Dark);
         #[cfg(target_os = "linux")]
         match fs::read_to_string("/run/mobile-os-power/request") {
             Ok(request) => self.power_key_request = request,
@@ -1939,6 +1970,17 @@ impl MatchEvent for App {
         self.keyboard_layout(cx);
         match DataStore::from_environment() {
             Ok(store) => {
+                match store.read_state("battery-percentage")
+                    .map_err(|error| format!("Cannot read battery percentage setting: {error}"))
+                    .and_then(|state| battery_percentage_setting(state.as_deref()).map_err(str::to_string))
+                {
+                    Ok(show) => self.show_battery_percentage = show,
+                    Err(error) => {
+                        log!("mobile-os-shell: {error}");
+                        self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
+                    }
+                }
+                self.refresh_battery_preference(cx);
                 match store.read_state("app-usage")
                     .map_err(|error| format!("Cannot read app usage: {error}"))
                     .and_then(|state| AppUsage::from_state(state.as_deref()))
@@ -1951,20 +1993,6 @@ impl MatchEvent for App {
                         log!("mobile-os-shell: {error}");
                         self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
                     }
-                }
-                match store.read_state("appearance") {
-                    Ok(Some(value)) if value == "light" => self.apply_shell_theme(cx, BaseTheme::Light),
-                    Ok(Some(value)) if value != "dark" => {
-                        let error = "Invalid appearance setting; using dark theme.";
-                        log!("mobile-os-shell: {error}");
-                        self.ui.label(cx, ids!(utility_status)).set_text(cx, error);
-                    }
-                    Err(error) => {
-                        let error = format!("Cannot read appearance setting: {error}");
-                        log!("mobile-os-shell: {error}");
-                        self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
-                    }
-                    _ => {}
                 }
                 if std::env::var_os("MOBILE_OS_FIRST_RUN").as_deref()
                     == Some(std::ffi::OsStr::new("1"))
@@ -2029,22 +2057,20 @@ impl MatchEvent for App {
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        if self.ui.button(cx, ids!(appearance_button)).clicked(actions) {
-            let theme = if base_theme(cx) == BaseTheme::Light {
-                BaseTheme::Dark
-            } else {
-                BaseTheme::Light
-            };
+        if self.ui.button(cx, ids!(battery_percentage_toggle)).clicked(actions) {
+            let show = !self.show_battery_percentage;
             let result = self.store.as_ref()
                 .ok_or_else(|| "Persistent app storage is unavailable.".to_string())
-                .and_then(|store| store.save_state("appearance", theme.id())
-                    .map_err(|error| format!("Cannot save appearance setting: {error}")));
+                .and_then(|store| store.save_state("battery-percentage", if show { "true" } else { "false" })
+                    .map_err(|error| format!("Cannot save battery percentage setting: {error}")));
             match result {
-                Ok(()) => self.apply_shell_theme(cx, theme),
+                Ok(()) => {
+                    self.show_battery_percentage = show;
+                    self.refresh_battery_preference(cx);
+                }
                 Err(error) => {
                     log!("mobile-os-shell: {error}");
-                    self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
-                    self.ui.widget(cx, ids!(apps_scroll)).set_scroll_pos(cx, Vec2d::default());
+                    self.ui.label(cx, ids!(settings_result)).set_text(cx, &error);
                 }
             }
         }
@@ -2141,6 +2167,7 @@ impl MatchEvent for App {
             }
         }
         for (button, client) in [
+            (ids!(system_settings), "settings"),
             (ids!(bluetooth_pairing), "bluetooth-settings"),
             (ids!(email_accounts), "online-accounts"),
         ] {
@@ -2280,7 +2307,7 @@ impl MatchEvent for App {
             self.save_alarm(cx);
         }
 
-        if !self.theme_refresh_pending {
+        {
             let ordered = self.app_usage.clone().unwrap_or_default().ordered();
             for (button_id, (app_id, name, _)) in home_app_slots().into_iter().zip(ordered) {
                 if self.ui.button(cx, button_id).clicked(actions) {
@@ -2346,14 +2373,6 @@ impl AppMain for App {
             .as_ref()
             .is_some_and(|timer| timer.is_event(event).is_some())
         {
-            if self.theme_refresh_pending {
-                self.theme_refresh_pending = false;
-                self.calendar_day = None;
-                self.battery_display = None;
-                self.refresh_app_tiles(cx);
-                self.update_font_sizes(cx);
-                self.update_battery_bar(cx);
-            }
             self.update_clock(cx);
             self.battery_ticks += 1;
             if self.battery_ticks >= 10 {
@@ -2823,11 +2842,7 @@ impl App {
     fn update_keyboard_focus(&mut self, cx: &mut Cx) {
         let mut target = String::new();
         if self.current_screen == AppScreen::NativeReader {
-            if let Some(store) = &self.store {
-                let path = store
-                    .root()
-                    .join("native-apps")
-                    .join(format!("surface-{}.input", std::process::id()));
+            if let Some(path) = self.native_apps.input_path() {
                 match fs::read_to_string(path) {
                     Ok(state) => match onboard::NativeInputFocus::parse(&state) {
                         Ok(focus) => {
@@ -3023,8 +3038,9 @@ impl App {
 mod tests {
     use super::{
         calendar_week, compact_json, escape_ical, first_run_needed, format_timer,
-        ical_event_as_legacy_text, json_value, parse_local_event, shell_colors_for,
-        upcoming_local_events, valid_alarm_time, valid_zip, weather_icon_from_nws, BaseTheme,
+        battery_percentage_setting, format_clock_time,
+        ical_event_as_legacy_text, json_value, parse_local_event, shell_colors_dark,
+        upcoming_local_events, valid_alarm_time, valid_zip, weather_icon_from_nws,
         AppUsage, LocalEvent, Vec4, HOME_APPS,
     };
     use makepad_civil_time::LocalDateTime;
@@ -3049,20 +3065,35 @@ mod tests {
     }
 
     #[test]
-    fn shell_text_contrast_meets_wcag_for_both_themes() {
+    fn battery_percentage_is_opt_in_and_rejects_invalid_saved_state() {
+        assert_eq!(battery_percentage_setting(None), Ok(false));
+        assert_eq!(battery_percentage_setting(Some("false")), Ok(false));
+        assert_eq!(battery_percentage_setting(Some("true")), Ok(true));
+        assert!(battery_percentage_setting(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn clock_formats_midnight_noon_and_afternoon_for_navigation() {
+        assert_eq!(format_clock_time(0, 5), "12:05 AM");
+        assert_eq!(format_clock_time(12, 30), "12:30 PM");
+        assert_eq!(format_clock_time(23, 9), "11:09 PM");
+    }
+
+    #[test]
+    fn shell_text_contrast_meets_wcag_for_dark_theme() {
         fn luminance(color: Vec4) -> f32 {
             fn channel(value: f32) -> f32 {
                 if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
             }
             0.2126 * channel(color.x) + 0.7152 * channel(color.y) + 0.0722 * channel(color.z)
         }
-        for theme in [BaseTheme::Dark, BaseTheme::Light] {
-            let colors = shell_colors_for(theme);
+        {
+            let colors = shell_colors_dark();
             for background in [colors.background, colors.hover, colors.toolbar] {
                 let text = luminance(colors.text);
                 let surface = luminance(background);
                 let ratio = (text.max(surface) + 0.05) / (text.min(surface) + 0.05);
-                assert!(ratio >= 4.5, "{theme:?} text contrast: {ratio}");
+                assert!(ratio >= 4.5, "Dark text contrast: {ratio}");
             }
         }
     }

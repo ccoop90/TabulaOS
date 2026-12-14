@@ -1,0 +1,309 @@
+package org.tabula.remus;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+final class ConversationStoreSmoke {
+    private static final String DATABASE = "conversation-smoke.db";
+    private static final String ALIAS = "org.tabula.remus.conversation-smoke";
+
+    static String run(Context context) {
+        File database = context.getDatabasePath(DATABASE);
+        try {
+            KeyStore keys = KeyStore.getInstance("AndroidKeyStore");
+            keys.load(null);
+            if (databaseFilesExist(database) || keys.containsAlias(ALIAS)) {
+                return "Conversation test data already exists; refusing to overwrite it";
+            }
+            try {
+                String first = "12".repeat(32);
+                String second = "34".repeat(32);
+                String third = "56".repeat(32);
+                byte[] outgoingId = new byte[16];
+                byte[] incomingId = new byte[16];
+                incomingId[0] = 1;
+                byte[] receiptId = new byte[16];
+                receiptId[0] = 10;
+                byte[] secondReceiptId = new byte[16];
+                secondReceiptId[0] = 11;
+                byte[] callId = new byte[16];
+                callId[0] = 20;
+                byte[] cancelId = new byte[16];
+                cancelId[0] = 21;
+                byte[] earlyCallId = new byte[16];
+                earlyCallId[0] = 22;
+                byte[] earlyCancelId = new byte[16];
+                earlyCancelId[0] = 23;
+                byte[] ciphertext = new byte[120];
+                Arrays.fill(ciphertext, (byte) 7);
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    for (int i = 0; i < 51; i++) store.append(first, i % 2 == 0, "message-" + i);
+                    store.append(second, false, "private test marker");
+                    SQLiteDatabase old = store.getWritableDatabase();
+                    old.execSQL("DROP TABLE outbox");
+                    old.execSQL("DROP TABLE received");
+                    old.execSQL("DROP TABLE pending_notifications");
+                    old.execSQL("DROP TABLE call_alerts");
+                    old.setVersion(1);
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    SQLiteDatabase upgraded = store.getWritableDatabase();
+                    upgraded.execSQL("DROP TABLE pending_notifications");
+                    upgraded.execSQL("DROP TABLE call_alerts");
+                    upgraded.setVersion(2);
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    SQLiteDatabase upgraded = store.getWritableDatabase();
+                    upgraded.execSQL("DROP TABLE call_alerts");
+                    upgraded.setVersion(3);
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    store.queueMessage(third, outgoingId, 123, ciphertext, "queued private message");
+                    store.acceptCall(third, callId, callId, 1000, false, 100);
+                    ConversationStore.CallAlert ring = store.nextCallAlert(third, 100, true);
+                    if (ring == null || ring.state != ConversationStore.CallAlert.RING
+                            || !Arrays.equals(ring.id, callId)) return "Incoming call was not queued";
+                    store.callAlertHandled(third, ring);
+                    store.acceptCall(third, cancelId, callId, 1000, true, 100);
+                    store.acceptCall(third, earlyCancelId, earlyCallId, 1000, true, 100);
+                    store.acceptCall(third, earlyCallId, earlyCallId, 1000, false, 100);
+                    if (!store.acceptMessage(third, incomingId, "received once", receiptId, 123, ciphertext)
+                            || store.acceptMessage(third, incomingId, "duplicate", receiptId, 123, ciphertext)) {
+                        return "Incoming replay was not deduplicated";
+                    }
+                    byte[] rollbackId = incomingId.clone();
+                    rollbackId[0] = 2;
+                    try {
+                        store.acceptMessage(third, rollbackId, "must roll back", secondReceiptId, 123, new byte[1]);
+                        return "Invalid incoming message was accepted";
+                    } catch (IOException expected) {
+                        if (!store.acceptMessage(third, rollbackId, "after rollback", secondReceiptId, 123, ciphertext)) {
+                            return "Failed incoming message left a replay marker";
+                        }
+                    }
+                    try {
+                        store.queueMessage(third, outgoingId, 123, ciphertext, "duplicate queue");
+                        return "Duplicate outbox ID was accepted";
+                    } catch (android.database.sqlite.SQLiteConstraintException expected) {
+                        if (store.load(third, Long.MAX_VALUE).entries.size() != 3) {
+                            return "Failed outbox transaction changed history";
+                        }
+                    }
+                }
+                String rawDatabase = new String(Files.readAllBytes(database.toPath()), StandardCharsets.ISO_8859_1);
+                if (rawDatabase.contains("private test marker") || rawDatabase.contains("received once")) {
+                    return "Conversation or notification plaintext appeared in the database";
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    ConversationStore.CallAlert ended = store.nextCallAlert(third, 100, true);
+                    if (ended == null || ended.state != ConversationStore.CallAlert.END
+                            || !Arrays.equals(ended.id, callId)) return "Call cancellation did not survive reopening";
+                    store.callAlertHandled(third, ended);
+                    ended = store.nextCallAlert(third, 100, true);
+                    if (ended == null || ended.state != ConversationStore.CallAlert.END
+                            || !Arrays.equals(ended.id, earlyCallId)) return "Out-of-order cancellation was lost";
+                    store.callAlertHandled(third, ended);
+                    store.acceptCall(third, earlyCallId, earlyCallId, 1000, false, 100);
+                    if (store.nextCallAlert(third, 100, true) != null) return "Cancelled call rang on replay";
+                    java.util.List<ConversationStore.Outgoing> pending = store.pendingMessages();
+                    if (pending.size() != 3 || !pending.get(0).recipient.equals(third)
+                            || pending.get(0).created != 123 || !Arrays.equals(pending.get(0).id, outgoingId)
+                            || !Arrays.equals(pending.get(0).ciphertext, ciphertext)
+                            || pending.get(0).type != OfflinePayload.MESSAGE
+                            || pending.get(1).type != OfflinePayload.RECEIPT
+                            || store.acceptMessage(third, incomingId, "replayed after restart", receiptId, 123, ciphertext)) {
+                        return "Outbox or incoming replay markers did not survive reopening";
+                    }
+                    ConversationStore.Entry notification = store.nextNotification(third);
+                    if (notification == null || !notification.text.equals("received once")
+                            || store.nextNotification(second) != null) {
+                        return "Incoming notification was not saved for its contact";
+                    }
+                    store.notificationDisplayed(notification.id);
+                    ConversationStore.Entry next = store.nextNotification(third);
+                    if (next == null || !next.text.equals("after rollback") || next.id == notification.id) {
+                        return "Notification acknowledgement removed the wrong message";
+                    }
+                    store.notificationDisplayed(next.id);
+                    if (store.nextNotification(third) != null) return "Displayed notification was not removed";
+                    SQLiteDatabase checkDb = store.getWritableDatabase();
+                    byte[] encrypted;
+                    String outboxKey = "00".repeat(16);
+                    try (Cursor cursor = checkDb.rawQuery("SELECT data FROM outbox WHERE id = ?", new String[]{outboxKey})) {
+                        if (!cursor.moveToFirst()) return "Could not find outbox entry";
+                        encrypted = cursor.getBlob(0);
+                    }
+                    byte[] modified = encrypted.clone();
+                    modified[modified.length - 1] ^= 1;
+                    ContentValues altered = new ContentValues();
+                    altered.put("data", modified);
+                    checkDb.update("outbox", altered, "id = ?", new String[]{outboxKey});
+                    try {
+                        store.pendingMessages();
+                        return "Tampered outbox entry was accepted";
+                    } catch (GeneralSecurityException expected) {
+                        altered.put("data", encrypted);
+                        checkDb.update("outbox", altered, "id = ?", new String[]{outboxKey});
+                    }
+                    byte[] confirmationId = new byte[16];
+                    confirmationId[0] = 12;
+                    try {
+                        store.acceptReceipt(second, confirmationId, outgoingId);
+                        return "Wrong contact acknowledged an outbox message";
+                    } catch (IOException expected) {
+                        try {
+                            store.acceptReceipt(third, confirmationId, receiptId);
+                            return "Receipt acknowledged another receipt";
+                        } catch (IOException expectedAgain) {
+                            // The failed transaction must not consume this receipt ID.
+                        }
+                        if (!store.acceptReceipt(third, confirmationId, outgoingId)
+                                || store.acceptReceipt(third, confirmationId, outgoingId)) {
+                            return "Delivery receipt was not authenticated and deduplicated";
+                        }
+                    }
+                    store.submittedReceipt(receiptId);
+                    store.submittedReceipt(secondReceiptId);
+                    if (!store.pendingMessages().isEmpty()) return "Acknowledged outbox item remains";
+                    ConversationStore.Page latest = store.load(first, Long.MAX_VALUE);
+                    if (latest.entries.size() != 50 || !latest.hasOlder
+                            || !latest.entries.get(0).text.equals("message-1")
+                            || !latest.entries.get(49).text.equals("message-50")
+                            || !latest.entries.get(49).own) {
+                        return "Latest conversation page did not survive reopening";
+                    }
+                    ConversationStore.Page older = store.load(first, latest.oldest);
+                    if (older.entries.size() != 1 || older.hasOlder
+                            || !older.entries.get(0).text.equals("message-0")) {
+                        return "Older conversation page was incorrect";
+                    }
+                    ConversationStore.Page other = store.load(second, Long.MAX_VALUE);
+                    if (other.entries.size() != 1 || other.entries.get(0).own
+                            || !other.entries.get(0).text.equals("private test marker")) {
+                        return "Conversations were not isolated";
+                    }
+                    String maximum = "\u00e9".repeat(2048);
+                    store.append(second, true, maximum);
+                    if (!store.load(second, Long.MAX_VALUE).entries.get(1).text.equals(maximum)) {
+                        return "Maximum-length UTF-8 message did not round-trip";
+                    }
+                    try {
+                        store.append(second, true, maximum + "x");
+                        return "Oversized message was accepted";
+                    } catch (IOException expected) {
+                        if (store.load(second, Long.MAX_VALUE).entries.size() != 2) {
+                            return "Oversized message changed the conversation";
+                        }
+                    }
+                    SQLiteDatabase db = store.getWritableDatabase();
+                    byte[] data;
+                    try (Cursor cursor = db.rawQuery("SELECT data FROM messages WHERE id = 1", null)) {
+                        if (!cursor.moveToFirst()) return "Could not find test message";
+                        data = cursor.getBlob(0);
+                    }
+                    data[data.length - 1] ^= 1;
+                    ContentValues replacement = new ContentValues();
+                    replacement.put("data", data);
+                    db.update("messages", replacement, "id = 1", null);
+                    try {
+                        store.load(first, latest.oldest);
+                        return "Tampered conversation was accepted";
+                    } catch (GeneralSecurityException expected) {
+                        // Authentication must fail without replacing the stored data.
+                    }
+                }
+                byte[] original = Files.readAllBytes(database.toPath());
+                keys.deleteEntry(ALIAS);
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    try {
+                        store.load(second, Long.MAX_VALUE);
+                        return "Conversation opened without its device key";
+                    } catch (GeneralSecurityException expected) {
+                        if (keys.containsAlias(ALIAS)
+                                || !Arrays.equals(original, Files.readAllBytes(database.toPath()))) {
+                            return "Missing key unexpectedly replaced conversation data";
+                        }
+                    }
+                    try {
+                        store.append(second, true, "must not replace history");
+                        return "Message was saved without the original key";
+                    } catch (GeneralSecurityException expected) {
+                        if (keys.containsAlias(ALIAS)) return "Missing key was silently replaced";
+                    }
+                }
+                if (!context.deleteDatabase(DATABASE)) return "Could not reset the test database";
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    store.append(second, true, "original history");
+                }
+                if (!context.deleteDatabase(DATABASE)) return "Could not simulate missing history";
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    try {
+                        store.load(second, Long.MAX_VALUE);
+                        return "Missing conversation history was treated as empty";
+                    } catch (GeneralSecurityException expected) {
+                        // The remaining key indicates that history previously existed.
+                    }
+                    try {
+                        store.append(second, true, "must not replace history");
+                        return "Missing history was silently replaced";
+                    } catch (GeneralSecurityException expected) {
+                        if (database.exists()) return "Missing history was recreated";
+                    }
+                }
+                keys.deleteEntry(ALIAS);
+                CountDownLatch start = new CountDownLatch(1);
+                CountDownLatch done = new CountDownLatch(8);
+                AtomicReference<Throwable> failure = new AtomicReference<>();
+                for (int i = 0; i < 8; i++) {
+                    int number = i;
+                    new Thread(() -> {
+                        try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                            start.await();
+                            store.append(first, true, "concurrent-" + number);
+                        } catch (Exception error) {
+                            failure.compareAndSet(null, error);
+                        } finally {
+                            done.countDown();
+                        }
+                    }).start();
+                }
+                start.countDown();
+                if (!done.await(30, TimeUnit.SECONDS) || failure.get() != null) {
+                    return "Concurrent conversation writes failed: " + failure.get();
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    if (store.load(first, Long.MAX_VALUE).entries.size() != 8) {
+                        return "Concurrent conversation writes lost messages";
+                    }
+                }
+                return "PASS: encrypted history, durable outbox, replay protection, paging and tamper checks";
+            } finally {
+                context.deleteDatabase(DATABASE);
+                keys.deleteEntry(ALIAS);
+            }
+        } catch (Exception error) {
+            return "Conversation store test failed: " + error;
+        }
+    }
+
+    static boolean databaseFilesExist(File database) {
+        return database.exists() || new File(database.getPath() + "-journal").exists()
+            || new File(database.getPath() + "-wal").exists()
+            || new File(database.getPath() + "-shm").exists();
+    }
+
+    private ConversationStoreSmoke() {}
+}

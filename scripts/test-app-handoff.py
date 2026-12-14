@@ -229,6 +229,29 @@ class AppHandoffTests(unittest.TestCase):
             finally:
                 server.close()
 
+    def test_multiple_hosts_route_shared_handoff_to_foreground(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory}):
+            default = host.app_open.socket_path()
+            first = host.AppHandoff(default.with_name("first.sock"))
+            second = host.AppHandoff(default.with_name("second.sock"))
+            try:
+                first.activate()
+                self.assertEqual(default.readlink(), first.path)
+                second.activate()
+                self.assertEqual(default.readlink(), second.path)
+                first.close()
+                self.assertEqual(default.readlink(), second.path)
+                with patch.dict(os.environ, {"MOBILE_OS_APP_SOCKET": str(second.path)}):
+                    self.assertEqual(host.app_open.socket_path(), second.path)
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(default))
+            finally:
+                if first.path.exists():
+                    first.close()
+                second.close()
+            self.assertFalse(default.is_symlink())
+
     def test_socket_left_by_a_killed_host_is_replaced(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory}):
