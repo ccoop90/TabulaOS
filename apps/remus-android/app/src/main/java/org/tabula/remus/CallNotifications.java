@@ -11,6 +11,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.AudioAttributes;
 import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Build;
 
 import java.io.IOException;
@@ -19,6 +20,9 @@ import java.security.MessageDigest;
 
 final class CallNotifications {
     private static final String CHANNEL = "remus-incoming-calls";
+    static final String ACTION_OPEN_CALL = "org.tabula.remus.OPEN_INCOMING_CALL";
+    static final String EXTRA_PEER = "org.tabula.remus.CALL_PEER";
+    static final String EXTRA_CALL_ID = "org.tabula.remus.CALL_ID";
     private static final int NOTIFICATION_ID = 1;
     private final Context context;
     private final NotificationManager manager;
@@ -63,7 +67,10 @@ final class CallNotifications {
             throw new IOException("Incoming call notification channel is disabled");
         }
         Intent open = new Intent(context, MainActivity.class)
-            .setAction(Intent.ACTION_MAIN)
+            .setAction(ACTION_OPEN_CALL)
+            .setData(Uri.parse("remus-call:" + tag))
+            .putExtra(EXTRA_PEER, peer)
+            .putExtra(EXTRA_CALL_ID, callId)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE);
         Notification publicVersion = new Notification.Builder(context, channel)

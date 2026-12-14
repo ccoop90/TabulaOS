@@ -34,6 +34,63 @@ public final class CallSmokeRunner extends Instrumentation {
     }
 
     @Override public void onStart() {
+        if ("true".equals(arguments.getString("active_call_ui_test"))) {
+            String result = ConnectionUiSmoke.run(this, 1);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("active_call_notification_test"))
+                || "true".equals(arguments.getString("active_call_blocked_test"))
+                || "true".equals(arguments.getString("active_call_denied_test"))
+                || "true".equals(arguments.getString("active_call_mic_denied_test"))
+                || "true".equals(arguments.getString("active_call_incoming_test"))
+                || "true".equals(arguments.getString("active_call_channel_changed_test"))
+                || "true".equals(arguments.getString("active_call_peer_hangup_test"))) {
+            int mode = "true".equals(arguments.getString("active_call_notification_test")) ? 2
+                : "true".equals(arguments.getString("active_call_blocked_test")) ? 3
+                : "true".equals(arguments.getString("active_call_denied_test")) ? 5
+                : "true".equals(arguments.getString("active_call_mic_denied_test")) ? 7
+                : "true".equals(arguments.getString("active_call_channel_changed_test")) ? 8
+                : "true".equals(arguments.getString("active_call_incoming_test")) ? 6 : 4;
+            String result = ConnectionUiSmoke.run(this, mode);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("voice_transfer_test"))) {
+            String result = VoiceCallTransferSmoke.run(this);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("connection_ui_test"))) {
+            String result = ConnectionUiSmoke.run(this);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("call_listener_test"))) {
+            String result = CallListeningServiceSmoke.run(this,
+                "true".equals(arguments.getString("notification_denied")),
+                "true".equals(arguments.getString("listener_timeout")),
+                "true".equals(arguments.getString("listener_block_channel")));
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("call_navigation_test"))) {
+            String result = CallNavigationSmoke.run(this);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
         if ("true".equals(arguments.getString("call_notification_delivery_test"))) {
             String result = CallNotificationDeliverySmoke.run(getTargetContext());
             Bundle output = new Bundle();

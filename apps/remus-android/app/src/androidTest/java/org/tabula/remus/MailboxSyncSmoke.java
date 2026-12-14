@@ -76,7 +76,7 @@ final class MailboxSyncSmoke {
                         sync.sync(aliceContacts);
                         return "Sender was accepted before recipient authorized them";
                     } catch (IOException expected) {
-                        if (aliceStore.pendingMessages().size() != 1) return "Offline message was lost";
+                        if (aliceStore.pendingOutbox().size() != 1) return "Offline message was lost";
                         if (aliceClient.puts != 1) return "A failed outgoing message was retried in the same sync";
                     }
                 }
@@ -84,11 +84,64 @@ final class MailboxSyncSmoke {
                      ConversationStore bobStore = new ConversationStore(context, BOB_DB, BOB_ALIAS)) {
                     MailboxSynchronizer aliceSync = new MailboxSynchronizer(alice, aliceStore, aliceClient, aliceListener, now::get);
                     MailboxSynchronizer bobSync = new MailboxSynchronizer(bob, bobStore, bobClient, bobListener, now::get);
-                    bobSync.sync(bobContacts);
+                    bobSync.syncCalls(bobContacts);
+                    aliceSync.syncCalls(aliceContacts);
+                    if (!bobClient.fetch(null).isEmpty() || aliceStore.pendingOutbox().size() != 1) {
+                        return "Call-only sync submitted an outgoing message";
+                    }
                     aliceSync.sync(aliceContacts);
-                    if (bobClient.fetch(null).size() != 1 || aliceStore.pendingMessages().size() != 1) {
+                    if (bobClient.fetch(null).size() != 1 || aliceStore.pendingOutbox().size() != 1) {
                         return "Message was not durably queued for the offline recipient";
                     }
+                    bobSync.syncCalls(Collections.emptyMap());
+                    if (bobClient.fetch(null).size() != 1) {
+                        return "Call-only sync acknowledged a removed contact's message";
+                    }
+                    bobSync.syncCalls(bobContacts);
+                    byte[] callOnlyId = new byte[16];
+                    callOnlyId[0] = 49;
+                    aliceSync.sendCallEvent(aliceSync.prepareCallInvitation(bobKey, callOnlyId));
+                    bobSync.syncCalls(bobContacts);
+                    if (bobListener.calls != 1 || !Arrays.equals(bobListener.lastCall, callOnlyId)
+                            || bobListener.messages != 0 || bobClient.fetch(null).size() != 1
+                            || !bobStore.load(aliceKey, Long.MAX_VALUE).entries.isEmpty()
+                            || !bobStore.pendingOutbox().isEmpty()) {
+                        return "Call-only sync changed message delivery or failed to ring";
+                    }
+                    aliceSync.queueCallCancellation(bobKey, callOnlyId);
+                    aliceClient.failNextPutAfterStore = true;
+                    try {
+                        aliceSync.syncCalls(aliceContacts);
+                        return "Ambiguous call cancellation failure was ignored";
+                    } catch (IOException expected) {
+                        if (aliceStore.pendingOutbox().size() != 2 || bobClient.fetch(null).size() != 2) {
+                            return "Call cancellation was lost after an ambiguous relay response";
+                        }
+                    }
+                    try (ConversationStore reopened = new ConversationStore(context, ALICE_DB, ALICE_ALIAS)) {
+                        MailboxSynchronizer retry = new MailboxSynchronizer(alice, reopened, aliceClient,
+                            aliceListener, now::get);
+                        retry.syncCalls(aliceContacts);
+                    }
+                    if (aliceStore.pendingOutbox().size() != 1 || bobClient.fetch(null).size() != 2) {
+                        return "Call cancellation retry was duplicated or not cleared";
+                    }
+                    bobSync.syncCalls(bobContacts);
+                    if (bobListener.endedCalls != 1 || bobClient.fetch(null).size() != 1) {
+                        return "Call-only sync lost cancellation or acknowledged a message";
+                    }
+                    byte[] expiredCancelId = new byte[16];
+                    expiredCancelId[0] = 48;
+                    aliceSync.queueCallCancellation(bobKey, expiredCancelId);
+                    int putsBeforeExpiry = aliceClient.puts;
+                    now.addAndGet(30L * 24 * 60 * 60 * 1000);
+                    aliceSync.syncCalls(aliceContacts);
+                    now.addAndGet(-30L * 24 * 60 * 60 * 1000);
+                    if (aliceStore.pendingOutbox().size() != 1 || aliceClient.puts != putsBeforeExpiry) {
+                        return "Expired call cancellation was not cleared safely";
+                    }
+                    bobListener.calls = 0;
+                    bobListener.endedCalls = 0;
                     bobClient.failNextAck = true;
                     try {
                         bobSync.sync(bobContacts);
@@ -98,8 +151,13 @@ final class MailboxSyncSmoke {
                             return "Incoming message was not saved before acknowledgement";
                         }
                     }
+                    aliceSync.syncCalls(aliceContacts);
+                    if (aliceListener.receipts != 0 || aliceStore.pendingOutbox().size() != 1
+                            || aliceClient.fetch(null).size() != 1) {
+                        return "Call-only sync consumed a delivery receipt";
+                    }
                     aliceSync.sync(aliceContacts);
-                    if (!aliceStore.pendingMessages().isEmpty() || aliceListener.receipts != 1) {
+                    if (!aliceStore.pendingOutbox().isEmpty() || aliceListener.receipts != 1) {
                         return "Authenticated delivery receipt did not clear the sender's queue";
                     }
                     bobSync.sync(bobContacts);
@@ -256,6 +314,44 @@ final class MailboxSyncSmoke {
                             return "Unexpected out-of-order page failure: " + expected;
                         }
                     }
+                    if (relay != null) {
+                        for (int i = 0; i < 32; i++) {
+                            byte[] badId = new byte[16];
+                            badId[0] = (byte) 0xff;
+                            badId[1] = (byte) i;
+                            bobClient.acknowledge(alice.publicKey(), badId);
+                        }
+                        try (RemusConnection other = new RemusConnection(new Events())) {
+                            Map<String, String> manyContacts = Map.of(aliceKey, "Alice",
+                                ConversationStore.hex(other.publicKey()), "Other");
+                            bobSync.syncCalls(manyContacts);
+                            FakeRelay.Client otherClient = relay.client(other.publicKey());
+                            for (int i = 0; i < 511; i++) {
+                                byte[] id = new byte[16];
+                                java.nio.ByteBuffer.wrap(id).putInt(i);
+                                RemusConnection sender = i % 2 == 0 ? other : alice;
+                                byte[] plaintext = OfflinePayload.message(id, now.get(), "queued").encode();
+                                try {
+                                    byte[] encrypted = sender.sealOffline(bob.publicKey(), plaintext);
+                                    if (sender == alice) aliceClient.put(bob.publicKey(), id, encrypted);
+                                    else otherClient.put(bob.publicKey(), id, encrypted);
+                                } finally {
+                                    Arrays.fill(plaintext, (byte) 0);
+                                }
+                            }
+                            byte[] lastCallId = new byte[16];
+                            lastCallId[0] = 100;
+                            aliceSync.sendCallEvent(aliceSync.prepareCallInvitation(bobKey, lastCallId));
+                            int previousCalls = bobListener.calls;
+                            int previousMessages = bobListener.messages;
+                            bobSync.syncCalls(manyContacts);
+                            if (bobListener.calls != previousCalls + 1
+                                    || !Arrays.equals(bobListener.lastCall, lastCallId)
+                                    || bobListener.messages != previousMessages) {
+                                return "Call behind a full mailbox was not delivered without consuming messages";
+                            }
+                        }
+                    }
                 }
             }
             return "PASS: offline queue, restart, delivery, authenticated receipt and acknowledgement retry";
@@ -373,6 +469,7 @@ final class MailboxSyncSmoke {
         final MailboxSynchronizer.Gateway delegate;
         boolean failNextAck;
         boolean failSetContacts;
+        boolean failNextPutAfterStore;
         boolean reverseNextPage;
         int puts;
 
@@ -384,6 +481,10 @@ final class MailboxSyncSmoke {
         @Override public void put(byte[] recipient, byte[] id, byte[] ciphertext) throws IOException {
             puts++;
             delegate.put(recipient, id, ciphertext);
+            if (failNextPutAfterStore) {
+                failNextPutAfterStore = false;
+                throw new IOException("Simulated lost relay response");
+            }
         }
         @Override public List<MailboxTransport.Entry> fetch(MailboxTransport.Entry after) throws IOException {
             List<MailboxTransport.Entry> entries = delegate.fetch(after);

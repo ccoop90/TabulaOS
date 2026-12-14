@@ -2,8 +2,14 @@ package org.tabula.remus;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.annotation.SuppressLint;
 import android.Manifest;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.database.sqlite.SQLiteException;
 import android.graphics.Bitmap;
@@ -16,7 +22,9 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Bundle;
+import android.os.Build;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -68,7 +76,8 @@ public final class MainActivity extends Activity {
     private static final int HOVER = Color.rgb(80, 80, 80);
     private static final int CAMERA_REQUEST = 1;
     private static final int MICROPHONE_REQUEST = 2;
-    private static final ExecutorService historyWorker = Executors.newSingleThreadExecutor();
+    private static final long CALL_TIMEOUT_MS = 45_000;
+    private static final ExecutorService historyWorker = ConversationStore.HISTORY_WORKER;
     private final ExecutorService networkWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService sender = Executors.newSingleThreadExecutor();
     private final ExecutorService credentialWorker = Executors.newSingleThreadExecutor();
@@ -76,6 +85,11 @@ public final class MainActivity extends Activity {
     private final ArrayDeque<String> messages = new ArrayDeque<>();
     private final Handler main = new Handler(Looper.getMainLooper());
     private RemusConnection connection;
+    private RemusConnection.Listener connectionEvents;
+    private Object connectionToken;
+    private ActiveCallService activeCallService;
+    private boolean activeCallBound;
+    private String pendingServiceCall;
     private long generation;
     private TextView status;
     private String ownKey = "";
@@ -132,6 +146,14 @@ public final class MainActivity extends Activity {
     private boolean automaticRelay;
     private boolean automaticConnecting;
     private boolean pendingContactCall;
+    private long pendingContactCallRequest;
+    private String pendingIncomingCall;
+    private String ignoredIncomingCall;
+    private long pendingIncomingExpires;
+    private boolean validatingIncomingOffer;
+    private long callAlertRequest;
+    private String openingCallPeer;
+    private String openingCallId;
     private long contactsRevision;
     private LinearLayout chatsPanel;
     private LinearLayout messagesPanel;
@@ -148,6 +170,73 @@ public final class MainActivity extends Activity {
     private TextView selectedContact;
     private JSONObject appData;
     private boolean scanningSetup;
+    private final ActiveCallService.Observer activeCallObserver = new ActiveCallService.Observer() {
+        @Override public void onCallStateChanged() { showActiveCallState(); }
+        @Override public void onCallEnded(String reason) {
+            ActiveCallService service = activeCallService;
+            if (service != null && service.connection() == connection) {
+                try {
+                    service.releaseConnection(connectionEvents);
+                } catch (IllegalStateException error) {
+                    Log.w("TabulaRemus", "Could not return call connection", error);
+                    connection = null;
+                }
+            }
+            callId = null;
+            incomingOffer = null;
+            callConnected = false;
+            callStatus.setText(reason);
+            send.setEnabled(connection != null && connection.isConnected());
+            updateCallButtons();
+        }
+        @Override public void onMessageSaved() {
+            if (peerKey.equalsIgnoreCase(activeCallService.peer())) {
+                loadHistory(peerKey, generation, Long.MAX_VALUE, false);
+            }
+        }
+        @Override public void onHistoryError() { historyWarning.setText(R.string.history_save_failed); }
+    };
+    private final ServiceConnection activeCallBinding = new ServiceConnection() {
+        @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            activeCallService = ((ActiveCallService.LocalBinder) binder).service();
+            if (resumed) activeCallService.setObserver(activeCallObserver);
+            if (pendingServiceCall != null) {
+                startServiceWhenReady();
+            } else if (activeCallService.hasCall()) {
+                restoreActiveCall();
+            }
+        }
+        @Override public void onServiceDisconnected(ComponentName name) {
+            String reason = activeCallService == null ? null : activeCallService.endedReason();
+            activeCallService = null;
+            activeCallBound = false;
+            pendingServiceCall = null;
+            if (callId != null) {
+                endCall(false, reason == null ? getString(R.string.call_connection_lost) : reason);
+            }
+        }
+    };
+    private final BroadcastReceiver callEndedReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (!CallListeningService.ACTION_CALL_ENDED.equals(intent.getAction())) return;
+            String peer = intent.getStringExtra(CallNotifications.EXTRA_PEER);
+            byte[] id = intent.getByteArrayExtra(CallNotifications.EXTRA_CALL_ID);
+            if (peer == null || id == null || id.length != 16) return;
+            String ended = ConversationStore.hex(id);
+            if (peer.equalsIgnoreCase(openingCallPeer) && ended.equals(openingCallId)) {
+                invalidateCallAlertRequest();
+                status.setText(R.string.call_alert_unavailable);
+            }
+            if (!peer.equalsIgnoreCase(peerKey)) return;
+            if (ended.equals(pendingIncomingCall)) {
+                ignorePendingIncomingCall();
+                callStatus.setText(R.string.call_peer_ended);
+                updateCallButtons();
+            } else if (!outgoingCall && !callConnected && ended.equals(callId)) {
+                endCall(false, getString(R.string.call_peer_ended));
+            }
+        }
+    };
 
     @Override
     public void onCreate(Bundle state) {
@@ -158,6 +247,105 @@ public final class MainActivity extends Activity {
         buildInterface();
         resetConnection();
         loadAppData();
+        registerCallEvents();
+        openCallNotification(getIntent());
+        activeCallBound = bindService(new Intent(this, ActiveCallService.class), activeCallBinding, 0);
+    }
+
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private void registerCallEvents() {
+        IntentFilter callEvents = new IntentFilter(CallListeningService.ACTION_CALL_ENDED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(callEndedReceiver, callEvents, CallListeningService.EVENT_PERMISSION, null,
+                Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            // Older Android versions enforce the signature permission instead of receiver flags.
+            registerReceiver(callEndedReceiver, callEvents, CallListeningService.EVENT_PERMISSION, null);
+        }
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        openCallNotification(intent);
+    }
+
+    private void openCallNotification(Intent intent) {
+        if (intent == null || !CallNotifications.ACTION_OPEN_CALL.equals(intent.getAction())) return;
+        intent.setAction(null);
+        String peer = intent.getStringExtra(CallNotifications.EXTRA_PEER);
+        byte[] id = intent.getByteArrayExtra(CallNotifications.EXTRA_CALL_ID);
+        final String alias;
+        try {
+            ConversationStore.peerBytes(peer);
+            if (id == null || id.length != 16 || appData == null) throw new IOException("Invalid call alert");
+            JSONArray contacts = appData.optJSONArray("contacts");
+            String found = null;
+            if (contacts != null) {
+                for (int i = 0; i < contacts.length(); i++) {
+                    JSONObject contact = contacts.getJSONObject(i);
+                    if (peer.equalsIgnoreCase(contact.getString("key"))) found = contact.getString("alias");
+                }
+            }
+            if (found == null) throw new IOException("Unknown call contact");
+            alias = found;
+        } catch (IOException | JSONException error) {
+            Log.w("TabulaRemus", "Invalid incoming call alert", error);
+            status.setText(R.string.call_alert_unavailable);
+            return;
+        }
+        invalidateCallAlertRequest();
+        long request = callAlertRequest;
+        openingCallPeer = peer;
+        openingCallId = ConversationStore.hex(id);
+        historyWorker.execute(() -> {
+            try (ConversationStore store = new ConversationStore(this)) {
+                ConversationStore.CallAlert alert = store.activeCall(peer, id, System.currentTimeMillis());
+                runOnUiThread(() -> {
+                    if (request != callAlertRequest || isFinishing() || isDestroyed()) return;
+                    if (alert == null || alert.expires <= System.currentTimeMillis()
+                            || callId != null || pendingContactCall) {
+                        invalidateCallAlertRequest();
+                        status.setText(R.string.call_alert_unavailable);
+                        return;
+                    }
+                    selectContact(alias, peer, false);
+                    if (connection == null) return;
+                    showPanel(callsPanel);
+                    if (!connection.isConnected() && !automaticConnecting) {
+                        callStatus.setText(R.string.call_could_not_connect);
+                        return;
+                    }
+                    pendingIncomingCall = ConversationStore.hex(id);
+                    ignoredIncomingCall = null;
+                    pendingIncomingExpires = alert.expires;
+                    callStatus.setText(R.string.call_alert_connecting);
+                    updateCallButtons();
+                    String expected = pendingIncomingCall;
+                    main.postDelayed(() -> {
+                        if (expected.equals(pendingIncomingCall)) {
+                            ignorePendingIncomingCall();
+                            callStatus.setText(R.string.call_timeout);
+                            updateCallButtons();
+                        }
+                    }, Math.max(0, alert.expires - System.currentTimeMillis()));
+                });
+            } catch (IOException | GeneralSecurityException | SQLiteException | ProviderException error) {
+                Log.e("TabulaRemus", "Could not open incoming call", error);
+                runOnUiThread(() -> {
+                    if (request == callAlertRequest && !isFinishing() && !isDestroyed()) {
+                        invalidateCallAlertRequest();
+                        status.setText(R.string.call_alert_unavailable);
+                    }
+                });
+            }
+        });
+    }
+
+    private void invalidateCallAlertRequest() {
+        callAlertRequest++;
+        openingCallPeer = null;
+        openingCallId = null;
     }
 
     private int dp(int value) {
@@ -396,14 +584,16 @@ public final class MainActivity extends Activity {
         muteCall = button(getString(R.string.call_mute));
         muteCall.setOnClickListener(v -> {
             muted = !muted;
-            voiceCall.setMuted(muted);
+            if (activeCallService != null && activeCallService.hasCall()) activeCallService.setMuted(muted);
+            else if (voiceCall != null) voiceCall.setMuted(muted);
             muteCall.setText(muted ? R.string.call_unmute : R.string.call_mute);
         });
         callsPanel.addView(muteCall);
         speakerCall = button(getString(R.string.call_speaker));
         speakerCall.setOnClickListener(v -> {
             speaker = !speaker;
-            voiceCall.setSpeaker(speaker);
+            if (activeCallService != null && activeCallService.hasCall()) activeCallService.setSpeaker(speaker);
+            else if (voiceCall != null) voiceCall.setSpeaker(speaker);
             speakerCall.setText(speaker ? R.string.call_earpiece : R.string.call_speaker);
         });
         callsPanel.addView(speakerCall);
@@ -418,6 +608,12 @@ public final class MainActivity extends Activity {
     }
 
     private void showPanel(LinearLayout selected) {
+        invalidateCallAlertRequest();
+        if (selected != callsPanel && pendingIncomingCall != null) {
+            ignorePendingIncomingCall();
+            callStatus.setText(R.string.call_cancelled);
+            updateCallButtons();
+        }
         if (selected != callsPanel && pendingContactCall) {
             pendingContactCall = false;
             callStatus.setText(R.string.call_cancelled);
@@ -689,6 +885,7 @@ public final class MainActivity extends Activity {
     }
 
     private void selectContact(String alias, String key, boolean call) {
+        invalidateCallAlertRequest();
         if (appData == null) {
             status.setText(R.string.settings_load_failed);
             return;
@@ -705,9 +902,7 @@ public final class MainActivity extends Activity {
                 if (connection.isConnected()) {
                     requestCall();
                 } else {
-                    pendingContactCall = true;
-                    callStatus.setText(R.string.call_waiting_contact);
-                    updateCallButtons();
+                    waitForContactCall();
                 }
             }
             return;
@@ -719,11 +914,23 @@ public final class MainActivity extends Activity {
         showPanel(call ? callsPanel : messagesPanel);
         loadHistory(key, generation, Long.MAX_VALUE, false);
         if (call) {
-            pendingContactCall = true;
-            callStatus.setText(R.string.call_waiting_contact);
-            updateCallButtons();
+            waitForContactCall();
         }
         openAutomatic(key);
+    }
+
+    private void waitForContactCall() {
+        pendingContactCall = true;
+        long request = ++pendingContactCallRequest;
+        callStatus.setText(R.string.call_waiting_contact);
+        updateCallButtons();
+        main.postDelayed(() -> {
+            if (pendingContactCall && request == pendingContactCallRequest) {
+                pendingContactCall = false;
+                callStatus.setText(R.string.call_timeout);
+                updateCallButtons();
+            }
+        }, CALL_TIMEOUT_MS);
     }
 
     private void editContact(int index, String alias, String key) {
@@ -827,8 +1034,34 @@ public final class MainActivity extends Activity {
         relayListen.setEnabled(false);
         relayConnect.setEnabled(false);
         ownKey = "";
-        final String messagePeer = peerKey;
-        RemusConnection.Listener listener = new RemusConnection.Listener() {
+        connectionToken = new Object();
+        connectionEvents = connectionListener(current, peerKey, connectionToken);
+        try {
+            byte[] privateKey = new IdentityStore(this).loadOrCreate();
+            try {
+                connection = new RemusConnection(connectionEvents, privateKey);
+            } finally {
+                Arrays.fill(privateKey, (byte) 0);
+            }
+            ownKey = hex(connection.publicKey());
+            scan.setEnabled(true);
+            showQr.setEnabled(true);
+            listen.setEnabled(true);
+            connect.setEnabled(true);
+            relayListen.setEnabled(true);
+            relayConnect.setEnabled(true);
+            status.setText(R.string.exchange_keys);
+            updateAddress();
+        } catch (IOException | GeneralSecurityException | IllegalStateException | ProviderException error) {
+            Log.e("TabulaRemus", "Could not load identity", error);
+            closeConnection();
+            status.setText(R.string.identity_unavailable);
+        }
+        updateCallButtons();
+    }
+
+    private RemusConnection.Listener connectionListener(long current, String messagePeer, Object token) {
+        return new RemusConnection.Listener() {
             private void update(Runnable action) {
                 runOnUiThread(() -> {
                     if (generation == current && !isFinishing() && !isDestroyed()) action.run();
@@ -850,13 +1083,26 @@ public final class MainActivity extends Activity {
                 saveMessage(messagePeer, current, false, text, null);
             }
             @Override public void onCallSignal(CallSignal signal) {
-                update(() -> receiveCallSignal(signal));
+                runOnUiThread(() -> {
+                    if (activeCallService != null && activeCallService.hasCall()
+                            && activeCallService.ownsToken(token)) {
+                        activeCallService.acceptForwardedSignal(signal);
+                    } else if (generation == current && !isFinishing() && !isDestroyed()) {
+                        receiveCallSignal(signal);
+                    }
+                });
             }
             @Override public void onError(String error) {
                 update(() -> status.setText(error));
             }
             @Override public void onClosed() {
-                update(() -> {
+                runOnUiThread(() -> {
+                    if (activeCallService != null && activeCallService.hasCall()
+                            && activeCallService.ownsToken(token)) {
+                        activeCallService.acceptForwardedClosed();
+                        return;
+                    }
+                    if (generation != current || isFinishing() || isDestroyed()) return;
                     automaticConnecting = false;
                     send.setEnabled(false);
                     listen.setEnabled(false);
@@ -864,32 +1110,12 @@ public final class MainActivity extends Activity {
                     relayListen.setEnabled(false);
                     relayConnect.setEnabled(false);
                     status.append(getString(R.string.disconnected));
-                    endCall(false, getString(R.string.call_connection_lost));
+                    String reason = activeCallService != null && activeCallService.ownsToken(token)
+                        ? activeCallService.endedReason() : null;
+                    endCall(false, reason == null ? getString(R.string.call_connection_lost) : reason);
                 });
             }
         };
-        try {
-            byte[] privateKey = new IdentityStore(this).loadOrCreate();
-            try {
-                connection = new RemusConnection(listener, privateKey);
-            } finally {
-                Arrays.fill(privateKey, (byte) 0);
-            }
-            ownKey = hex(connection.publicKey());
-            scan.setEnabled(true);
-            showQr.setEnabled(true);
-            listen.setEnabled(true);
-            connect.setEnabled(true);
-            relayListen.setEnabled(true);
-            relayConnect.setEnabled(true);
-            status.setText(R.string.exchange_keys);
-            updateAddress();
-        } catch (IOException | GeneralSecurityException | IllegalStateException | ProviderException error) {
-            Log.e("TabulaRemus", "Could not load identity", error);
-            closeConnection();
-            status.setText(R.string.identity_unavailable);
-        }
-        updateCallButtons();
     }
 
     private void closeConnection() {
@@ -961,7 +1187,7 @@ public final class MainActivity extends Activity {
                         throw new IOException(getString(R.string.wrong_incoming_subnet));
                     }
                 }
-                active.run(socket, key, initiator);
+                startSession(active, socket, key, initiator);
             } catch (IOException | SecurityException error) {
                 active.close();
                 runOnUiThread(() -> {
@@ -996,6 +1222,11 @@ public final class MainActivity extends Activity {
                 callStatus.setText(R.string.call_could_not_connect);
                 updateCallButtons();
             }
+            if (pendingIncomingCall != null) {
+                ignorePendingIncomingCall();
+                callStatus.setText(R.string.call_could_not_connect);
+                updateCallButtons();
+            }
             return;
         }
         callWifi = null;
@@ -1018,7 +1249,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (generation == current && !isFinishing() && !isDestroyed()) callTurn = connected.turn;
                 });
-                active.run(connected.socket, key, initiator);
+                startSession(active, connected.socket, key, initiator);
             } catch (IOException | SecurityException | IllegalStateException error) {
                 active.close();
                 runOnUiThread(() -> {
@@ -1098,7 +1329,7 @@ public final class MainActivity extends Activity {
                     ? RelayTransport.connectContact(network, active, host, selectedPort, room,
                         localKey, key, initiator)
                     : RelayTransport.connect(network, active, host, selectedPort, room, initiator);
-                active.run(socket, key, initiator);
+                startSession(active, socket, key, initiator);
             } catch (IOException | SecurityException error) {
                 active.close();
                 runOnUiThread(() -> {
@@ -1110,6 +1341,10 @@ public final class MainActivity extends Activity {
                 Arrays.fill(room, (byte) 0);
             }
         });
+    }
+
+    private static void startSession(RemusConnection active, Socket socket, byte[] key, boolean initiator) {
+        new Thread(() -> active.run(socket, key, initiator), "remus-session").start();
     }
 
     private int parseRelayPort(String text) throws IOException {
@@ -1149,13 +1384,15 @@ public final class MainActivity extends Activity {
     private void updateCallButtons() {
         boolean connected = connection != null && connection.isConnected();
         boolean pending = incomingOffer != null && voiceCall == null && !waitingForMicrophone && !preparingCall;
-        callButton.setEnabled(connected && callId == null && !pendingContactCall);
+        callButton.setEnabled(connected && callId == null && !pendingContactCall && pendingIncomingCall == null);
         acceptCall.setEnabled(connected && pending);
         declineCall.setEnabled(connected && pending);
         hangupCall.setText(pendingContactCall ? R.string.call_cancel : R.string.call_hangup);
         hangupCall.setEnabled(pendingContactCall || (callId != null && !pending));
-        muteCall.setEnabled(voiceCall != null);
-        speakerCall.setEnabled(voiceCall != null);
+        boolean active = voiceCall != null || (activeCallService != null && activeCallService.hasCall()
+            && activeCallService.connection() == connection);
+        muteCall.setEnabled(active);
+        speakerCall.setEnabled(active);
     }
 
     private void requestCall() {
@@ -1172,11 +1409,21 @@ public final class MainActivity extends Activity {
             endCall(!outgoing, getString(R.string.microphone_unavailable));
             return;
         }
+        List<String> permissions = new ArrayList<>();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            permissions.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (!permissions.isEmpty()) {
             waitingForMicrophone = true;
             callStatus.setText(R.string.call_permission_request);
             updateCallButtons();
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MICROPHONE_REQUEST);
+            requestPermissions(permissions.toArray(new String[0]), MICROPHONE_REQUEST);
+        } else if (!ActiveCallService.notificationsAvailable(this)) {
+            endCall(!outgoing, getString(R.string.active_call_notifications_required));
         } else {
             beginCall();
         }
@@ -1223,74 +1470,146 @@ public final class MainActivity extends Activity {
     }
 
     private void startVoiceCall(String id) {
-        preparingCall = false;
         try {
             if (!relayMode && (callWifi == null || !callWifi.address.getHostAddress().equals(connection.localAddress()))) {
                 throw new IOException("The connected Wi-Fi address has changed.");
             }
-            voiceCall = new VoiceCall(this, callNetwork, connection.localAddress(), connection.remoteAddress(), callTurn,
-                new VoiceCall.Listener() {
-                    @Override public void onDescription(String type, String sdp) {
-                        if (!id.equals(callId)) return;
-                        sendCallSignal(id, type, sdp);
-                    }
-                    @Override public void onConnected() {
-                        if (!id.equals(callId)) return;
-                        callConnected = true;
-                        callStatus.setText(R.string.call_connected);
-                        updateCallButtons();
-                    }
-                    @Override public void onFailure(String error) {
-                        if (id.equals(callId)) endCall(true, getString(R.string.call_failed, error));
-                    }
-                });
-            muted = false;
-            speaker = false;
-            muteCall.setText(R.string.call_mute);
-            speakerCall.setText(R.string.call_speaker);
+            preparingCall = true;
+            pendingServiceCall = id;
             callStatus.setText(outgoingCall ? R.string.call_connecting : R.string.call_answering);
-            if (outgoingCall) voiceCall.makeOffer();
-            else voiceCall.answer(incomingOffer.payload);
+            Intent service = new Intent(this, ActiveCallService.class);
+            if (activeCallService != null) activeCallService.prepareStart();
+            startForegroundService(service);
+            if (!activeCallBound) {
+                activeCallBound = bindService(service, activeCallBinding, Context.BIND_AUTO_CREATE);
+                if (!activeCallBound) throw new IOException("Could not bind active call service");
+            }
+            if (activeCallService != null) {
+                startServiceWhenReady();
+            }
             updateCallButtons();
-        } catch (IOException | IllegalStateException error) {
+        } catch (IOException | IllegalStateException | SecurityException error) {
+            pendingServiceCall = null;
             endCall(true, getString(R.string.call_failed, error.getMessage()));
         }
     }
 
+    private void startServiceWhenReady() {
+        ActiveCallService service = activeCallService;
+        if (service == null) return;
+        service.whenReady(() -> {
+            if (service != activeCallService || pendingServiceCall == null) return;
+            String requested = pendingServiceCall;
+            pendingServiceCall = null;
+            startServiceCall(requested);
+        });
+    }
+
+    private void startServiceCall(String requested) {
+        if (!requested.equals(callId) || activeCallService == null || isDestroyed()) return;
+        try {
+            activeCallService.startCall(connection, connectionEvents, connectionToken, peerKey, requested, outgoingCall,
+                incomingOffer == null ? null : incomingOffer.payload, callNetwork, callTurn, relayMode, automaticRelay);
+            preparingCall = false;
+            incomingOffer = null;
+            muted = false;
+            speaker = false;
+            showActiveCallState();
+        } catch (IOException | IllegalStateException | SecurityException error) {
+            Log.e("TabulaRemus", "Could not start service-owned call", error);
+            activeCallService.stopIfIdle();
+            endCall(true, getString(R.string.call_failed, error.getMessage()));
+        }
+    }
+
+    private void showActiveCallState() {
+        ActiveCallService service = activeCallService;
+        if (service == null || !service.hasCall() || service.connection() != connection) return;
+        callConnected = service.isConnected();
+        muted = service.isMuted();
+        speaker = service.isSpeaker();
+        muteCall.setText(muted ? R.string.call_unmute : R.string.call_mute);
+        speakerCall.setText(speaker ? R.string.call_earpiece : R.string.call_speaker);
+        callStatus.setText(callConnected ? R.string.call_connected : R.string.call_connecting);
+        updateCallButtons();
+    }
+
+    private void restoreActiveCall() {
+        ActiveCallService service = activeCallService;
+        if (service == null || !service.hasCall()) return;
+        if (connection != service.connection()) {
+            ++generation;
+            closeConnection();
+            connection = service.connection();
+            peerKey = service.peer();
+            connectionToken = new Object();
+            connectionEvents = connectionListener(generation, peerKey, connectionToken);
+            ownKey = hex(connection.publicKey());
+            callNetwork = service.network();
+            callTurn = service.turn();
+            relayMode = service.relay();
+            automaticRelay = service.automaticRelay();
+            if (!relayMode) {
+                try {
+                    callWifi = wifi();
+                } catch (IOException error) {
+                    Log.w("TabulaRemus", "Call Wi-Fi is unavailable", error);
+                    callWifi = null;
+                }
+            }
+            String alias = getString(R.string.active_call_contact);
+            JSONArray contacts = appData == null ? null : appData.optJSONArray("contacts");
+            if (contacts != null) {
+                for (int i = 0; i < contacts.length(); i++) {
+                    JSONObject contact = contacts.optJSONObject(i);
+                    if (contact != null && peerKey.equalsIgnoreCase(contact.optString("key"))) {
+                        alias = contact.optString("alias", getString(R.string.active_call_contact));
+                        break;
+                    }
+                }
+            }
+            selectedContact.setText(getString(R.string.selected_contact, alias));
+            status.setText(R.string.connected);
+            send.setEnabled(true);
+            loadHistory(peerKey, generation, Long.MAX_VALUE, false);
+        }
+        callId = service.callId();
+        showPanel(callsPanel);
+        showActiveCallState();
+    }
+
     private void receiveCallSignal(CallSignal signal) {
         if (signal.type.equals("offer")) {
-            if (!resumed || callId != null) {
+            if (!resumed || callId != null || signal.id.equals(ignoredIncomingCall)) {
                 sendCallSignal(signal.id, "decline", "");
                 return;
             }
-            try {
-                if (relayMode) CallSdp.restrictRelay(signal.payload, callTurn.address, false);
-                else CallSdp.restrict(signal.payload, connection.remoteAddress(), false);
-            } catch (IOException error) {
-                sendCallSignal(signal.id, "decline", "");
-                callStatus.setText(getString(R.string.call_failed, error.getMessage()));
+            if (pendingIncomingCall != null) {
+                if (!signal.id.equals(pendingIncomingCall) || validatingIncomingOffer
+                        || System.currentTimeMillis() >= pendingIncomingExpires) {
+                    sendCallSignal(signal.id, "decline", "");
+                    return;
+                }
+                validatingIncomingOffer = true;
+                String peer = peerKey;
+                long current = generation;
+                byte[] id;
+                try {
+                    id = parseCallId(signal.id);
+                } catch (IOException error) {
+                    validatingIncomingOffer = false;
+                    sendCallSignal(signal.id, "decline", "");
+                    return;
+                }
+                historyWorker.execute(() -> validateIncomingOffer(peer, id, current, signal));
                 return;
             }
-            callId = signal.id;
-            incomingOffer = signal;
-            outgoingCall = false;
-            callStatus.setText(R.string.call_incoming);
-            startCallTimeout(callId);
+            showIncomingOffer(signal, CALL_TIMEOUT_MS);
+        } else if (signal.id.equals(pendingIncomingCall)
+                && (signal.type.equals("decline") || signal.type.equals("hangup"))) {
+            ignorePendingIncomingCall();
+            callStatus.setText(R.string.call_peer_ended);
             updateCallButtons();
-            AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(R.string.call_incoming_title)
-                .setMessage(R.string.call_incoming)
-                .setPositiveButton(R.string.call_accept, (ignored, which) -> requestMicrophone(false))
-                .setNegativeButton(R.string.call_decline, (ignored, which) ->
-                    endCall(true, getString(R.string.call_declined)))
-                .setOnCancelListener(ignored -> endCall(true, getString(R.string.call_declined)))
-                .create();
-            dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
-            incomingCallDialog = dialog;
-            dialog.setOnDismissListener(ignored -> {
-                if (incomingCallDialog == dialog) incomingCallDialog = null;
-            });
-            dialog.show();
         } else if (signal.id.equals(callId)) {
             if (signal.type.equals("answer") && outgoingCall && voiceCall != null && !callConnected) {
                 try {
@@ -1307,10 +1626,87 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void validateIncomingOffer(String peer, byte[] id, long current, CallSignal signal) {
+        try (ConversationStore store = new ConversationStore(this)) {
+            ConversationStore.CallAlert alert = store.claimCall(peer, id, System.currentTimeMillis());
+            if (alert != null) new CallNotifications(this).cancel(peer, id);
+            runOnUiThread(() -> {
+                if (generation != current || !signal.id.equals(pendingIncomingCall) || isDestroyed()) return;
+                ignorePendingIncomingCall();
+                if (alert == null || !resumed || System.currentTimeMillis() >= alert.expires) {
+                    sendCallSignal(signal.id, "decline", "");
+                    callStatus.setText(R.string.call_alert_unavailable);
+                    updateCallButtons();
+                    return;
+                }
+                showIncomingOffer(signal, Math.max(0, alert.expires - System.currentTimeMillis()));
+            });
+        } catch (IOException | GeneralSecurityException | SQLiteException | ProviderException error) {
+            Log.e("TabulaRemus", "Could not verify incoming call", error);
+            runOnUiThread(() -> {
+                if (generation != current || !signal.id.equals(pendingIncomingCall) || isDestroyed()) return;
+                ignorePendingIncomingCall();
+                sendCallSignal(signal.id, "decline", "");
+                callStatus.setText(R.string.call_alert_unavailable);
+                updateCallButtons();
+            });
+        }
+    }
+
+    private static byte[] parseCallId(String id) throws IOException {
+        if (id == null || !id.matches("[0-9a-f]{32}")) throw new IOException("Invalid call ID");
+        byte[] bytes = new byte[16];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) Integer.parseInt(id.substring(i * 2, i * 2 + 2), 16);
+        }
+        return bytes;
+    }
+
+    private void ignorePendingIncomingCall() {
+        ignoredIncomingCall = pendingIncomingCall;
+        pendingIncomingCall = null;
+        validatingIncomingOffer = false;
+    }
+
+    private void showIncomingOffer(CallSignal signal, long timeout) {
+        try {
+            if (relayMode) CallSdp.restrictRelay(signal.payload, callTurn.address, false);
+            else CallSdp.restrict(signal.payload, connection.remoteAddress(), false);
+        } catch (IOException error) {
+            sendCallSignal(signal.id, "decline", "");
+            callStatus.setText(getString(R.string.call_failed, error.getMessage()));
+            return;
+        }
+        callId = signal.id;
+        incomingOffer = signal;
+        outgoingCall = false;
+        callStatus.setText(R.string.call_incoming);
+        startCallTimeout(callId, timeout);
+        updateCallButtons();
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(R.string.call_incoming_title)
+            .setMessage(R.string.call_incoming)
+            .setPositiveButton(R.string.call_accept, (ignored, which) -> requestMicrophone(false))
+            .setNegativeButton(R.string.call_decline, (ignored, which) ->
+                endCall(true, getString(R.string.call_declined)))
+            .setOnCancelListener(ignored -> endCall(true, getString(R.string.call_declined)))
+            .create();
+        dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        incomingCallDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (incomingCallDialog == dialog) incomingCallDialog = null;
+        });
+        dialog.show();
+    }
+
     private void startCallTimeout(String id) {
+        startCallTimeout(id, CALL_TIMEOUT_MS);
+    }
+
+    private void startCallTimeout(String id, long timeout) {
         main.postDelayed(() -> {
             if (id.equals(callId) && !callConnected) endCall(true, getString(R.string.call_timeout));
-        }, 45000);
+        }, timeout);
     }
 
     private void sendCallSignal(String id, String type, String payload) {
@@ -1339,9 +1735,16 @@ public final class MainActivity extends Activity {
     }
 
     private void endCall(boolean notifyPeer, String reason) {
+        pendingServiceCall = null;
+        if (activeCallService != null && activeCallService.hasCall()
+                && activeCallService.connection() == connection) {
+            activeCallService.endCall(notifyPeer, reason);
+            if (callId == null) return;
+        }
         String oldId = callId;
         boolean decline = incomingOffer != null && voiceCall == null;
         pendingContactCall = false;
+        if (pendingIncomingCall != null) ignorePendingIncomingCall();
         callId = null;
         incomingOffer = null;
         waitingForMicrophone = false;
@@ -1445,11 +1848,13 @@ public final class MainActivity extends Activity {
                 status.setText(R.string.camera_permission_denied);
             }
         } else if (requestCode == MICROPHONE_REQUEST && waitingForMicrophone) {
-            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                endCall(!outgoingCall, getString(R.string.microphone_permission_denied));
+            } else if (!ActiveCallService.notificationsAvailable(this)) {
+                endCall(!outgoingCall, getString(R.string.active_call_notifications_required));
+            } else {
                 if (resumed) beginCall();
                 else microphoneGrantedPending = true;
-            } else {
-                endCall(!outgoingCall, getString(R.string.microphone_permission_denied));
             }
         }
     }
@@ -1711,9 +2116,25 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        unregisterReceiver(callEndedReceiver);
         if (contactDialog != null) contactDialog.dismiss();
         if (qrDialog != null) qrDialog.dismiss();
-        endCall(false, getString(R.string.call_ended));
+        boolean serviceOwnsConnection = activeCallService != null && activeCallService.hasCall()
+            && activeCallService.connection() == connection;
+        if (activeCallService != null) {
+            activeCallService.setObserver(null);
+            activeCallService.clearReady();
+        }
+        if (activeCallBound) {
+            unbindService(activeCallBinding);
+            activeCallBound = false;
+        }
+        if (serviceOwnsConnection) {
+            connection = null;
+            callId = null;
+        } else {
+            endCall(false, getString(R.string.call_ended));
+        }
         ++generation;
         closeConnection();
         networkWorker.shutdownNow();
@@ -1726,12 +2147,23 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (activeCallService != null) activeCallService.setObserver(null);
+        invalidateCallAlertRequest();
+        if (pendingIncomingCall != null) {
+            ignorePendingIncomingCall();
+            callStatus.setText(R.string.call_background);
+            updateCallButtons();
+        }
         if (pendingContactCall) {
             pendingContactCall = false;
             callStatus.setText(R.string.call_cancelled);
             updateCallButtons();
         }
-        if (callId != null && !waitingForMicrophone) endCall(true, getString(R.string.call_background));
+        boolean serviceOwnsCall = activeCallService != null && activeCallService.hasCall()
+            && activeCallService.connection() == connection;
+        if (callId != null && !waitingForMicrophone && !serviceOwnsCall && pendingServiceCall == null) {
+            endCall(true, getString(R.string.call_background));
+        }
         if (scannerDialog != null) scannerDialog.dismiss();
         super.onPause();
     }
@@ -1740,6 +2172,14 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (activeCallService != null) {
+            activeCallService.setObserver(activeCallObserver);
+            if (activeCallService.hasCall()) restoreActiveCall();
+            else if (callId != null && !waitingForMicrophone && !preparingCall && pendingServiceCall == null) {
+                String reason = activeCallService.endedReason();
+                endCall(false, reason == null ? getString(R.string.call_connection_lost) : reason);
+            }
+        }
         if (microphoneGrantedPending && waitingForMicrophone) beginCall();
     }
 }

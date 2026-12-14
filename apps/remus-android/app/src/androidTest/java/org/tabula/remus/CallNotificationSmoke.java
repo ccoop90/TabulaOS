@@ -51,6 +51,9 @@ final class CallNotificationSmoke {
             if (shown.size() != 2 || shown.get(0).getTag().equals(shown.get(1).getTag())) {
                 return "Call retries duplicated or replaced a different call (count=" + shown.size() + ")";
             }
+            if (shown.get(0).getNotification().contentIntent.equals(shown.get(1).getNotification().contentIntent)) {
+                return "Different calls shared a notification action";
+            }
             for (StatusBarNotification entry : shown) {
                 Notification notification = entry.getNotification();
                 if (notification.visibility != Notification.VISIBILITY_PRIVATE

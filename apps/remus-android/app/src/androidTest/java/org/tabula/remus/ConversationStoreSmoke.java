@@ -14,6 +14,7 @@ import java.security.KeyStore;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 final class ConversationStoreSmoke {
@@ -50,6 +51,22 @@ final class ConversationStoreSmoke {
                 byte[] ciphertext = new byte[120];
                 Arrays.fill(ciphertext, (byte) 7);
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    store.queueCallCancellation(third, cancelId, 100, ciphertext);
+                    if (store.pendingOutbox().size() != 1
+                            || store.pendingOutbox().get(0).type != OfflinePayload.CALL_CANCEL) {
+                        return "Call cancellation was not stored in a new encrypted outbox";
+                    }
+                    try {
+                        store.submittedReceipt(cancelId);
+                        return "Call cancellation was cleared as a receipt";
+                    } catch (IOException expected) {
+                        if (store.pendingOutbox().size() != 1) return "Wrong-type acknowledgement removed a call";
+                    }
+                    store.submittedCallCancellation(cancelId);
+                }
+                if (!context.deleteDatabase(DATABASE)) return "Could not reset call cancellation test database";
+                keys.deleteEntry(ALIAS);
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
                     for (int i = 0; i < 51; i++) store.append(first, i % 2 == 0, "message-" + i);
                     store.append(second, false, "private test marker");
                     SQLiteDatabase old = store.getWritableDatabase();
@@ -76,8 +93,15 @@ final class ConversationStoreSmoke {
                     ConversationStore.CallAlert ring = store.nextCallAlert(third, 100, true);
                     if (ring == null || ring.state != ConversationStore.CallAlert.RING
                             || !Arrays.equals(ring.id, callId)) return "Incoming call was not queued";
+                    if (store.activeCall(third, callId, 100) == null
+                            || store.activeCall(second, callId, 100) != null
+                            || store.activeCall(third, callId, 1000) != null) {
+                        return "Incoming call lookup accepted the wrong contact or an expired call";
+                    }
                     store.callAlertHandled(third, ring);
+                    if (store.activeCall(third, callId, 100) == null) return "Displayed call was not active";
                     store.acceptCall(third, cancelId, callId, 1000, true, 100);
+                    if (store.activeCall(third, callId, 100) != null) return "Cancelled call remained active";
                     store.acceptCall(third, earlyCancelId, earlyCallId, 1000, true, 100);
                     store.acceptCall(third, earlyCallId, earlyCallId, 1000, false, 100);
                     if (!store.acceptMessage(third, incomingId, "received once", receiptId, 123, ciphertext)
@@ -118,7 +142,50 @@ final class ConversationStoreSmoke {
                     store.callAlertHandled(third, ended);
                     store.acceptCall(third, earlyCallId, earlyCallId, 1000, false, 100);
                     if (store.nextCallAlert(third, 100, true) != null) return "Cancelled call rang on replay";
-                    java.util.List<ConversationStore.Outgoing> pending = store.pendingMessages();
+                    byte[] claimId = new byte[16];
+                    claimId[0] = 24;
+                    store.acceptCall(third, claimId, claimId, 1000, false, 100);
+                    if (store.claimCall(second, claimId, 100) != null
+                            || store.claimCall(third, claimId, 1000) != null
+                            || store.claimCall(third, callId, 100) != null) {
+                        return "Wrong-contact, expired, or cancelled call was claimed";
+                    }
+                    CountDownLatch startClaims = new CountDownLatch(1);
+                    AtomicInteger claimed = new AtomicInteger();
+                    AtomicReference<Exception> claimError = new AtomicReference<>();
+                    Runnable claim = () -> {
+                        try {
+                            startClaims.await();
+                            if (store.claimCall(third, claimId, 100) != null) claimed.incrementAndGet();
+                        } catch (Exception error) {
+                            claimError.set(error);
+                        }
+                    };
+                    Thread firstClaim = new Thread(claim);
+                    Thread secondClaim = new Thread(claim);
+                    firstClaim.start();
+                    secondClaim.start();
+                    startClaims.countDown();
+                    firstClaim.join();
+                    secondClaim.join();
+                    if (claimError.get() != null || claimed.get() != 1
+                            || store.activeCall(third, claimId, 100) != null) {
+                        return "Call was not claimed exactly once: " + claimError.get();
+                    }
+                    try (ConversationStore reopened = new ConversationStore(context, DATABASE, ALIAS)) {
+                        if (reopened.claimCall(third, claimId, 100) != null) {
+                            return "Claimed call became available after reopening";
+                        }
+                    }
+                    if (store.nextCallAlert(third, 100, true) != null) return "Claimed call rang again";
+                    byte[] claimCancelId = new byte[16];
+                    claimCancelId[0] = 25;
+                    store.acceptCall(third, claimCancelId, claimId, 1000, true, 100);
+                    ended = store.nextCallAlert(third, 100, true);
+                    if (ended == null || ended.state != ConversationStore.CallAlert.END
+                            || !Arrays.equals(ended.id, claimId)) return "Claimed call cancellation was lost";
+                    store.callAlertHandled(third, ended);
+                    java.util.List<ConversationStore.Outgoing> pending = store.pendingOutbox();
                     if (pending.size() != 3 || !pending.get(0).recipient.equals(third)
                             || pending.get(0).created != 123 || !Arrays.equals(pending.get(0).id, outgoingId)
                             || !Arrays.equals(pending.get(0).ciphertext, ciphertext)
@@ -152,7 +219,7 @@ final class ConversationStoreSmoke {
                     altered.put("data", modified);
                     checkDb.update("outbox", altered, "id = ?", new String[]{outboxKey});
                     try {
-                        store.pendingMessages();
+                        store.pendingOutbox();
                         return "Tampered outbox entry was accepted";
                     } catch (GeneralSecurityException expected) {
                         altered.put("data", encrypted);
@@ -177,7 +244,7 @@ final class ConversationStoreSmoke {
                     }
                     store.submittedReceipt(receiptId);
                     store.submittedReceipt(secondReceiptId);
-                    if (!store.pendingMessages().isEmpty()) return "Acknowledged outbox item remains";
+                    if (!store.pendingOutbox().isEmpty()) return "Acknowledged outbox item remains";
                     ConversationStore.Page latest = store.load(first, Long.MAX_VALUE);
                     if (latest.entries.size() != 50 || !latest.hasOlder
                             || !latest.entries.get(0).text.equals("message-1")

@@ -24,6 +24,7 @@ import org.webrtc.SessionDescription;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.Collections;
+import java.util.Objects;
 
 final class VoiceCall implements Closeable {
     interface Listener {
@@ -34,7 +35,7 @@ final class VoiceCall implements Closeable {
 
     private static boolean initialized;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Listener listener;
+    private Listener listener;
     private final String localAddress;
     private final String remoteAddress;
     private final TurnSettings turn;
@@ -61,7 +62,7 @@ final class VoiceCall implements Closeable {
 
     VoiceCall(Context context, Network network, String localAddress, String remoteAddress,
             TurnSettings turn, Listener listener) throws IOException {
-        this.listener = listener;
+        this.listener = Objects.requireNonNull(listener);
         this.localAddress = localAddress;
         this.remoteAddress = remoteAddress;
         this.turn = turn;
@@ -77,7 +78,7 @@ final class VoiceCall implements Closeable {
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             .setAudioAttributes(attributes)
             .setOnAudioFocusChangeListener(change -> {
-                if (change < 0 && !closed) listener.onFailure("Audio focus was lost.");
+                if (change < 0 && !closed) this.listener.onFailure("Audio focus was lost.");
             }, main)
             .build();
         if (audioManager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
@@ -140,6 +141,17 @@ final class VoiceCall implements Closeable {
 
     void makeOffer() {
         peer.createOffer(new CreateObserver(), new MediaConstraints());
+    }
+
+    boolean transferListener(Listener expected, Listener replacement) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            throw new IllegalStateException("Call listener must be transferred on the main thread.");
+        }
+        Objects.requireNonNull(replacement);
+        if (closed) throw new IllegalStateException("Call is closed.");
+        if (listener != expected) return false;
+        listener = replacement;
+        return true;
     }
 
     void answer(String sdp) throws IOException {

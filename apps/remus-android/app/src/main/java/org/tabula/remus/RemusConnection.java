@@ -11,6 +11,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
+import java.util.function.Consumer;
 
 final class RemusConnection implements Closeable {
     interface Listener {
@@ -23,22 +25,43 @@ final class RemusConnection implements Closeable {
 
     private final Object lock = new Object();
     private final Object sendLock = new Object();
-    private final Listener listener;
+    private final Object listenerLock = new Object();
+    private Listener listener;
     private long identity;
     private Socket socket;
     private ServerSocket server;
     private DataOutputStream output;
     private boolean connected;
     private boolean closed;
+    private boolean writeFailed;
 
     RemusConnection(Listener listener) {
-        this.listener = listener;
+        this.listener = Objects.requireNonNull(listener);
         identity = NativeBridge.create();
     }
 
     RemusConnection(Listener listener, byte[] privateKey) {
-        this.listener = listener;
+        this.listener = Objects.requireNonNull(listener);
         identity = NativeBridge.createFromPrivate(privateKey);
+    }
+
+    // Callbacks must not wait for a thread that is transferring the listener.
+    boolean transferListener(Listener expected, Listener replacement) {
+        Objects.requireNonNull(replacement);
+        synchronized (listenerLock) {
+            synchronized (lock) {
+                ensureOpen();
+                if (listener != expected) return false;
+                listener = replacement;
+                return true;
+            }
+        }
+    }
+
+    private void emit(Consumer<Listener> event) {
+        synchronized (listenerLock) {
+            event.accept(listener);
+        }
     }
 
     byte[] publicKey() {
@@ -117,7 +140,7 @@ final class RemusConnection implements Closeable {
                 connected = true;
             }
             socket.setSoTimeout(0);
-            listener.onConnected();
+            emit(Listener::onConnected);
             while (true) {
                 byte[] ciphertext = readFrame(input);
                 byte[] plaintext;
@@ -128,19 +151,20 @@ final class RemusConnection implements Closeable {
                 String text = decode(plaintext);
                 if (CallSignal.isSignal(text)) {
                     if (plaintext.length > 16384) throw new IOException("Call signal is too large.");
-                    listener.onCallSignal(CallSignal.decode(text));
+                    CallSignal signal = CallSignal.decode(text);
+                    emit(current -> current.onCallSignal(signal));
                 } else {
                     if (plaintext.length > 4096) throw new IOException("Peer message is too large.");
-                    listener.onMessage(text);
+                    emit(current -> current.onMessage(text));
                 }
             }
         } catch (EOFException error) {
-            if (!isClosed()) listener.onError("The other device disconnected.");
+            if (!isClosed()) emit(current -> current.onError("The other device disconnected."));
         } catch (IOException | IllegalStateException error) {
-            if (!isClosed()) listener.onError("Connection failed: " + error.getMessage());
+            if (!isClosed()) emit(current -> current.onError("Connection failed: " + error.getMessage()));
         } finally {
             close();
-            listener.onClosed();
+            emit(Listener::onClosed);
         }
     }
 
@@ -159,7 +183,9 @@ final class RemusConnection implements Closeable {
     }
 
     private void sendBytes(byte[] bytes) throws IOException {
+        IOException failure = null;
         synchronized (sendLock) {
+            if (writeFailed) throw new IOException("Connection is closing after a send failure.");
             byte[] ciphertext;
             DataOutputStream out;
             synchronized (lock) {
@@ -175,9 +201,13 @@ final class RemusConnection implements Closeable {
             try {
                 writeFrame(out, ciphertext);
             } catch (IOException error) {
-                close();
-                throw error;
+                writeFailed = true;
+                failure = error;
             }
+        }
+        if (failure != null) {
+            close();
+            throw failure;
         }
     }
 
@@ -239,24 +269,34 @@ final class RemusConnection implements Closeable {
 
     @Override
     public void close() {
+        IOException socketFailure = null;
+        IOException serverFailure = null;
         synchronized (lock) {
             if (closed) return;
             closed = true;
             try {
                 if (socket != null) socket.close();
             } catch (IOException error) {
-                listener.onError("Could not close connection: " + error.getMessage());
+                socketFailure = error;
             }
             try {
                 if (server != null) server.close();
             } catch (IOException error) {
-                listener.onError("Could not close listener: " + error.getMessage());
+                serverFailure = error;
             }
             if (identity != 0) {
                 NativeBridge.destroy(identity);
                 identity = 0;
             }
             connected = false;
+        }
+        if (socketFailure != null) {
+            IOException error = socketFailure;
+            emit(current -> current.onError("Could not close connection: " + error.getMessage()));
+        }
+        if (serverFailure != null) {
+            IOException error = serverFailure;
+            emit(current -> current.onError("Could not close listener: " + error.getMessage()));
         }
     }
 }

@@ -13,6 +13,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class RemusConnectionTest {
     private static final class Events implements RemusConnection.Listener {
@@ -189,6 +190,96 @@ public class RemusConnectionTest {
                 assertFalse(connect.isAlive());
                 assertFalse(receive.isAlive());
             }
+        }
+    }
+
+    @Test
+    public void listenerTransferWaitsForInFlightSignalsAndPreservesConnection() throws Exception {
+        Events aliceEvents = new Events();
+        Events replacement = new Events();
+        CountDownLatch callbackEntered = new CountDownLatch(1);
+        CountDownLatch releaseCallback = new CountDownLatch(1);
+        CountDownLatch bobConnected = new CountDownLatch(1);
+        RemusConnection.Listener initial = new RemusConnection.Listener() {
+            @Override public void onConnected() { bobConnected.countDown(); }
+            @Override public void onMessage(String text) {}
+            @Override public void onCallSignal(CallSignal signal) {
+                callbackEntered.countDown();
+                try {
+                    if (!releaseCallback.await(10, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Signal callback timed out");
+                    }
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(error);
+                }
+            }
+            @Override public void onError(String error) {}
+            @Override public void onClosed() {}
+        };
+        try (RemusConnection alice = new RemusConnection(aliceEvents);
+             RemusConnection bob = new RemusConnection(initial);
+             ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            bob.setServer(server);
+            byte[] aliceKey = alice.publicKey();
+            byte[] bobKey = bob.publicKey();
+            Thread receive = new Thread(() -> {
+                try {
+                    bob.run(server.accept(), aliceKey, false);
+                } catch (IOException error) {
+                    throw new AssertionError(error);
+                }
+            });
+            Thread connect = new Thread(() -> {
+                try {
+                    Socket socket = new Socket();
+                    socket.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), server.getLocalPort()));
+                    alice.run(socket, bobKey, true);
+                } catch (IOException error) {
+                    throw new AssertionError(error);
+                }
+            });
+            receive.start();
+            connect.start();
+            Thread transfer = null;
+            try {
+                assertTrue(aliceEvents.connected.await(10, TimeUnit.SECONDS));
+                assertTrue(bobConnected.await(10, TimeUnit.SECONDS));
+                String id = CallSignal.newId();
+                alice.sendCallSignal(new CallSignal(id, "offer", "offer"));
+                assertTrue(callbackEntered.await(10, TimeUnit.SECONDS));
+                CountDownLatch attempted = new CountDownLatch(1);
+                CountDownLatch transferred = new CountDownLatch(1);
+                AtomicBoolean success = new AtomicBoolean();
+                transfer = new Thread(() -> {
+                    attempted.countDown();
+                    success.set(bob.transferListener(initial, replacement));
+                    transferred.countDown();
+                });
+                transfer.start();
+                assertTrue(attempted.await(10, TimeUnit.SECONDS));
+                assertFalse("Listener changed during a callback", transferred.await(100, TimeUnit.MILLISECONDS));
+                releaseCallback.countDown();
+                assertTrue(transferred.await(10, TimeUnit.SECONDS));
+                assertTrue(success.get());
+                assertFalse(bob.transferListener(initial, new Events()));
+                assertThrows(NullPointerException.class, () -> bob.transferListener(replacement, null));
+                alice.sendCallSignal(new CallSignal(id, "hangup", ""));
+                assertEquals("hangup", replacement.calls.poll(10, TimeUnit.SECONDS).type);
+                alice.send("message after transfer");
+                assertEquals("message after transfer", replacement.messages.poll(10, TimeUnit.SECONDS));
+            } finally {
+                releaseCallback.countDown();
+                alice.close();
+                bob.close();
+                connect.join(10000);
+                receive.join(10000);
+                if (transfer != null) transfer.join(10000);
+                assertFalse(connect.isAlive());
+                assertFalse(receive.isAlive());
+                if (transfer != null) assertFalse(transfer.isAlive());
+            }
+            assertThrows(IllegalStateException.class, () -> bob.transferListener(replacement, initial));
         }
     }
 

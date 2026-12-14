@@ -21,6 +21,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -28,6 +30,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 final class ConversationStore extends SQLiteOpenHelper {
+    static final ExecutorService HISTORY_WORKER = Executors.newSingleThreadExecutor();
     private static final String DATABASE = "conversations.v1.db";
     private static final String ALIAS = "org.tabula.remus.conversations.v1";
     private static final byte VERSION = 1;
@@ -85,6 +88,7 @@ final class ConversationStore extends SQLiteOpenHelper {
         static final int SHOWN = 2;
         static final int END = 3;
         static final int FINISHED = 4;
+        static final int CLAIMED = 5;
         final byte[] id;
         final long expires;
         final int state;
@@ -155,7 +159,8 @@ final class ConversationStore extends SQLiteOpenHelper {
                 replay.put("token", eventToken);
                 if (db.insertWithOnConflict("received", null, replay, SQLiteDatabase.CONFLICT_IGNORE) != -1) {
                     CallAlert current = readCall(db, secret, contact, token);
-                    if (cancel && (current == null || current.state < CallAlert.END)) {
+                    if (cancel && (current == null || current.state == CallAlert.RING
+                            || current.state == CallAlert.SHOWN || current.state == CallAlert.CLAIMED)) {
                         writeCall(db, secret, contact, token,
                             new CallAlert(callId, current == null ? expires : current.expires, CallAlert.END));
                     } else if (!cancel && current == null) {
@@ -185,7 +190,8 @@ final class ConversationStore extends SQLiteOpenHelper {
                 while (cursor.moveToNext()) {
                     String token = cursor.getString(0);
                     CallAlert call = decryptCall(secret, contact, token, cursor.getBlob(1));
-                    if (call.expires <= now && (call.state == CallAlert.RING || call.state == CallAlert.SHOWN)) {
+                    if (call.expires <= now && (call.state == CallAlert.RING || call.state == CallAlert.SHOWN
+                            || call.state == CallAlert.CLAIMED)) {
                         call = new CallAlert(call.id, call.expires, CallAlert.END);
                         writeCall(db, secret, contact, token, call);
                     }
@@ -193,6 +199,33 @@ final class ConversationStore extends SQLiteOpenHelper {
                 }
             }
             return null;
+        }
+    }
+
+    CallAlert activeCall(String peer, byte[] id, long now) throws IOException, GeneralSecurityException {
+        synchronized (STORE_LOCK) {
+            if (now < 0) throw new IOException("Invalid call time");
+            validateMessageId(id);
+            byte[] contact = contact(peer);
+            if (!context.getDatabasePath(database).exists()) {
+                if (existingKey() != null) throw new GeneralSecurityException("Conversation history file is missing");
+                return null;
+            }
+            CallAlert call = readCall(getReadableDatabase(), key(false), contact, callToken(contact, id));
+            if (call == null || call.expires <= now
+                    || (call.state != CallAlert.RING && call.state != CallAlert.SHOWN)) return null;
+            return call;
+        }
+    }
+
+    CallAlert claimCall(String peer, byte[] id, long now) throws IOException, GeneralSecurityException {
+        synchronized (STORE_LOCK) {
+            CallAlert call = activeCall(peer, id, now);
+            if (call == null) return null;
+            byte[] contact = contact(peer);
+            writeCall(getWritableDatabase(), key(false), contact, callToken(contact, id),
+                new CallAlert(call.id, call.expires, CallAlert.CLAIMED));
+            return call;
         }
     }
 
@@ -270,7 +303,7 @@ final class ConversationStore extends SQLiteOpenHelper {
             buffer.get(id);
             long expires = buffer.getLong();
             int state = buffer.get() & 0xff;
-            if (expires < 0 || state < CallAlert.RING || state > CallAlert.FINISHED
+            if (expires < 0 || state < CallAlert.RING || state > CallAlert.CLAIMED
                     || !callToken(contact, id).equals(token)) {
                 throw new GeneralSecurityException("Invalid call alert");
             }
@@ -329,6 +362,16 @@ final class ConversationStore extends SQLiteOpenHelper {
             } finally {
                 db.endTransaction();
             }
+        }
+    }
+
+    void queueCallCancellation(String peer, byte[] id, long created, byte[] ciphertext)
+            throws IOException, GeneralSecurityException {
+        synchronized (STORE_LOCK) {
+            byte[] recipient = peerBytes(peer);
+            validateMessageId(id);
+            SecretKey secret = key(true);
+            insertOutbox(getWritableDatabase(), secret, recipient, id, created, OfflinePayload.CALL_CANCEL, ciphertext);
         }
     }
 
@@ -421,7 +464,7 @@ final class ConversationStore extends SQLiteOpenHelper {
         }
     }
 
-    List<Outgoing> pendingMessages() throws IOException, GeneralSecurityException {
+    List<Outgoing> pendingOutbox() throws IOException, GeneralSecurityException {
         synchronized (STORE_LOCK) {
             if (!context.getDatabasePath(database).exists()) {
                 if (existingKey() != null) throw new GeneralSecurityException("Conversation history file is missing");
@@ -449,7 +492,8 @@ final class ConversationStore extends SQLiteOpenHelper {
                         buffer.get(recipient);
                         long created = buffer.getLong();
                         int type = buffer.get() & 0xff;
-                        if (created < 0 || (type != OfflinePayload.MESSAGE && type != OfflinePayload.RECEIPT)) {
+                        if (created < 0 || (type != OfflinePayload.MESSAGE && type != OfflinePayload.RECEIPT
+                                && type != OfflinePayload.CALL_CANCEL)) {
                             throw new GeneralSecurityException("Invalid outbox metadata");
                         }
                         byte[] ciphertext = new byte[buffer.remaining()];
@@ -482,7 +526,7 @@ final class ConversationStore extends SQLiteOpenHelper {
                     db.setTransactionSuccessful();
                     return false;
                 }
-                for (Outgoing outgoing : pendingMessages()) {
+                for (Outgoing outgoing : pendingOutbox()) {
                     if (Arrays.equals(outgoing.id, referencedId)) {
                         if (outgoing.type != OfflinePayload.MESSAGE || !outgoing.recipient.equalsIgnoreCase(peer)) {
                             throw new IOException("Receipt does not match the recipient");
@@ -500,11 +544,19 @@ final class ConversationStore extends SQLiteOpenHelper {
     }
 
     void submittedReceipt(byte[] id) throws IOException, GeneralSecurityException {
+        submittedOutbox(id, OfflinePayload.RECEIPT);
+    }
+
+    void submittedCallCancellation(byte[] id) throws IOException, GeneralSecurityException {
+        submittedOutbox(id, OfflinePayload.CALL_CANCEL);
+    }
+
+    private void submittedOutbox(byte[] id, int expectedType) throws IOException, GeneralSecurityException {
         synchronized (STORE_LOCK) {
             validateMessageId(id);
-            for (Outgoing outgoing : pendingMessages()) {
+            for (Outgoing outgoing : pendingOutbox()) {
                 if (Arrays.equals(outgoing.id, id)) {
-                    if (outgoing.type != OfflinePayload.RECEIPT) throw new IOException("Not a delivery receipt");
+                    if (outgoing.type != expectedType) throw new IOException("Unexpected outbox item type");
                     getWritableDatabase().delete("outbox", "id = ?", new String[]{hex(id)});
                     return;
                 }

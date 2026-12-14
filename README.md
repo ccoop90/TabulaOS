@@ -148,12 +148,16 @@ codes private and do not share screenshots of them.
 
 Send a message in each direction, then select **Call** beside the contact on one
 phone and **Accept call** on the other. If the contact is not connected yet,
-the call waits for them and can be cancelled. Grant microphone permission and check
-audio in both directions, mute, speaker routing, decline and hang-up. Both apps
-must remain in the foreground. Active VPNs are not supported, and sessions do
-not automatically switch networks; select the contact again after switching.
-The previous direct local-Wi-Fi controls remain under **Settings → Advanced
-settings**.
+the call waits up to 45 seconds for them and can be cancelled. Grant microphone
+permission and notification permission when requested, and check audio in both
+directions, mute, speaker routing, decline and hang-up. Once a call is established, its
+foreground-service notification remains visible while the app is backgrounded;
+tap it to return or use its hang-up action. Calls require enabled notifications
+and end if those notifications are blocked. Background ringing is not supported,
+so both apps must be open to receive and accept a call. Active VPNs are not
+supported, and sessions do not automatically switch networks; select the contact
+again after switching. The previous direct local-Wi-Fi controls remain under
+**Settings → Advanced settings**.
 
 Each installation now saves its identity encrypted with an Android Keystore
 key that Android does not export. The private key is decrypted into app memory
@@ -169,15 +173,18 @@ app data or uninstalling the app loses the saved history. The local database
 still reveals pseudonymous contact hashes and message ordering. Messages are
 saved after transmission, so an interruption or storage error can prevent a
 message from being saved. Message history from older versions cannot be
-recovered. Closing or recreating the screen, including
-on rotation, still closes the connection; no background delivery is provided.
+recovered. Outside an active call, closing or recreating the screen, including
+on rotation, still closes the connection; no background message delivery is provided.
 Contact names and
 public keys and relay settings are saved in an Android Keystore-encrypted file;
 there is no backup or recovery if the app is uninstalled or its data is cleared.
 Two-way messaging over Wi-Fi has been verified by the user on two phones.
-WebRTC call negotiation has been tested in emulators, but two-phone calling,
-audible audio, physical QR scanning, actual mobile networks and Wi-Fi without
-internet remain unverified. There is no background ringing or emergency
+WebRTC call negotiation and active-call backgrounding have been tested in an
+emulator, but two-phone calling, audible audio, screen lock, physical QR scanning,
+actual mobile networks and Wi-Fi without internet remain unverified. Calls can
+still end if connectivity is lost, the app is force-stopped, its process is
+killed, or its screen is destroyed while the call service is starting. There is
+no background ringing or emergency
 calling. Circle/social, Tor, Bluetooth, Wi-Fi Direct and TabulaOS
 interoperability are not implemented. This prototype does not replace the
 phone, messaging or contacts apps.
@@ -185,8 +192,11 @@ phone, messaging or contacts apps.
 Future Android and integrated TabulaOS clients must share the same messaging
 and relay protocols. Notifications are platform-specific wake-up mechanisms:
 Firebase may be used on supported Android devices, while TabulaOS must not
-depend on Google services. Neither background notifications nor offline
-delivery are implemented yet.
+depend on Google services. Background notifications and offline delivery are
+not enabled for users. An internal, Google-free call-listening service is under
+development but is not connected to the app's call flow. On Android 15 and
+later, its data-sync foreground service is limited to six hours per 24 hours
+unless the app is brought to the foreground.
 
 The APK includes the WebRTC Android SDK and bundled dependency notices in
 `assets/licenses/`. The version-pinned upstream notices are also in

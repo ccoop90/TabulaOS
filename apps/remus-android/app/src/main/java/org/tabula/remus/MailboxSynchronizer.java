@@ -97,6 +97,11 @@ final class MailboxSynchronizer {
         return prepareCallPayload(peer, OfflinePayload.cancelCall(eventId, clock.getAsLong(), callId));
     }
 
+    synchronized void queueCallCancellation(String peer, byte[] callId) throws IOException, GeneralSecurityException {
+        CallEvent event = prepareCallCancellation(peer, callId);
+        store.queueCallCancellation(peer, event.id, event.created, event.ciphertext);
+    }
+
     synchronized void sendCallEvent(CallEvent event) throws IOException {
         long now = clock.getAsLong();
         if (now < 0 || tooFarInFuture(event.created, now)
@@ -121,6 +126,14 @@ final class MailboxSynchronizer {
     }
 
     synchronized void sync(Map<String, String> contacts) throws IOException, GeneralSecurityException {
+        sync(contacts, false);
+    }
+
+    synchronized void syncCalls(Map<String, String> contacts) throws IOException, GeneralSecurityException {
+        sync(contacts, true);
+    }
+
+    private void sync(Map<String, String> contacts, boolean callsOnly) throws IOException, GeneralSecurityException {
         Map<String, String> trusted = new LinkedHashMap<>();
         List<byte[]> keys = new ArrayList<>();
         byte[] own = identity.publicKey();
@@ -134,14 +147,15 @@ final class MailboxSynchronizer {
             trusted.put(normalized, contact.getValue());
             keys.add(key);
         }
-        IOException failure = dispatchNotifications(trusted);
+        IOException failure = callsOnly ? null : dispatchNotifications(trusted);
         failure = addFailure(failure, dispatchCallAlerts(trusted, false));
         try {
             gateway.setContacts(keys);
         } catch (IOException error) {
             throw addFailure(failure, error);
         }
-        failure = addFailure(failure, sendPending(trusted, false));
+        failure = addFailure(failure, sendCallCancellations(trusted));
+        if (!callsOnly) failure = addFailure(failure, sendPending(trusted, false));
         MailboxTransport.Entry cursor = null;
         for (int batch = 0; batch < MAX_BATCHES; batch++) {
             List<MailboxTransport.Entry> entries = gateway.fetch(cursor);
@@ -153,10 +167,12 @@ final class MailboxSynchronizer {
                 String peer = ConversationStore.hex(entry.sender);
                 try {
                     if (!trusted.containsKey(peer)) {
-                        gateway.acknowledge(entry.sender, entry.id);
-                        listener.onRemovedContact();
+                        if (!callsOnly) {
+                            gateway.acknowledge(entry.sender, entry.id);
+                            listener.onRemovedContact();
+                        }
                     } else {
-                        receive(peer, entry);
+                        receive(peer, entry, callsOnly);
                     }
                 } catch (IOException | GeneralSecurityException | SQLiteException | ProviderException error) {
                     failure = addFailure(failure, new IOException("Could not process a mailbox item", error));
@@ -164,9 +180,10 @@ final class MailboxSynchronizer {
             }
             if (entries.size() < 32) break;
         }
-        IOException receiptFailure = sendPending(trusted, true);
-        if (receiptFailure != null) failure = addFailure(failure, receiptFailure);
-        failure = addFailure(failure, dispatchNotifications(trusted));
+        if (!callsOnly) {
+            failure = addFailure(failure, sendPending(trusted, true));
+            failure = addFailure(failure, dispatchNotifications(trusted));
+        }
         failure = addFailure(failure, dispatchCallAlerts(trusted, true));
         if (failure != null) throw failure;
     }
@@ -228,7 +245,8 @@ final class MailboxSynchronizer {
         IOException failure = null;
         long now = clock.getAsLong();
         if (now < 0) throw new IOException("Invalid device clock");
-        for (ConversationStore.Outgoing outgoing : store.pendingMessages()) {
+        for (ConversationStore.Outgoing outgoing : store.pendingOutbox()) {
+            if (outgoing.type == OfflinePayload.CALL_CANCEL) continue;
             if (receiptsOnly && outgoing.type != OfflinePayload.RECEIPT) continue;
             if (!contacts.containsKey(outgoing.recipient)) {
                 failure = addFailure(failure, new IOException("An outgoing message belongs to a removed contact"));
@@ -248,7 +266,33 @@ final class MailboxSynchronizer {
         return failure;
     }
 
-    private void receive(String peer, MailboxTransport.Entry entry) throws IOException, GeneralSecurityException {
+    private IOException sendCallCancellations(Map<String, String> contacts)
+            throws GeneralSecurityException, IOException {
+        IOException failure = null;
+        long now = clock.getAsLong();
+        if (now < 0) throw new IOException("Invalid device clock");
+        for (ConversationStore.Outgoing outgoing : store.pendingOutbox()) {
+            if (outgoing.type != OfflinePayload.CALL_CANCEL) continue;
+            if (now >= outgoing.created && now - outgoing.created >= RETENTION_MS) {
+                store.submittedCallCancellation(outgoing.id);
+            } else if (tooFarInFuture(outgoing.created, now)) {
+                failure = addFailure(failure, new IOException("Call cancellation clock is invalid"));
+            } else if (!contacts.containsKey(outgoing.recipient)) {
+                failure = addFailure(failure, new IOException("A call cancellation belongs to a removed contact"));
+            } else {
+                try {
+                    gateway.put(ConversationStore.peerBytes(outgoing.recipient), outgoing.id, outgoing.ciphertext);
+                    store.submittedCallCancellation(outgoing.id);
+                } catch (IOException error) {
+                    failure = addFailure(failure, error);
+                }
+            }
+        }
+        return failure;
+    }
+
+    private void receive(String peer, MailboxTransport.Entry entry, boolean callsOnly)
+            throws IOException, GeneralSecurityException {
         byte[] plaintext;
         try {
             plaintext = identity.openOffline(entry.sender, entry.ciphertext);
@@ -257,6 +301,9 @@ final class MailboxSynchronizer {
         }
         try {
             OfflinePayload payload = OfflinePayload.decode(plaintext, entry.id);
+            if (callsOnly && (payload.type == OfflinePayload.MESSAGE || payload.type == OfflinePayload.RECEIPT)) {
+                return;
+            }
             if (payload.type == OfflinePayload.MESSAGE) {
                 byte[] receiptId = new byte[16];
                 random.nextBytes(receiptId);
