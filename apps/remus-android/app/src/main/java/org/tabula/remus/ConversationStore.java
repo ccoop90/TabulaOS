@@ -31,6 +31,7 @@ import javax.crypto.spec.GCMParameterSpec;
 
 final class ConversationStore extends SQLiteOpenHelper {
     static final ExecutorService HISTORY_WORKER = Executors.newSingleThreadExecutor();
+    static final Object CALL_ALERT_LOCK = new Object();
     private static final String DATABASE = "conversations.v1.db";
     private static final String ALIAS = "org.tabula.remus.conversations.v1";
     private static final byte VERSION = 1;
@@ -44,14 +45,25 @@ final class ConversationStore extends SQLiteOpenHelper {
     private final String alias;
 
     static final class Entry {
+        static final int LIVE = 0;
+        static final int QUEUED = 1;
+        static final int DELIVERED = 2;
+        static final int EXPIRED = 3;
+        static final int UNKNOWN = 4;
         final long id;
         final boolean own;
         final String text;
+        final int delivery;
 
         Entry(long id, boolean own, String text) {
+            this(id, own, text, LIVE);
+        }
+
+        Entry(long id, boolean own, String text, int delivery) {
             this.id = id;
             this.own = own;
             this.text = text;
+            this.delivery = delivery;
         }
     }
 
@@ -105,7 +117,7 @@ final class ConversationStore extends SQLiteOpenHelper {
     }
 
     ConversationStore(Context context, String database, String alias) {
-        super(context, database, null, 4);
+        super(context, database, null, 8);
         this.context = context.getApplicationContext();
         this.database = database;
         this.alias = alias;
@@ -117,15 +129,22 @@ final class ConversationStore extends SQLiteOpenHelper {
         createMailboxTables(db);
         createNotificationTable(db);
         createCallTable(db);
+        createPendingReceiptTable(db);
+        createDeliveryTable(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (newVersion != 4 || oldVersion < 1 || oldVersion > 3) {
+        if (newVersion != 8 || oldVersion < 1 || oldVersion > 7) {
             throw new IllegalStateException("Unsupported conversation database version");
         }
         if (oldVersion == 1) createMailboxTables(db);
         if (oldVersion < 3) createNotificationTable(db);
-        createCallTable(db);
+        if (oldVersion < 4) createCallTable(db);
+        if (oldVersion < 5) createPendingReceiptTable(db);
+        if (oldVersion < 6) createDeliveryTable(db);
+        else if (oldVersion == 6) {
+            db.execSQL("ALTER TABLE message_delivery ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0");
+        }
     }
 
     private static void createMailboxTables(SQLiteDatabase db) {
@@ -140,6 +159,15 @@ final class ConversationStore extends SQLiteOpenHelper {
     private static void createCallTable(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE call_alerts (token TEXT PRIMARY KEY NOT NULL, contact TEXT NOT NULL, data BLOB NOT NULL)");
         db.execSQL("CREATE INDEX call_alerts_contact ON call_alerts(contact)");
+    }
+
+    private static void createPendingReceiptTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE pending_receipts (token TEXT PRIMARY KEY NOT NULL, outbox_id TEXT UNIQUE NOT NULL)");
+    }
+
+    private static void createDeliveryTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE message_delivery (message_id INTEGER PRIMARY KEY NOT NULL, "
+            + "outbox_id TEXT UNIQUE NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)");
     }
 
     void acceptCall(String peer, byte[] eventId, byte[] callId, long expires, boolean cancel, long now)
@@ -225,6 +253,24 @@ final class ConversationStore extends SQLiteOpenHelper {
             byte[] contact = contact(peer);
             writeCall(getWritableDatabase(), key(false), contact, callToken(contact, id),
                 new CallAlert(call.id, call.expires, CallAlert.CLAIMED));
+            return call;
+        }
+    }
+
+    CallAlert claimLiveCall(String peer, byte[] id, long now, long expires)
+            throws IOException, GeneralSecurityException {
+        synchronized (STORE_LOCK) {
+            if (now < 0 || expires <= now) throw new IOException("Invalid call time");
+            validateMessageId(id);
+            byte[] contact = contact(peer);
+            SecretKey secret = key(true);
+            SQLiteDatabase db = getWritableDatabase();
+            String token = callToken(contact, id);
+            CallAlert call = readCall(db, secret, contact, token);
+            if (call != null && (call.expires <= now
+                    || (call.state != CallAlert.RING && call.state != CallAlert.SHOWN))) return null;
+            if (call == null) call = new CallAlert(id, expires, CallAlert.RING);
+            writeCall(db, secret, contact, token, new CallAlert(call.id, call.expires, CallAlert.CLAIMED));
             return call;
         }
     }
@@ -356,8 +402,12 @@ final class ConversationStore extends SQLiteOpenHelper {
             SQLiteDatabase db = getWritableDatabase();
             db.beginTransaction();
             try {
-                appendLocked(peer, true, text);
+                long messageId = appendLocked(peer, true, text);
                 insertOutbox(db, secret, recipient, id, created, OfflinePayload.MESSAGE, ciphertext);
+                ContentValues delivery = new ContentValues();
+                delivery.put("message_id", messageId);
+                delivery.put("outbox_id", hex(id));
+                db.insertOrThrow("message_delivery", null, delivery);
                 db.setTransactionSuccessful();
             } finally {
                 db.endTransaction();
@@ -365,13 +415,43 @@ final class ConversationStore extends SQLiteOpenHelper {
         }
     }
 
-    void queueCallCancellation(String peer, byte[] id, long created, byte[] ciphertext)
+    void queueCallInvitation(String peer, byte[] id, long created, byte[] ciphertext)
             throws IOException, GeneralSecurityException {
         synchronized (STORE_LOCK) {
             byte[] recipient = peerBytes(peer);
             validateMessageId(id);
             SecretKey secret = key(true);
-            insertOutbox(getWritableDatabase(), secret, recipient, id, created, OfflinePayload.CALL_CANCEL, ciphertext);
+            insertOutbox(getWritableDatabase(), secret, recipient, id, created, OfflinePayload.CALL, ciphertext);
+        }
+    }
+
+    void queueCallCancellation(String peer, byte[] callId, byte[] id, long created, byte[] ciphertext)
+            throws IOException, GeneralSecurityException {
+        synchronized (STORE_LOCK) {
+            byte[] recipient = peerBytes(peer);
+            validateMessageId(callId);
+            validateMessageId(id);
+            if (Arrays.equals(callId, id)) throw new IOException("Invalid call cancellation ID");
+            SecretKey secret = key(true);
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                try (Cursor cursor = db.query("outbox", new String[]{"data"}, "id = ?",
+                        new String[]{hex(callId)}, null, null, null)) {
+                    if (cursor.moveToFirst()) {
+                        Outgoing invitation = decryptOutbox(secret, hex(callId), cursor.getBlob(0));
+                        if (invitation.type != OfflinePayload.CALL
+                                || !invitation.recipient.equalsIgnoreCase(peer)) {
+                            throw new IOException("Call cancellation does not match the invitation");
+                        }
+                    }
+                }
+                insertOutbox(db, secret, recipient, id, created, OfflinePayload.CALL_CANCEL, ciphertext);
+                db.delete("outbox", "id = ?", new String[]{hex(callId)});
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
         }
     }
 
@@ -391,17 +471,27 @@ final class ConversationStore extends SQLiteOpenHelper {
             try {
                 ContentValues values = new ContentValues();
                 values.put("token", token);
-                if (db.insertWithOnConflict("received", null, values, SQLiteDatabase.CONFLICT_IGNORE) == -1) {
-                    db.setTransactionSuccessful();
-                    return false;
+                boolean inserted = db.insertWithOnConflict("received", null, values,
+                    SQLiteDatabase.CONFLICT_IGNORE) != -1;
+                if (inserted) {
+                    long messageId = appendLocked(peer, false, text);
+                    ContentValues notification = new ContentValues();
+                    notification.put("message_id", messageId);
+                    db.insertOrThrow("pending_notifications", null, notification);
                 }
-                long messageId = appendLocked(peer, false, text);
-                ContentValues notification = new ContentValues();
-                notification.put("message_id", messageId);
-                db.insertOrThrow("pending_notifications", null, notification);
-                insertOutbox(db, secret, recipient, receiptId, created, OfflinePayload.RECEIPT, receiptCiphertext);
+                // Retry a lost receipt, but keep only one unsent receipt per received message.
+                try (Cursor cursor = db.rawQuery("SELECT outbox_id FROM pending_receipts WHERE token = ?",
+                        new String[]{token})) {
+                    if (!cursor.moveToFirst()) {
+                        insertOutbox(db, secret, recipient, receiptId, created, OfflinePayload.RECEIPT, receiptCiphertext);
+                        ContentValues pendingReceipt = new ContentValues();
+                        pendingReceipt.put("token", token);
+                        pendingReceipt.put("outbox_id", hex(receiptId));
+                        db.insertOrThrow("pending_receipts", null, pendingReceipt);
+                    }
+                }
                 db.setTransactionSuccessful();
-                return true;
+                return inserted;
             } finally {
                 db.endTransaction();
             }
@@ -475,36 +565,41 @@ final class ConversationStore extends SQLiteOpenHelper {
             try (Cursor cursor = getReadableDatabase().query("outbox", new String[]{"id", "data"},
                     null, null, null, null, "rowid ASC")) {
                 while (cursor.moveToNext()) {
-                    byte[] id = parseHex(cursor.getString(0), 16);
-                    byte[] data = cursor.getBlob(1);
-                    if (data == null || data.length < 1 + 12 + 16 + 41 + 96
-                            || data.length > 1 + 12 + 16 + 41 + MAX_OFFLINE_CIPHERTEXT || data[0] != VERSION) {
-                        throw new GeneralSecurityException("Invalid outbox entry");
-                    }
-                    Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                    cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, data, 1, 12));
-                    cipher.updateAAD(OUTBOX_CONTEXT);
-                    cipher.updateAAD(id);
-                    byte[] plaintext = cipher.doFinal(data, 13, data.length - 13);
-                    try {
-                        ByteBuffer buffer = ByteBuffer.wrap(plaintext);
-                        byte[] recipient = new byte[32];
-                        buffer.get(recipient);
-                        long created = buffer.getLong();
-                        int type = buffer.get() & 0xff;
-                        if (created < 0 || (type != OfflinePayload.MESSAGE && type != OfflinePayload.RECEIPT
-                                && type != OfflinePayload.CALL_CANCEL)) {
-                            throw new GeneralSecurityException("Invalid outbox metadata");
-                        }
-                        byte[] ciphertext = new byte[buffer.remaining()];
-                        buffer.get(ciphertext);
-                        pending.add(new Outgoing(id, hex(recipient), created, type, ciphertext));
-                    } finally {
-                        Arrays.fill(plaintext, (byte) 0);
-                    }
+                    pending.add(decryptOutbox(secret, cursor.getString(0), cursor.getBlob(1)));
                 }
             }
             return pending;
+        }
+    }
+
+    private static Outgoing decryptOutbox(SecretKey secret, String encodedId, byte[] data)
+            throws IOException, GeneralSecurityException {
+        byte[] id = parseHex(encodedId, 16);
+        if (data == null || data.length < 1 + 12 + 16 + 41 + 96
+                || data.length > 1 + 12 + 16 + 41 + MAX_OFFLINE_CIPHERTEXT || data[0] != VERSION) {
+            throw new GeneralSecurityException("Invalid outbox entry");
+        }
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, data, 1, 12));
+        cipher.updateAAD(OUTBOX_CONTEXT);
+        cipher.updateAAD(id);
+        byte[] plaintext = cipher.doFinal(data, 13, data.length - 13);
+        try {
+            ByteBuffer buffer = ByteBuffer.wrap(plaintext);
+            byte[] recipient = new byte[32];
+            buffer.get(recipient);
+            long created = buffer.getLong();
+            int type = buffer.get() & 0xff;
+            if (created < 0 || (type != OfflinePayload.MESSAGE && type != OfflinePayload.RECEIPT
+                    && type != OfflinePayload.CALL
+                    && type != OfflinePayload.CALL_CANCEL)) {
+                throw new GeneralSecurityException("Invalid outbox metadata");
+            }
+            byte[] ciphertext = new byte[buffer.remaining()];
+            buffer.get(ciphertext);
+            return new Outgoing(id, hex(recipient), created, type, ciphertext);
+        } finally {
+            Arrays.fill(plaintext, (byte) 0);
         }
     }
 
@@ -531,6 +626,10 @@ final class ConversationStore extends SQLiteOpenHelper {
                         if (outgoing.type != OfflinePayload.MESSAGE || !outgoing.recipient.equalsIgnoreCase(peer)) {
                             throw new IOException("Receipt does not match the recipient");
                         }
+                        ContentValues delivered = new ContentValues();
+                        delivered.put("delivered", 1);
+                        db.update("message_delivery", delivered, "outbox_id = ?",
+                            new String[]{hex(referencedId)});
                         db.delete("outbox", "id = ?", new String[]{hex(referencedId)});
                         break;
                     }
@@ -551,13 +650,27 @@ final class ConversationStore extends SQLiteOpenHelper {
         submittedOutbox(id, OfflinePayload.CALL_CANCEL);
     }
 
+    void finishedCallInvitation(byte[] id) throws IOException, GeneralSecurityException {
+        submittedOutbox(id, OfflinePayload.CALL);
+    }
+
     private void submittedOutbox(byte[] id, int expectedType) throws IOException, GeneralSecurityException {
         synchronized (STORE_LOCK) {
             validateMessageId(id);
             for (Outgoing outgoing : pendingOutbox()) {
                 if (Arrays.equals(outgoing.id, id)) {
                     if (outgoing.type != expectedType) throw new IOException("Unexpected outbox item type");
-                    getWritableDatabase().delete("outbox", "id = ?", new String[]{hex(id)});
+                    SQLiteDatabase db = getWritableDatabase();
+                    db.beginTransaction();
+                    try {
+                        db.delete("outbox", "id = ?", new String[]{hex(id)});
+                        if (expectedType == OfflinePayload.RECEIPT) {
+                            db.delete("pending_receipts", "outbox_id = ?", new String[]{hex(id)});
+                        }
+                        db.setTransactionSuccessful();
+                    } finally {
+                        db.endTransaction();
+                    }
                     return;
                 }
             }
@@ -595,6 +708,23 @@ final class ConversationStore extends SQLiteOpenHelper {
         }
     }
 
+    boolean hasIncomingMessage(String peer, long id) throws IOException, GeneralSecurityException {
+        synchronized (STORE_LOCK) {
+            if (id <= 0) throw new IOException("Invalid message ID");
+            byte[] contact = contact(peer);
+            if (!context.getDatabasePath(database).exists()) {
+                if (existingKey() != null) throw new GeneralSecurityException("Conversation history file is missing");
+                return false;
+            }
+            SecretKey secret = key(false);
+            try (Cursor cursor = getReadableDatabase().query("messages", new String[]{"data"},
+                    "contact = ? AND id = ?", new String[]{hex(contact), Long.toString(id)},
+                    null, null, null)) {
+                return cursor.moveToFirst() && !decrypt(secret, contact, id, cursor.getBlob(0)).own;
+            }
+        }
+    }
+
     private Page loadLocked(String peer, long before, int limit) throws IOException, GeneralSecurityException {
         byte[] contact = contact(peer);
         if (!context.getDatabasePath(database).exists()) {
@@ -605,12 +735,37 @@ final class ConversationStore extends SQLiteOpenHelper {
         List<Entry> entries = new ArrayList<>();
         long oldest = 0;
         boolean hasOlder;
-        try (Cursor cursor = getReadableDatabase().query("messages", new String[]{"id", "data"},
-                "contact = ? AND id < ?", new String[]{hex(contact), Long.toString(before)},
-                null, null, "id DESC", Integer.toString(limit + 1))) {
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT m.id, m.data, d.message_id, d.delivered, o.id, o.data FROM messages m "
+                    + "LEFT JOIN message_delivery d ON d.message_id = m.id "
+                    + "LEFT JOIN outbox o ON o.id = d.outbox_id "
+                    + "WHERE m.contact = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?",
+                new String[]{hex(contact), Long.toString(before), Integer.toString(limit + 1)})) {
             while (entries.size() < limit && cursor.moveToNext()) {
                 oldest = cursor.getLong(0);
-                entries.add(decrypt(key, contact, oldest, cursor.getBlob(1)));
+                Entry entry = decrypt(key, contact, oldest, cursor.getBlob(1));
+                int delivery = Entry.LIVE;
+                if (!cursor.isNull(2)) {
+                    if (cursor.getInt(3) == 1 && cursor.isNull(4)) {
+                        delivery = Entry.DELIVERED;
+                    } else if (cursor.getInt(3) == 0 && !cursor.isNull(4)) {
+                        Outgoing outgoing = decryptOutbox(key, cursor.getString(4), cursor.getBlob(5));
+                        if (outgoing.type != OfflinePayload.MESSAGE || !outgoing.recipient.equalsIgnoreCase(peer)) {
+                            throw new GeneralSecurityException("Invalid message delivery recipient");
+                        }
+                        long now = System.currentTimeMillis();
+                        delivery = now >= outgoing.created && now - outgoing.created >= MailboxSynchronizer.RETENTION_MS
+                            ? Entry.EXPIRED : Entry.QUEUED;
+                    } else if (cursor.getInt(3) == 0 && cursor.isNull(4)) {
+                        delivery = Entry.UNKNOWN;
+                    } else {
+                        throw new GeneralSecurityException("Invalid message delivery state");
+                    }
+                }
+                if (!entry.own && delivery != Entry.LIVE) {
+                    throw new GeneralSecurityException("Invalid message delivery state");
+                }
+                entries.add(new Entry(entry.id, entry.own, entry.text, delivery));
             }
             hasOlder = cursor.moveToNext();
         }

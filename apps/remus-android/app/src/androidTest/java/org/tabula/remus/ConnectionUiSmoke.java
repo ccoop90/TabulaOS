@@ -166,7 +166,38 @@ final class ConnectionUiSmoke {
             if (!"Message from activity".equals(messages.poll(10, TimeUnit.SECONDS))) {
                 return "Peer did not receive the activity's message";
             }
+            if (mode == 0) {
+                java.lang.reflect.Field dataField = MainActivity.class.getDeclaredField("appData");
+                java.lang.reflect.Field messageField = MainActivity.class.getDeclaredField("message");
+                java.lang.reflect.Field sendField = MainActivity.class.getDeclaredField("send");
+                java.lang.reflect.Method updateSend = MainActivity.class.getDeclaredMethod("updateSendEnabled");
+                dataField.setAccessible(true);
+                messageField.setAccessible(true);
+                sendField.setAccessible(true);
+                updateSend.setAccessible(true);
+                instrumentation.runOnMainSync(() -> {
+                    try {
+                        org.json.JSONObject data = (org.json.JSONObject) dataField.get(screen);
+                        data.put("contacts", new org.json.JSONArray().put(new org.json.JSONObject()
+                            .put("key", ConversationStore.hex(remote.publicKey())).put("alias", "Test peer")));
+                        data.put(CallListeningService.DELIVERY_ENABLED, true);
+                        updateSend.invoke(screen);
+                        ((EditText) messageField.get(screen)).setText("live with background enabled");
+                        ((android.widget.Button) sendField.get(screen)).performClick();
+                    } catch (ReflectiveOperationException | org.json.JSONException error) {
+                        throw new AssertionError(error);
+                    }
+                });
+                if (!"live with background enabled".equals(messages.poll(10, TimeUnit.SECONDS))) {
+                    return "Background opt-in changed connected messages away from the live protocol";
+                }
+                ConversationStore.HISTORY_WORKER.submit(() -> {}).get(10, TimeUnit.SECONDS);
+                try (ConversationStore store = new ConversationStore(context)) {
+                    if (!store.pendingOutbox().isEmpty()) return "Live message was also queued for delivery";
+                }
+            }
             if (mode != 0) {
+                boolean incoming = mode == 6 || mode == 9;
                 java.lang.reflect.Method request = MainActivity.class.getDeclaredMethod("requestCall");
                 java.lang.reflect.Field serviceField = MainActivity.class.getDeclaredField("activeCallService");
                 request.setAccessible(true);
@@ -181,11 +212,24 @@ final class ConnectionUiSmoke {
                         "remus-active-call", "Active call test", NotificationManager.IMPORTANCE_NONE));
                     testChannelCreated = true;
                 }
-                if (mode != 6) {
+                if (!incoming) {
                     instrumentation.runOnMainSync(() -> {
                         try {
                             request.invoke(screen);
                         } catch (ReflectiveOperationException error) {
+                            throw new AssertionError(error);
+                        }
+                    });
+                } else if (mode == 9) {
+                    java.lang.reflect.Field dataField = MainActivity.class.getDeclaredField("appData");
+                    dataField.setAccessible(true);
+                    instrumentation.runOnMainSync(() -> {
+                        try {
+                            org.json.JSONObject data = (org.json.JSONObject) dataField.get(screen);
+                            data.put("contacts", new org.json.JSONArray().put(new org.json.JSONObject()
+                                .put("key", ConversationStore.hex(remote.publicKey())).put("alias", "Test peer")));
+                            data.put(CallListeningService.DELIVERY_ENABLED, true);
+                        } catch (IllegalAccessException | org.json.JSONException error) {
                             throw new AssertionError(error);
                         }
                     });
@@ -208,13 +252,13 @@ final class ConnectionUiSmoke {
                     }
                     return "PASS: denied call permission prevents starting the call";
                 }
-                CallSignal offer = mode == 6 ? new CallSignal(CallSignal.newId(), "offer", "pending")
+                CallSignal offer = incoming ? new CallSignal(CallSignal.newId(), "offer", "pending")
                     : signals.poll(30, TimeUnit.SECONDS);
                 if (offer == null || !offer.type.equals("offer")) return "Call offer was not sent";
                 CountDownLatch mediaConnected = new CountDownLatch(1);
                 instrumentation.runOnMainSync(() -> {
                     try {
-                        if (mode == 6) {
+                        if (incoming) {
                             org.webrtc.PeerConnectionFactory.initialize(
                                 org.webrtc.PeerConnectionFactory.InitializationOptions.builder(context)
                                     .createInitializationOptions());
@@ -238,14 +282,14 @@ final class ConnectionUiSmoke {
                                 }
                             });
                         remoteVoice.set(call);
-                        if (mode == 6) call.makeOffer();
+                        if (incoming) call.makeOffer();
                         else call.answer(offer.payload);
                     } catch (IOException error) {
                         failure.set(error.toString());
                         mediaConnected.countDown();
                     }
                 });
-                if (mode == 6) {
+                if (incoming) {
                     java.lang.reflect.Field dialogField = MainActivity.class.getDeclaredField("incomingCallDialog");
                     dialogField.setAccessible(true);
                     long dialogDeadline = android.os.SystemClock.uptimeMillis() + 30_000;
@@ -269,6 +313,20 @@ final class ConnectionUiSmoke {
                     CallSignal answer = signals.poll(30, TimeUnit.SECONDS);
                     if (answer == null || !answer.type.equals("answer") || !offer.id.equals(answer.id)) {
                         return "Incoming call answer was not sent";
+                    }
+                    if (mode == 9) {
+                        byte[] callId = new byte[16];
+                        for (int i = 0; i < callId.length; i++) {
+                            callId[i] = (byte) Integer.parseInt(offer.id.substring(i * 2, i * 2 + 2), 16);
+                        }
+                        try (ConversationStore store = new ConversationStore(context)) {
+                            long now = System.currentTimeMillis();
+                            String contact = ConversationStore.hex(remote.publicKey());
+                            store.acceptCall(contact, callId, callId, now + 30_000, false, now);
+                            if (store.nextCallAlert(contact, now, true) != null) {
+                                return "Late mailbox invitation rang during an incoming live call";
+                            }
+                        }
                     }
                     instrumentation.runOnMainSync(() -> {
                         try {
@@ -413,6 +471,134 @@ final class ConnectionUiSmoke {
                     }
                 });
                 if (!privateLabel[0]) return "Restored call exposed the peer key";
+                if (mode == 1) {
+                    String contact = ConversationStore.hex(remote.publicKey());
+                    String other = "34".repeat(32);
+                    long contactMessage;
+                    long otherMessage;
+                    byte[] incomingCall = new byte[16];
+                    incomingCall[0] = 42;
+                    try (ConversationStore store = new ConversationStore(context)) {
+                        contactMessage = store.latest(contact).id;
+                        store.append(other, false, "Another contact's message");
+                        otherMessage = store.latest(other).id;
+                        long now = System.currentTimeMillis();
+                        store.acceptCall(other, incomingCall, incomingCall, now + 30_000, false, now);
+                    }
+                    java.lang.reflect.Field data = MainActivity.class.getDeclaredField("appData");
+                    java.lang.reflect.Field status = MainActivity.class.getDeclaredField("status");
+                    java.lang.reflect.Field bindingPending = MainActivity.class.getDeclaredField("activeCallBindingPending");
+                    java.lang.reflect.Field currentCall = MainActivity.class.getDeclaredField("callId");
+                    java.lang.reflect.Field historyField = MainActivity.class.getDeclaredField("historyWorker");
+                    data.setAccessible(true);
+                    status.setAccessible(true);
+                    bindingPending.setAccessible(true);
+                    currentCall.setAccessible(true);
+                    historyField.setAccessible(true);
+                    instrumentation.runOnMainSync(() -> {
+                        try {
+                            ((org.json.JSONObject) data.get(reopened)).put("contacts", new org.json.JSONArray()
+                                .put(new org.json.JSONObject().put("key", contact).put("alias", "Caller"))
+                                .put(new org.json.JSONObject().put("key", other).put("alias", "Other")));
+                            bindingPending.setBoolean(reopened, true);
+                            currentCall.set(reopened, null);
+                            ((MainActivity) reopened).onNewIntent(new Intent(context, MainActivity.class)
+                                .setAction(CallNotifications.ACTION_OPEN_CALL)
+                                .putExtra(CallNotifications.EXTRA_PEER, other)
+                                .putExtra(CallNotifications.EXTRA_CALL_ID, incomingCall));
+                            CountDownLatch checked = new CountDownLatch(1);
+                            ((ExecutorService) historyField.get(null)).execute(checked::countDown);
+                            if (!checked.await(5, TimeUnit.SECONDS)) {
+                                throw new AssertionError("Incoming call validation timed out");
+                            }
+                        } catch (ReflectiveOperationException | org.json.JSONException | InterruptedException error) {
+                            throw new AssertionError(error);
+                        }
+                    });
+                    instrumentation.waitForIdleSync();
+                    if (!service.hasCall() || !service.isConnected()
+                            || connectionField.get(reopened) != active) {
+                        return "Incoming call notification interrupted a call during service binding";
+                    }
+                    java.lang.reflect.Field binding = MainActivity.class.getDeclaredField("activeCallBinding");
+                    binding.setAccessible(true);
+                    ActiveCallService boundService = service;
+                    instrumentation.runOnMainSync(() -> {
+                        try {
+                            android.content.ServiceConnection callback =
+                                (android.content.ServiceConnection) binding.get(reopened);
+                            callback.onServiceConnected(new android.content.ComponentName(context, ActiveCallService.class),
+                                boundService.onBind(new Intent(context, ActiveCallService.class)));
+                        } catch (ReflectiveOperationException error) {
+                            throw new AssertionError(error);
+                        }
+                    });
+                    long callNavigationDeadline = android.os.SystemClock.uptimeMillis() + 10_000;
+                    boolean[] rejected = {false};
+                    while (!rejected[0] && android.os.SystemClock.uptimeMillis() < callNavigationDeadline) {
+                        instrumentation.runOnMainSync(() -> {
+                            try {
+                                rejected[0] = context.getString(R.string.call_alert_unavailable)
+                                    .contentEquals(((TextView) status.get(reopened)).getText());
+                            } catch (IllegalAccessException error) {
+                                throw new AssertionError(error);
+                            }
+                        });
+                        if (!rejected[0]) Thread.sleep(50);
+                    }
+                    if (!rejected[0] || !service.hasCall() || !service.isConnected()) {
+                        return "Deferred incoming call notification was not safely rejected";
+                    }
+                    instrumentation.runOnMainSync(() -> {
+                        try {
+                            ((MainActivity) reopened).onNewIntent(new Intent(context, MainActivity.class)
+                                .setAction(MessageNotifications.ACTION_OPEN_MESSAGE)
+                                .putExtra(MessageNotifications.EXTRA_PEER, other)
+                                .putExtra(MessageNotifications.EXTRA_MESSAGE_ID, otherMessage));
+                        } catch (RuntimeException error) {
+                            throw new AssertionError(error);
+                        }
+                    });
+                    boolean[] blocked = {false};
+                    long navigationDeadline = android.os.SystemClock.uptimeMillis() + 10_000;
+                    while (!blocked[0] && android.os.SystemClock.uptimeMillis() < navigationDeadline) {
+                        instrumentation.runOnMainSync(() -> {
+                            try {
+                                blocked[0] = context.getString(R.string.message_alert_call_active)
+                                    .contentEquals(((TextView) status.get(reopened)).getText());
+                            } catch (IllegalAccessException error) {
+                                throw new AssertionError(error);
+                            }
+                        });
+                        if (!blocked[0]) Thread.sleep(50);
+                    }
+                    if (!blocked[0] || !service.hasCall() || !service.isConnected()) {
+                        return "Opening another contact interrupted the active call";
+                    }
+                    instrumentation.runOnMainSync(() -> ((MainActivity) reopened).onNewIntent(
+                        new Intent(context, MainActivity.class)
+                            .setAction(MessageNotifications.ACTION_OPEN_MESSAGE)
+                            .putExtra(MessageNotifications.EXTRA_PEER, contact)
+                            .putExtra(MessageNotifications.EXTRA_MESSAGE_ID, contactMessage)));
+                    boolean[] messagePanel = {false};
+                    java.lang.reflect.Field panel = MainActivity.class.getDeclaredField("messagesPanel");
+                    panel.setAccessible(true);
+                    navigationDeadline = android.os.SystemClock.uptimeMillis() + 10_000;
+                    while (!messagePanel[0] && android.os.SystemClock.uptimeMillis() < navigationDeadline) {
+                        instrumentation.runOnMainSync(() -> {
+                            try {
+                                messagePanel[0] = ((android.view.View) panel.get(reopened)).getVisibility()
+                                    == android.view.View.VISIBLE;
+                            } catch (IllegalAccessException error) {
+                                throw new AssertionError(error);
+                            }
+                        });
+                        if (!messagePanel[0]) Thread.sleep(50);
+                    }
+                    if (!messagePanel[0] || !service.hasCall() || !service.isConnected()) {
+                        return "Opening the active caller's message interrupted the call";
+                    }
+                }
                 java.lang.reflect.Field hangup = MainActivity.class.getDeclaredField("hangupCall");
                 hangup.setAccessible(true);
                 instrumentation.runOnMainSync(() -> {

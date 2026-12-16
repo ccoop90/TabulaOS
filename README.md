@@ -115,10 +115,16 @@ cd apps/remus-android
 ./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 ```
 
-The experimental offline-envelope primitive and optional relay mailbox are not
-connected to the app's messaging workflow. The envelope does not provide
-recipient forward secrecy, and the complete delivery protocol is not implemented
-or security reviewed. Do not enable the mailbox for real users yet.
+Experimental background messages can be explicitly enabled in Settings for
+testing. They use the configured server setup's relay, or the default relay if
+no setup is saved; the mailbox has not been deployed on the default relay.
+Both contacts must enable the feature and register with the same
+mailbox-enabled relay before delivery can work. When no live connection exists,
+messages are queued locally and show awaiting, delivered, expired, or
+unavailable status; a delivered status requires a recipient receipt. Connected
+messages continue to use the live protocol. The envelope does not provide recipient
+forward secrecy, and the protocol has not been independently security reviewed.
+Do not use it for sensitive communications or production use.
 
 Install the same updated `app/build/outputs/apk/debug/app-debug.apk` on each
 Android 8.0+ ARM64 phone using `adb install -r` with the intended device
@@ -174,7 +180,8 @@ still reveals pseudonymous contact hashes and message ordering. Messages are
 saved after transmission, so an interruption or storage error can prevent a
 message from being saved. Message history from older versions cannot be
 recovered. Outside an active call, closing or recreating the screen, including
-on rotation, still closes the connection; no background message delivery is provided.
+on rotation, still closes the live connection; experimental background messages
+use a separate opt-in queue.
 Contact names and
 public keys and relay settings are saved in an Android Keystore-encrypted file;
 there is no backup or recovery if the app is uninstalled or its data is cleared.
@@ -192,11 +199,17 @@ phone, messaging or contacts apps.
 Future Android and integrated TabulaOS clients must share the same messaging
 and relay protocols. Notifications are platform-specific wake-up mechanisms:
 Firebase may be used on supported Android devices, while TabulaOS must not
-depend on Google services. Background notifications and offline delivery are
-not enabled for users. An internal, Google-free call-listening service is under
-development but is not connected to the app's call flow. On Android 15 and
-later, its data-sync foreground service is limited to six hours per 24 hours
-unless the app is brought to the foreground.
+depend on Google services. The opt-in listener uses a persistent notification
+and polls without Google services; its private message notifications open the
+saved conversation without showing message content, unless a different
+contact's call is active. Firebase wake-up delivery and background outgoing
+call invitations are not implemented. Two isolated emulators have exchanged a
+test-queued message and receipt through the background services and a local
+TLS relay, but this has not been tested on physical devices or the public
+relay. Android can stop the listener, especially after force-stop or reboot;
+open Remus to restart it. On Android 15 and later, its data-sync foreground
+service is limited to six hours per 24 hours unless the app is brought to the
+foreground.
 
 The APK includes the WebRTC Android SDK and bundled dependency notices in
 `assets/licenses/`. The version-pinned upstream notices are also in
@@ -219,9 +232,10 @@ the limits are 8 MiB per direction per session and 2 GiB per day, with at most
 8 connections per source and 64 active connections overall. These limits are
 not a billing guarantee or comprehensive abuse prevention. TURN credentials are
 renewed before each call and expire after 24 hours.
-The relay has no individual credential revocation, offline delivery or
-automatic discovery. Legacy room-code connections remain available for older
-clients and require separately protected shared credentials.
+The deployed relay has no individual credential revocation, offline delivery or
+automatic discovery. The optional mailbox is experimental and not deployed.
+Legacy room-code connections remain available for older clients and require
+separately protected shared credentials.
 
 You need a publicly reachable host, a DNS name and a valid TLS certificate
 trusted by Android, Java 17+, and an authenticated coturn server. Forward the

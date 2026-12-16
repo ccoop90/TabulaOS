@@ -33,7 +33,11 @@ final class ConversationStoreSmoke {
                 String first = "12".repeat(32);
                 String second = "34".repeat(32);
                 String third = "56".repeat(32);
+                String legacy = "78".repeat(32);
                 byte[] outgoingId = new byte[16];
+                byte[] legacyId = new byte[16];
+                legacyId[0] = 31;
+                long queuedAt = System.currentTimeMillis();
                 byte[] incomingId = new byte[16];
                 incomingId[0] = 1;
                 byte[] receiptId = new byte[16];
@@ -51,7 +55,26 @@ final class ConversationStoreSmoke {
                 byte[] ciphertext = new byte[120];
                 Arrays.fill(ciphertext, (byte) 7);
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
-                    store.queueCallCancellation(third, cancelId, 100, ciphertext);
+                    store.queueCallInvitation(third, callId, 100, ciphertext);
+                    store.queueCallInvitation(third, earlyCallId, 100, ciphertext);
+                    try {
+                        store.queueCallCancellation(third, callId, earlyCallId, 100, ciphertext);
+                        return "Duplicate cancellation ID was accepted";
+                    } catch (android.database.sqlite.SQLiteConstraintException expected) {
+                        if (store.pendingOutbox().size() != 2) {
+                            return "Failed cancellation removed its invitation";
+                        }
+                    }
+                    try {
+                        store.queueCallCancellation(second, callId, cancelId, 100, ciphertext);
+                        return "Wrong contact cancelled a queued invitation";
+                    } catch (IOException expected) {
+                        if (store.pendingOutbox().size() != 2) {
+                            return "Wrong-contact cancellation changed the outbox";
+                        }
+                    }
+                    store.finishedCallInvitation(earlyCallId);
+                    store.queueCallCancellation(third, callId, cancelId, 100, ciphertext);
                     if (store.pendingOutbox().size() != 1
                             || store.pendingOutbox().get(0).type != OfflinePayload.CALL_CANCEL) {
                         return "Call cancellation was not stored in a new encrypted outbox";
@@ -74,21 +97,69 @@ final class ConversationStoreSmoke {
                     old.execSQL("DROP TABLE received");
                     old.execSQL("DROP TABLE pending_notifications");
                     old.execSQL("DROP TABLE call_alerts");
+                    old.execSQL("DROP TABLE pending_receipts");
+                    old.execSQL("DROP TABLE message_delivery");
                     old.setVersion(1);
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
                     SQLiteDatabase upgraded = store.getWritableDatabase();
                     upgraded.execSQL("DROP TABLE pending_notifications");
                     upgraded.execSQL("DROP TABLE call_alerts");
+                    upgraded.execSQL("DROP TABLE pending_receipts");
+                    upgraded.execSQL("DROP TABLE message_delivery");
                     upgraded.setVersion(2);
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
                     SQLiteDatabase upgraded = store.getWritableDatabase();
                     upgraded.execSQL("DROP TABLE call_alerts");
+                    upgraded.execSQL("DROP TABLE pending_receipts");
+                    upgraded.execSQL("DROP TABLE message_delivery");
                     upgraded.setVersion(3);
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
-                    store.queueMessage(third, outgoingId, 123, ciphertext, "queued private message");
+                    SQLiteDatabase upgraded = store.getWritableDatabase();
+                    upgraded.execSQL("DROP TABLE pending_receipts");
+                    upgraded.execSQL("DROP TABLE message_delivery");
+                    upgraded.setVersion(4);
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    SQLiteDatabase upgraded = store.getWritableDatabase();
+                    store.queueMessage(legacy, legacyId, queuedAt, ciphertext, "legacy queued");
+                    upgraded.execSQL("DROP TABLE message_delivery");
+                    upgraded.setVersion(5);
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    SQLiteDatabase upgraded = store.getWritableDatabase();
+                    ConversationStore.Entry legacyEntry = store.latest(legacy);
+                    if (legacyEntry.delivery != ConversationStore.Entry.LIVE || store.pendingOutbox().size() != 1) {
+                        return "Version 5 migration changed legacy queue or inferred its status";
+                    }
+                    byte[] legacyReceipt = new byte[16];
+                    legacyReceipt[0] = 32;
+                    store.acceptReceipt(legacy, legacyReceipt, legacyId);
+                    if (store.latest(legacy).delivery != ConversationStore.Entry.LIVE) {
+                        return "Legacy receipt was incorrectly associated with history";
+                    }
+                    upgraded.execSQL("DROP TABLE message_delivery");
+                    upgraded.execSQL("CREATE TABLE message_delivery (message_id INTEGER PRIMARY KEY NOT NULL, outbox_id TEXT UNIQUE NOT NULL)");
+                    upgraded.execSQL("INSERT INTO message_delivery(message_id, outbox_id) VALUES (?, ?)",
+                        new Object[]{legacyEntry.id, ConversationStore.hex(legacyId)});
+                    upgraded.setVersion(6);
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    if (store.latest(legacy).delivery != ConversationStore.Entry.UNKNOWN) {
+                        return "Version 6 migration inferred an unconfirmed delivery";
+                    }
+                    store.queueMessage(third, outgoingId, queuedAt, ciphertext, "queued private message");
+                    store.getWritableDatabase().setVersion(7);
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    if (store.getWritableDatabase().getVersion() != 8
+                            || store.latest(legacy).delivery != ConversationStore.Entry.UNKNOWN
+                            || store.latest(third).delivery != ConversationStore.Entry.QUEUED
+                            || store.pendingOutbox().size() != 1) {
+                        return "Version 7 migration changed queued messages or delivery state";
+                    }
                     store.acceptCall(third, callId, callId, 1000, false, 100);
                     ConversationStore.CallAlert ring = store.nextCallAlert(third, 100, true);
                     if (ring == null || ring.state != ConversationStore.CallAlert.RING
@@ -105,7 +176,8 @@ final class ConversationStoreSmoke {
                     store.acceptCall(third, earlyCancelId, earlyCallId, 1000, true, 100);
                     store.acceptCall(third, earlyCallId, earlyCallId, 1000, false, 100);
                     if (!store.acceptMessage(third, incomingId, "received once", receiptId, 123, ciphertext)
-                            || store.acceptMessage(third, incomingId, "duplicate", receiptId, 123, ciphertext)) {
+                            || store.acceptMessage(third, incomingId, "duplicate", secondReceiptId, 123, ciphertext)
+                            || store.pendingOutbox().size() != 2) {
                         return "Incoming replay was not deduplicated";
                     }
                     byte[] rollbackId = incomingId.clone();
@@ -132,6 +204,9 @@ final class ConversationStoreSmoke {
                     return "Conversation or notification plaintext appeared in the database";
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    if (store.load(third, Long.MAX_VALUE).entries.get(0).delivery != ConversationStore.Entry.QUEUED) {
+                        return "Queued delivery state did not survive reopening";
+                    }
                     ConversationStore.CallAlert ended = store.nextCallAlert(third, 100, true);
                     if (ended == null || ended.state != ConversationStore.CallAlert.END
                             || !Arrays.equals(ended.id, callId)) return "Call cancellation did not survive reopening";
@@ -185,9 +260,37 @@ final class ConversationStoreSmoke {
                     if (ended == null || ended.state != ConversationStore.CallAlert.END
                             || !Arrays.equals(ended.id, claimId)) return "Claimed call cancellation was lost";
                     store.callAlertHandled(third, ended);
+                    byte[] liveId = new byte[16];
+                    liveId[0] = 26;
+                    if (store.claimLiveCall(third, liveId, 100, 1000) == null
+                            || store.claimLiveCall(third, liveId, 100, 1000) != null
+                            || store.claimLiveCall(third, earlyCallId, 100, 1000) != null) {
+                        return "Live call was not claimed exactly once or a cancelled call was claimed";
+                    }
+                    try (ConversationStore reopened = new ConversationStore(context, DATABASE, ALIAS)) {
+                        reopened.acceptCall(third, liveId, liveId, 1000, false, 100);
+                        if (reopened.nextCallAlert(third, 100, true) != null) {
+                            return "A late mailbox invitation rang after the live offer";
+                        }
+                    }
+                    byte[] liveCancelId = new byte[16];
+                    liveCancelId[0] = 27;
+                    store.acceptCall(third, liveCancelId, liveId, 1000, true, 100);
+                    ended = store.nextCallAlert(third, 100, true);
+                    if (ended == null || ended.state != ConversationStore.CallAlert.END
+                            || !Arrays.equals(ended.id, liveId)) return "Live call cancellation was lost";
+                    store.callAlertHandled(third, ended);
+                    byte[] alertFirstId = new byte[16];
+                    alertFirstId[0] = 28;
+                    store.acceptCall(third, alertFirstId, alertFirstId, 500, false, 100);
+                    ConversationStore.CallAlert claimedAlert = store.claimLiveCall(third, alertFirstId, 100, 1000);
+                    if (claimedAlert == null || claimedAlert.expires != 500
+                            || store.nextCallAlert(third, 100, true) != null) {
+                        return "Live offer did not claim the existing alert with its original expiry";
+                    }
                     java.util.List<ConversationStore.Outgoing> pending = store.pendingOutbox();
                     if (pending.size() != 3 || !pending.get(0).recipient.equals(third)
-                            || pending.get(0).created != 123 || !Arrays.equals(pending.get(0).id, outgoingId)
+                            || pending.get(0).created != queuedAt || !Arrays.equals(pending.get(0).id, outgoingId)
                             || !Arrays.equals(pending.get(0).ciphertext, ciphertext)
                             || pending.get(0).type != OfflinePayload.MESSAGE
                             || pending.get(1).type != OfflinePayload.RECEIPT
@@ -231,6 +334,9 @@ final class ConversationStoreSmoke {
                         store.acceptReceipt(second, confirmationId, outgoingId);
                         return "Wrong contact acknowledged an outbox message";
                     } catch (IOException expected) {
+                        if (store.load(third, Long.MAX_VALUE).entries.get(0).delivery != ConversationStore.Entry.QUEUED) {
+                            return "Wrong-contact receipt changed delivery state";
+                        }
                         try {
                             store.acceptReceipt(third, confirmationId, receiptId);
                             return "Receipt acknowledged another receipt";
@@ -242,9 +348,34 @@ final class ConversationStoreSmoke {
                             return "Delivery receipt was not authenticated and deduplicated";
                         }
                     }
+                    ConversationStore.Entry delivered = store.load(third, Long.MAX_VALUE).entries.get(0);
+                    if (delivered.delivery != ConversationStore.Entry.DELIVERED) {
+                        return "Authenticated receipt did not mark the outgoing message delivered";
+                    }
+                    try (ConversationStore reopened = new ConversationStore(context, DATABASE, ALIAS)) {
+                        if (reopened.load(third, Long.MAX_VALUE).entries.get(0).delivery
+                                != ConversationStore.Entry.DELIVERED) {
+                            return "Delivery state did not survive reopening";
+                        }
+                    }
                     store.submittedReceipt(receiptId);
                     store.submittedReceipt(secondReceiptId);
                     if (!store.pendingOutbox().isEmpty()) return "Acknowledged outbox item remains";
+                    byte[] replacementReceiptId = new byte[16];
+                    replacementReceiptId[0] = 13;
+                    if (store.acceptMessage(third, incomingId, "retry", replacementReceiptId, 124, ciphertext)
+                            || store.pendingOutbox().size() != 1
+                            || store.nextNotification(third) != null
+                            || store.load(third, Long.MAX_VALUE).entries.size() != 3) {
+                        return "Lost receipt retry duplicated a message or notification";
+                    }
+                    try (ConversationStore reopened = new ConversationStore(context, DATABASE, ALIAS)) {
+                        if (reopened.acceptMessage(third, incomingId, "retry again", receiptId, 125, ciphertext)
+                                || reopened.pendingOutbox().size() != 1) {
+                            return "Unsent replacement receipts accumulated after reopening";
+                        }
+                    }
+                    store.submittedReceipt(replacementReceiptId);
                     ConversationStore.Page latest = store.load(first, Long.MAX_VALUE);
                     if (latest.entries.size() != 50 || !latest.hasOlder
                             || !latest.entries.get(0).text.equals("message-1")
@@ -275,7 +406,17 @@ final class ConversationStoreSmoke {
                             return "Oversized message changed the conversation";
                         }
                     }
+                    byte[] expiredId = new byte[16];
+                    expiredId[0] = 30;
+                    store.queueMessage(second, expiredId, 0, ciphertext, "expired");
+                    if (store.latest(second).delivery != ConversationStore.Entry.EXPIRED) {
+                        return "Expired message was not distinguished from a pending message";
+                    }
                     SQLiteDatabase db = store.getWritableDatabase();
+                    db.delete("outbox", "id = ?", new String[]{ConversationStore.hex(expiredId)});
+                    if (store.latest(second).delivery != ConversationStore.Entry.UNKNOWN) {
+                        return "Missing outbox item was incorrectly marked delivered";
+                    }
                     byte[] data;
                     try (Cursor cursor = db.rawQuery("SELECT data FROM messages WHERE id = 1", null)) {
                         if (!cursor.moveToFirst()) return "Could not find test message";

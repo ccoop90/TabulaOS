@@ -16,12 +16,53 @@ import java.io.File;
 import java.security.KeyStore;
 
 final class CallListeningServiceSmoke {
-    static String run(Instrumentation instrumentation, boolean denied, boolean timeout, boolean blockChannel) {
+    static String prepareRestart(Instrumentation instrumentation) {
+        Context context = instrumentation.getTargetContext();
+        NotificationManager notifications = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        Activity activity = null;
+        try {
+            KeyStore keys = KeyStore.getInstance("AndroidKeyStore");
+            keys.load(null);
+            if (new File(context.getFilesDir(), "identity.v1").exists()
+                    || new File(context.getFilesDir(), "settings.v1").exists()
+                    || keys.containsAlias("org.tabula.remus.identity.v1")
+                    || keys.containsAlias("org.tabula.remus.settings.v1")
+                    || ConversationStoreSmoke.databaseFilesExist(context.getDatabasePath("conversations.v1.db"))) {
+                return "Existing app data; refusing to overwrite it";
+            }
+            if (((ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE))
+                    .getActiveNetwork() != null || !notifications.areNotificationsEnabled()) {
+                return "Restart test requires an offline emulator with notifications enabled";
+            }
+            activity = instrumentation.startActivitySync(new Intent(context, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            new AppStore(context).save(new org.json.JSONObject()
+                .put(CallListeningService.DELIVERY_ENABLED, true));
+            Activity screen = activity;
+            instrumentation.runOnMainSync(() -> screen.startForegroundService(
+                new Intent(context, CallListeningService.class).setAction(CallListeningService.ACTION_SYNC_MESSAGES)));
+            if (!waitForStatus(notifications, context.getString(R.string.delivery_listener_error)) || !running(context)) {
+                return "Could not start delivery listener for restart test";
+            }
+            return "PASS: delivery listener prepared for process restart";
+        } catch (Exception error) {
+            return "Could not prepare listener restart test: " + error;
+        } finally {
+            if (activity != null) {
+                Activity finished = activity;
+                instrumentation.runOnMainSync(finished::finish);
+            }
+        }
+    }
+
+    static String run(Instrumentation instrumentation, boolean denied, boolean timeout, boolean blockChannel,
+            boolean includeMessages) {
         Context context = instrumentation.getTargetContext();
         NotificationManager notifications = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         Activity activity = null;
         boolean setupStarted = false;
         Intent service = new Intent(context, CallListeningService.class);
+        if (includeMessages) service.setAction(CallListeningService.ACTION_SYNC_MESSAGES);
         try {
             ConnectivityManager network = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (network.getActiveNetwork() != null) return "Test requires an isolated offline emulator";
@@ -40,6 +81,10 @@ final class CallListeningServiceSmoke {
             activity = instrumentation.startActivitySync(new Intent(context, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             Activity screen = activity;
+            if (includeMessages) {
+                new AppStore(context).save(new org.json.JSONObject()
+                    .put(CallListeningService.DELIVERY_ENABLED, true));
+            }
             instrumentation.runOnMainSync(() -> screen.startForegroundService(service));
             if (denied) {
                 Thread.sleep(1000);
@@ -48,7 +93,8 @@ final class CallListeningServiceSmoke {
                 }
                 return "PASS: listener refuses to run without notification permission";
             }
-            if (!waitForStatus(notifications, context.getString(R.string.call_listener_error))) {
+            if (!waitForStatus(notifications, context.getString(includeMessages
+                    ? R.string.delivery_listener_error : R.string.call_listener_error))) {
                 return "Offline listener did not report its failure";
             }
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_HOME);
@@ -80,6 +126,10 @@ final class CallListeningServiceSmoke {
             if (!running(context) || shown == null || (shown.flags & Notification.FLAG_ONGOING_EVENT) == 0) {
                 return "Listener did not remain visible after leaving the app";
             }
+            if (includeMessages && !context.getString(R.string.delivery_listener_title)
+                    .contentEquals(shown.extras.getCharSequence(Notification.EXTRA_TITLE))) {
+                return "Message-and-call listener did not identify its delivery mode";
+            }
             context.stopService(service);
             long deadline = System.currentTimeMillis() + 5000;
             while (System.currentTimeMillis() < deadline && (running(context) || findNotification(notifications) != null)) {
@@ -99,10 +149,12 @@ final class CallListeningServiceSmoke {
             notifications.cancel(3);
             if (setupStarted) {
                 context.deleteFile("identity.v1");
+                if (includeMessages) context.deleteFile("settings.v1");
                 try {
                     KeyStore keys = KeyStore.getInstance("AndroidKeyStore");
                     keys.load(null);
                     keys.deleteEntry("org.tabula.remus.identity.v1");
+                    if (includeMessages) keys.deleteEntry("org.tabula.remus.settings.v1");
                 } catch (Exception error) {
                     throw new AssertionError("Could not clean up test identity", error);
                 }

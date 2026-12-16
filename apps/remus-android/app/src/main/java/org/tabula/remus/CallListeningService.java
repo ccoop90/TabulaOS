@@ -39,6 +39,8 @@ import java.util.concurrent.TimeUnit;
 public final class CallListeningService extends Service {
     static final String ACTION_CALL_ENDED = "org.tabula.remus.CALL_ALERT_ENDED";
     static final String EVENT_PERMISSION = "org.tabula.remus.permission.INTERNAL_CALL_EVENTS";
+    static final String ACTION_SYNC_MESSAGES = "org.tabula.remus.SYNC_MESSAGES_EXPERIMENTAL";
+    static final String DELIVERY_ENABLED = "experimentalBackgroundDelivery";
     private static final String CHANNEL = "remus-call-listening";
     private static final int SERVICE_NOTIFICATION = 2;
     private static final int STOPPED_NOTIFICATION = 3;
@@ -47,6 +49,7 @@ public final class CallListeningService extends Service {
     private ScheduledExecutorService worker;
     private NotificationManager notifications;
     private boolean running;
+    private boolean includeMessages;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -57,7 +60,14 @@ public final class CallListeningService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         synchronized (stateLock) {
-            if (running) return START_NOT_STICKY;
+            boolean requestedMessages = intent == null || ACTION_SYNC_MESSAGES.equals(intent.getAction());
+            if (running) {
+                if (requestedMessages != includeMessages) {
+                    Log.w("TabulaRemus", "Ignoring a delivery mode change while the listener is running");
+                }
+                return includeMessages ? START_STICKY : START_NOT_STICKY;
+            }
+            includeMessages = requestedMessages;
             try {
                 Notification notification = notification(R.string.call_listener_connecting, true);
                 if (Build.VERSION.SDK_INT >= 29) {
@@ -77,20 +87,47 @@ public final class CallListeningService extends Service {
                 stopSelf(startId);
                 return START_NOT_STICKY;
             }
+            if (includeMessages) {
+                try {
+                    JSONObject settings = new AppStore(this).load();
+                    if (!settings.has(DELIVERY_ENABLED) || !settings.getBoolean(DELIVERY_ENABLED)) {
+                        stopForeground(STOP_FOREGROUND_REMOVE);
+                        stopSelf(startId);
+                        return START_NOT_STICKY;
+                    }
+                } catch (IOException | GeneralSecurityException | JSONException | ProviderException error) {
+                    Log.e("TabulaRemus", "Could not verify background delivery consent", error);
+                    try {
+                        notifications.notify(STOPPED_NOTIFICATION, notification(R.string.delivery_listener_error, false));
+                    } catch (SecurityException denied) {
+                        Log.w("TabulaRemus", "Could not report delivery consent error", denied);
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                    stopSelf(startId);
+                    return START_NOT_STICKY;
+                }
+            }
             notifications.cancel(STOPPED_NOTIFICATION);
             running = true;
             worker = Executors.newSingleThreadScheduledExecutor();
             worker.scheduleWithFixedDelay(this::poll, 0, 15, TimeUnit.SECONDS);
         }
-        return START_NOT_STICKY;
+        return includeMessages ? START_STICKY : START_NOT_STICKY;
     }
 
     private boolean notificationsAvailable() {
         NotificationChannel channel = notifications.getNotificationChannel(CHANNEL);
-        return (Build.VERSION.SDK_INT < 33
-                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
-            && notifications.areNotificationsEnabled() && channel != null
+        return notificationsAvailable(this) && channel != null
             && channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
+    }
+
+    static boolean notificationsAvailable(Context context) {
+        NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        NotificationChannel channel = manager.getNotificationChannel(CHANNEL);
+        return (Build.VERSION.SDK_INT < 33
+                || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+            && manager.areNotificationsEnabled()
+            && (channel == null || channel.getImportance() != NotificationManager.IMPORTANCE_NONE);
     }
 
     private Notification notification(int text, boolean ongoing) {
@@ -99,7 +136,8 @@ public final class CallListeningService extends Service {
         PendingIntent content = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_call_notification)
-            .setContentTitle(getString(R.string.call_listener_title))
+            .setContentTitle(getString(includeMessages
+                ? R.string.delivery_listener_title : R.string.call_listener_title))
             .setContentText(getString(text))
             .setContentIntent(content)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -127,7 +165,11 @@ public final class CallListeningService extends Service {
                         && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))) {
                 throw new IOException("No supported network for call listening");
             }
-            Map<String, String> contacts = contacts();
+            JSONObject settings = new AppStore(this).load();
+            Map<String, String> contacts = contacts(settings);
+            SetupQr setup = settings.has("setup") ? SetupQr.decode(settings.getString("setup")) : null;
+            String host = setup == null ? getString(R.string.default_relay_host) : setup.host;
+            int port = setup == null ? 41415 : setup.relayPort;
             if (!new File(getFilesDir(), "identity.v1").exists()) {
                 throw new IOException("Device identity is unavailable");
             }
@@ -140,22 +182,26 @@ public final class CallListeningService extends Service {
             }
             try (identity; ConversationStore store = new ConversationStore(this)) {
                 MailboxSynchronizer sync = new MailboxSynchronizer(identity, store,
-                    MailboxTransport.gateway(network, identity, getString(R.string.default_relay_host), 41415),
+                    MailboxTransport.gateway(network, identity, host, port),
                     listener(contacts), System::currentTimeMillis);
-                sync.syncCalls(contacts);
+                PendingCallInvitations.INSTANCE.recover(sync, store);
+                if (includeMessages) sync.sync(contacts);
+                else sync.syncCalls(contacts);
             }
-            updateStatus(R.string.call_listener_active);
+            updateStatus(includeMessages ? R.string.delivery_listener_active : R.string.call_listener_active);
         } catch (IOException | GeneralSecurityException | JSONException | SQLiteException
-                | ProviderException | IllegalStateException | SecurityException error) {
+                | ProviderException | IllegalStateException | IllegalArgumentException | SecurityException error) {
             Log.w("TabulaRemus", "Background call check failed", error);
-            updateStatus(R.string.call_listener_error);
+            updateStatus(includeMessages ? R.string.delivery_listener_error : R.string.call_listener_error);
         }
     }
 
     private Map<String, String> contacts() throws IOException, GeneralSecurityException, JSONException {
-        JSONObject data = new AppStore(this).load();
-        if (!data.has("contacts")) throw new IOException("Contact settings are unavailable");
-        JSONArray saved = data.getJSONArray("contacts");
+        return contacts(new AppStore(this).load());
+    }
+
+    private Map<String, String> contacts(JSONObject data) throws IOException, JSONException {
+        JSONArray saved = data.has("contacts") ? data.getJSONArray("contacts") : new JSONArray();
         Map<String, String> contacts = new LinkedHashMap<>();
         for (int i = 0; i < saved.length(); i++) {
             JSONObject contact = saved.getJSONObject(i);
@@ -170,43 +216,18 @@ public final class CallListeningService extends Service {
     }
 
     private MailboxSynchronizer.Listener listener(Map<String, String> contacts) {
-        CallNotifications calls = new CallNotifications(this);
-        return new MailboxSynchronizer.Listener() {
-            @Override public void onMessage(String peer, long id, String text) throws IOException {
-                throw new IOException("Unexpected message in call-only synchronization");
+        BackgroundDeliveryListener.State state = new BackgroundDeliveryListener.State() {
+            @Override public boolean running() { return running; }
+            @Override public boolean notificationsAvailable() {
+                return CallListeningService.this.notificationsAvailable();
             }
-            @Override public void onReceipt(String peer) {
-                throw new IllegalStateException("Unexpected receipt in call-only synchronization");
-            }
-            @Override public void onRemovedContact() {
-                throw new IllegalStateException("Unexpected removed contact in call-only synchronization");
-            }
-            @Override public void onIncomingCall(String peer, byte[] id, long expires) throws IOException {
-                synchronized (stateLock) {
-                    if (!running) throw new IOException("Call listening stopped");
-                    if (!notificationsAvailable()) throw new IOException("Call notifications are unavailable");
-                    String alias;
-                    try {
-                        alias = contacts().get(peer);
-                    } catch (GeneralSecurityException | JSONException error) {
-                        throw new IOException("Could not verify call contact", error);
-                    }
-                    if (alias == null || !alias.equals(contacts.get(peer))) {
-                        throw new IOException("Call contact changed during synchronization");
-                    }
-                    calls.show(peer, id, alias, expires);
-                }
-            }
-            @Override public void onCallEnded(String peer, byte[] id) throws IOException {
-                synchronized (stateLock) {
-                    if (!running) throw new IOException("Call listening stopped");
-                    calls.cancel(peer, id);
-                    sendBroadcast(new Intent(ACTION_CALL_ENDED).setPackage(getPackageName())
-                        .putExtra(CallNotifications.EXTRA_PEER, peer)
-                        .putExtra(CallNotifications.EXTRA_CALL_ID, id), EVENT_PERMISSION);
-                }
+            @Override public Map<String, String> contacts()
+                    throws IOException, GeneralSecurityException, JSONException {
+                return CallListeningService.this.contacts();
             }
         };
+        return new BackgroundDeliveryListener(this, stateLock, state, contacts,
+            new CallNotifications(this), new MessageNotifications(this));
     }
 
     private void updateStatus(int text) {
@@ -232,7 +253,8 @@ public final class CallListeningService extends Service {
         if (Build.VERSION.SDK_INT < 33
                 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
             try {
-                notifications.notify(STOPPED_NOTIFICATION, notification(R.string.call_listener_timeout, false));
+                notifications.notify(STOPPED_NOTIFICATION, notification(includeMessages
+                    ? R.string.delivery_listener_timeout : R.string.call_listener_timeout, false));
             } catch (SecurityException error) {
                 Log.w("TabulaRemus", "Could not report call listening timeout", error);
             }
@@ -251,7 +273,7 @@ public final class CallListeningService extends Service {
         return null;
     }
 
-    private static final class IdentityListener implements RemusConnection.Listener {
+    static final class IdentityListener implements RemusConnection.Listener {
         @Override public void onConnected() { throw new IllegalStateException("Unexpected live connection"); }
         @Override public void onMessage(String text) { throw new IllegalStateException("Unexpected live message"); }
         @Override public void onError(String error) { throw new IllegalStateException(error); }

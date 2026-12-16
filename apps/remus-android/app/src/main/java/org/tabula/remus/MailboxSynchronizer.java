@@ -15,7 +15,7 @@ import java.util.Map;
 import java.util.function.LongSupplier;
 
 final class MailboxSynchronizer {
-    private static final long RETENTION_MS = 30L * 24 * 60 * 60 * 1000;
+    static final long RETENTION_MS = 30L * 24 * 60 * 60 * 1000;
     private static final long CALL_LIFETIME_MS = 45_000;
     private static final long MAX_CLOCK_SKEW_MS = 30_000;
     private static final int MAX_BATCHES = 16;
@@ -69,11 +69,20 @@ final class MailboxSynchronizer {
     }
 
     synchronized void queueMessage(String peer, String text) throws IOException, GeneralSecurityException {
+        queueMessage(identity, store, peer, text, clock.getAsLong(), random);
+    }
+
+    static void queueMessage(RemusConnection identity, ConversationStore store, String peer, String text,
+            long created) throws IOException, GeneralSecurityException {
+        queueMessage(identity, store, peer, text, created, new SecureRandom());
+    }
+
+    private static void queueMessage(RemusConnection identity, ConversationStore store, String peer, String text,
+            long created, SecureRandom random) throws IOException, GeneralSecurityException {
         byte[] recipient = ConversationStore.peerBytes(peer);
         if (Arrays.equals(identity.publicKey(), recipient)) throw new IOException("Cannot message this device");
         byte[] id = new byte[16];
         random.nextBytes(id);
-        long created = clock.getAsLong();
         byte[] plaintext = OfflinePayload.message(id, created, text).encode();
         try {
             byte[] ciphertext = identity.sealOffline(recipient, plaintext);
@@ -89,6 +98,11 @@ final class MailboxSynchronizer {
         return prepareCallPayload(peer, OfflinePayload.call(callId, clock.getAsLong()));
     }
 
+    synchronized void queueCallInvitation(String peer, byte[] callId) throws IOException, GeneralSecurityException {
+        CallEvent event = prepareCallInvitation(peer, callId);
+        store.queueCallInvitation(peer, event.id, event.created, event.ciphertext);
+    }
+
     synchronized CallEvent prepareCallCancellation(String peer, byte[] callId) throws IOException {
         byte[] eventId = new byte[16];
         do {
@@ -99,7 +113,7 @@ final class MailboxSynchronizer {
 
     synchronized void queueCallCancellation(String peer, byte[] callId) throws IOException, GeneralSecurityException {
         CallEvent event = prepareCallCancellation(peer, callId);
-        store.queueCallCancellation(peer, event.id, event.created, event.ciphertext);
+        store.queueCallCancellation(peer, callId, event.id, event.created, event.ciphertext);
     }
 
     synchronized void sendCallEvent(CallEvent event) throws IOException {
@@ -155,6 +169,7 @@ final class MailboxSynchronizer {
             throw addFailure(failure, error);
         }
         failure = addFailure(failure, sendCallCancellations(trusted));
+        failure = addFailure(failure, sendCallInvitations(trusted));
         if (!callsOnly) failure = addFailure(failure, sendPending(trusted, false));
         MailboxTransport.Entry cursor = null;
         for (int batch = 0; batch < MAX_BATCHES; batch++) {
@@ -193,14 +208,16 @@ final class MailboxSynchronizer {
         IOException failure = null;
         for (String peer : contacts.keySet()) {
             try {
-                ConversationStore.CallAlert alert;
-                while ((alert = store.nextCallAlert(peer, clock.getAsLong(), allowRing)) != null) {
-                    if (alert.state == ConversationStore.CallAlert.RING) {
-                        listener.onIncomingCall(peer, alert.id.clone(), alert.expires);
-                    } else {
-                        listener.onCallEnded(peer, alert.id.clone());
+                synchronized (ConversationStore.CALL_ALERT_LOCK) {
+                    ConversationStore.CallAlert alert;
+                    while ((alert = store.nextCallAlert(peer, clock.getAsLong(), allowRing)) != null) {
+                        if (alert.state == ConversationStore.CallAlert.RING) {
+                            listener.onIncomingCall(peer, alert.id.clone(), alert.expires);
+                        } else {
+                            listener.onCallEnded(peer, alert.id.clone());
+                        }
+                        store.callAlertHandled(peer, alert);
                     }
-                    store.callAlertHandled(peer, alert);
                 }
             } catch (IOException error) {
                 failure = addFailure(failure, error);
@@ -246,7 +263,7 @@ final class MailboxSynchronizer {
         long now = clock.getAsLong();
         if (now < 0) throw new IOException("Invalid device clock");
         for (ConversationStore.Outgoing outgoing : store.pendingOutbox()) {
-            if (outgoing.type == OfflinePayload.CALL_CANCEL) continue;
+            if (outgoing.type == OfflinePayload.CALL_CANCEL || outgoing.type == OfflinePayload.CALL) continue;
             if (receiptsOnly && outgoing.type != OfflinePayload.RECEIPT) continue;
             if (!contacts.containsKey(outgoing.recipient)) {
                 failure = addFailure(failure, new IOException("An outgoing message belongs to a removed contact"));
@@ -261,6 +278,30 @@ final class MailboxSynchronizer {
                 if (outgoing.type == OfflinePayload.RECEIPT) store.submittedReceipt(outgoing.id);
             } catch (IOException error) {
                 failure = addFailure(failure, error);
+            }
+        }
+        return failure;
+    }
+
+    private IOException sendCallInvitations(Map<String, String> contacts)
+            throws GeneralSecurityException, IOException {
+        IOException failure = null;
+        long now = clock.getAsLong();
+        if (now < 0) throw new IOException("Invalid device clock");
+        for (ConversationStore.Outgoing outgoing : store.pendingOutbox()) {
+            if (outgoing.type != OfflinePayload.CALL) continue;
+            if (now >= outgoing.created && now - outgoing.created >= CALL_LIFETIME_MS) {
+                store.finishedCallInvitation(outgoing.id);
+            } else if (tooFarInFuture(outgoing.created, now)) {
+                failure = addFailure(failure, new IOException("Call invitation clock is invalid"));
+            } else if (!contacts.containsKey(outgoing.recipient)) {
+                failure = addFailure(failure, new IOException("A call invitation belongs to a removed contact"));
+            } else {
+                try {
+                    gateway.put(ConversationStore.peerBytes(outgoing.recipient), outgoing.id, outgoing.ciphertext);
+                } catch (IOException error) {
+                    failure = addFailure(failure, error);
+                }
             }
         }
         return failure;
