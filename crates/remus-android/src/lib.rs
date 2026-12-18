@@ -184,6 +184,32 @@ pub extern "system" fn Java_org_tabula_remus_NativeBridge_relayAuthProof(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_tabula_remus_NativeBridge_callAlertToken(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    id: jlong,
+    contact: JByteArray<'_>,
+    salt: JByteArray<'_>,
+    caller: jboolean,
+) -> jbyteArray {
+    let result = (|| {
+        let contact: [u8; 32] = input(&mut env, &contact)?
+            .try_into()
+            .map_err(|_| "Contact key must be 32 bytes")?;
+        let salt: [u8; 32] = input(&mut env, &salt)?
+            .try_into()
+            .map_err(|_| "Call token salt must be 32 bytes")?;
+        with_peer(id, |peer| {
+            peer.identity
+                .call_alert_token(contact, salt, caller == JNI_TRUE)
+                .map(|token| token.to_vec())
+                .map_err(|error| error.to_string())
+        })
+    })();
+    as_array(&mut env, result)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_tabula_remus_NativeBridge_sealOffline(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,

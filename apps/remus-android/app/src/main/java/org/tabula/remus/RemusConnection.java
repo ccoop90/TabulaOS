@@ -1,5 +1,7 @@
 package org.tabula.remus;
 
+import android.content.Context;
+
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -13,12 +15,15 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.function.LongSupplier;
 
 final class RemusConnection implements Closeable {
     interface Listener {
         void onConnected();
         void onMessage(String text);
         default void onCallSignal(CallSignal signal) {}
+        default void onDeliveryCapabilitiesChanged() {}
         void onError(String message);
         void onClosed();
     }
@@ -34,6 +39,7 @@ final class RemusConnection implements Closeable {
     private boolean connected;
     private boolean closed;
     private boolean writeFailed;
+    private volatile LiveDelivery liveDelivery;
 
     RemusConnection(Listener listener) {
         this.listener = Objects.requireNonNull(listener);
@@ -75,6 +81,13 @@ final class RemusConnection implements Closeable {
         synchronized (lock) {
             ensureOpen();
             return NativeBridge.relayAuthProof(identity, ephemeral, nonce, target);
+        }
+    }
+
+    byte[] callAlertToken(byte[] peer, byte[] salt, boolean caller) {
+        synchronized (lock) {
+            ensureOpen();
+            return NativeBridge.callAlertToken(identity, peer, salt, caller);
         }
     }
 
@@ -141,6 +154,7 @@ final class RemusConnection implements Closeable {
             }
             socket.setSoTimeout(0);
             emit(Listener::onConnected);
+            if (liveDelivery != null) liveDelivery.start();
             while (true) {
                 byte[] ciphertext = readFrame(input);
                 byte[] plaintext;
@@ -149,7 +163,9 @@ final class RemusConnection implements Closeable {
                     plaintext = NativeBridge.decrypt(identity, ciphertext);
                 }
                 String text = decode(plaintext);
-                if (CallSignal.isSignal(text)) {
+                if (liveDelivery != null && liveDelivery.receive(text)) {
+                    continue;
+                } else if (CallSignal.isSignal(text)) {
                     if (plaintext.length > 16384) throw new IOException("Call signal is too large.");
                     CallSignal signal = CallSignal.decode(text);
                     emit(current -> current.onCallSignal(signal));
@@ -170,10 +186,58 @@ final class RemusConnection implements Closeable {
 
     void send(String text) throws IOException {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length == 0 || bytes.length > 4096 || CallSignal.isSignal(text)) {
+        if (bytes.length == 0 || bytes.length > 4096 || CallSignal.isSignal(text)
+                || LiveDelivery.isReserved(text)) {
             throw new IOException("Message must be between 1 and 4096 UTF-8 bytes.");
         }
         sendBytes(bytes);
+    }
+
+    void enableLiveDelivery(Context context, byte[] peer) {
+        if (liveDelivery != null) throw new IllegalStateException("Live delivery is already configured");
+        liveDelivery = new LiveDelivery(context, this, peer);
+    }
+
+    void enableLiveDelivery(Context context, byte[] peer, Supplier<ConversationStore> stores) {
+        if (liveDelivery != null) throw new IllegalStateException("Live delivery is already configured");
+        liveDelivery = new LiveDelivery(context, this, peer, stores);
+    }
+
+    void enableLiveDelivery(Context context, byte[] peer, Supplier<ConversationStore> stores, LongSupplier clock) {
+        if (liveDelivery != null) throw new IllegalStateException("Live delivery is already configured");
+        liveDelivery = new LiveDelivery(context, this, peer, stores, clock);
+    }
+
+    void sendDeliveryNotice(String text) throws IOException {
+        if (!LiveDelivery.isDeliveryNotice(text)) throw new IOException("Invalid delivery notice");
+        sendBytes(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    void sendDeliveryFrame(String text) throws IOException {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        if (!text.startsWith("\u0000tabula-remus-delivery:1:") || bytes.length > 24_576) {
+            throw new IOException("Invalid delivery frame");
+        }
+        sendBytes(bytes);
+    }
+
+    boolean deliveryNegotiating() {
+        LiveDelivery delivery = liveDelivery;
+        return delivery != null && delivery.negotiating();
+    }
+
+    boolean supportsLiveDelivery() {
+        LiveDelivery delivery = liveDelivery;
+        return delivery != null && delivery.compatible();
+    }
+
+    void requestLiveDelivery() {
+        LiveDelivery delivery = liveDelivery;
+        if (delivery != null) delivery.requestSync();
+    }
+
+    void deliveryCapabilitiesChanged() {
+        emit(Listener::onDeliveryCapabilitiesChanged);
     }
 
     void sendCallSignal(CallSignal signal) throws IOException {
@@ -290,6 +354,7 @@ final class RemusConnection implements Closeable {
             }
             connected = false;
         }
+        if (liveDelivery != null) liveDelivery.close();
         if (socketFailure != null) {
             IOException error = socketFailure;
             emit(current -> current.onError("Could not close connection: " + error.getMessage()));

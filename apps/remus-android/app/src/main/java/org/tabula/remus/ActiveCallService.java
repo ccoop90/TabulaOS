@@ -12,6 +12,8 @@ import android.content.pm.ServiceInfo;
 import android.content.pm.PackageManager;
 import android.database.sqlite.SQLiteException;
 import android.net.Network;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Binder;
 import android.os.Build;
@@ -23,16 +25,30 @@ import android.util.Log;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.security.ProviderException;
+import java.util.Arrays;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class ActiveCallService extends Service {
+    static final String ACTION_OUTGOING = "org.tabula.remus.START_OUTGOING_CALL";
+    static final String EXTRA_PEER = "org.tabula.remus.OUTGOING_PEER";
+    static final String EXTRA_OUTGOING_ID = "org.tabula.remus.OUTGOING_ID";
+    static volatile AutoRelayTransport.Connector outgoingConnector = AutoRelayTransport::connect;
+    interface TurnRefresher {
+        TurnSettings refresh(Network network, RemusConnection identity, String host, int port,
+            String turnAddress, int turnPort) throws IOException;
+    }
+    static volatile TurnRefresher turnRefresher = AutoRelayTransport::refreshTurn;
     private static final String CHANNEL = "remus-active-call";
     private static final String ACTION_HANGUP = "org.tabula.remus.HANGUP_ACTIVE_CALL";
     private static final String EXTRA_CALL_ID = "org.tabula.remus.ACTIVE_CALL_ID";
     private static final int NOTIFICATION_ID = 4;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService sender = Executors.newSingleThreadExecutor();
+    private final ExecutorService connector = Executors.newSingleThreadExecutor();
     private final IBinder binder = new LocalBinder();
     private RemusConnection connection;
     private VoiceCall voice;
@@ -54,6 +70,10 @@ public final class ActiveCallService extends Service {
     private boolean relay;
     private boolean automaticRelay;
     private String endedReason;
+    private boolean waitingForContact;
+    private boolean alertUnavailable;
+    private OutgoingCallAlerts alerts;
+    private boolean answered;
 
     interface Observer {
         void onCallStateChanged();
@@ -76,7 +96,28 @@ public final class ActiveCallService extends Service {
             this.contact = contact;
         }
 
-        @Override public void onConnected() {}
+        @Override public void onConnected() {
+            main.post(() -> {
+                if (connection != active || events != this || !waitingForContact) return;
+                waitingForContact = false;
+                if (alerts != null) alerts.connected();
+                try {
+                    startMedia(null);
+                } catch (IOException | IllegalStateException | SecurityException error) {
+                    Log.w("TabulaRemus", "Could not start outgoing call media", error);
+                    finishCall(true, getString(R.string.call_failed, error.getMessage()));
+                }
+            });
+        }
+        @Override public void onDeliveryCapabilitiesChanged() {
+            main.post(() -> {
+                if (connection == active && events == this) {
+                    if (observer != null) observer.onCallStateChanged();
+                } else if (returned != null) {
+                    returned.onDeliveryCapabilitiesChanged();
+                }
+            });
+        }
         @Override public void onMessage(String text) {
             main.post(() -> {
                 if ((connection != active || events != this) && returned != null) returned.onMessage(text);
@@ -134,11 +175,23 @@ public final class ActiveCallService extends Service {
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf(startId);
             }
+            if (foreground && intent != null && ACTION_OUTGOING.equals(intent.getAction())) {
+                String requested = intent.getStringExtra(EXTRA_OUTGOING_ID);
+                if (id == null) startOutgoing(intent.getStringExtra(EXTRA_PEER), requested);
+                else if (!id.equals(requested)) Log.w("TabulaRemus", "Ignoring a second outgoing call");
+            }
             main.postDelayed(() -> {
                 if (connection == null) stopSelf();
             }, 10_000);
-        } catch (IllegalStateException | SecurityException error) {
+        } catch (IOException | GeneralSecurityException | JSONException | ProviderException
+                | IllegalStateException | SecurityException error) {
             Log.e("TabulaRemus", "Could not start active call service", error);
+            if (connection != null) finishCall(false, getString(R.string.call_failed, error.getMessage()));
+            else {
+                endedReason = getString(R.string.call_failed, error.getMessage());
+                foreground = false;
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            }
             stopSelf(startId);
         }
         startFinished = true;
@@ -185,7 +238,9 @@ public final class ActiveCallService extends Service {
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_call_notification)
             .setContentTitle(getString(R.string.active_call_title))
-            .setContentText(getString(historyError ? R.string.active_call_history_error : R.string.active_call_text))
+            .setContentText(getString(historyError ? R.string.active_call_history_error
+                : waitingForContact ? (alertUnavailable ? R.string.call_alert_send_unavailable
+                    : R.string.call_waiting_contact) : R.string.active_call_text))
             .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
             .setCategory(Notification.CATEGORY_CALL)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -201,6 +256,101 @@ public final class ActiveCallService extends Service {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
         return builder.build();
+    }
+
+    private void startOutgoing(String peer, String id)
+            throws IOException, GeneralSecurityException, JSONException {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            throw new IOException("Microphone permission is required");
+        }
+        byte[] recipient = ConversationStore.peerBytes(peer);
+        new CallSignal(id, "offer", "pending");
+        JSONObject settings = new AppStore(this).load();
+        JSONArray contacts = settings.has("contacts") ? settings.getJSONArray("contacts") : new JSONArray();
+        boolean trusted = false;
+        for (int i = 0; i < contacts.length(); i++) {
+            if (peer.equalsIgnoreCase(contacts.getJSONObject(i).getString("key"))) trusted = true;
+        }
+        if (!trusted) throw new IOException("Call contact is unavailable");
+        ConnectivityManager manager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        Network selected = manager.getActiveNetwork();
+        NetworkCapabilities capabilities = selected == null ? null : manager.getNetworkCapabilities(selected);
+        if (capabilities == null || !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                || (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))) {
+            throw new IOException(getString(R.string.relay_network_unavailable));
+        }
+        byte[] privateKey = new IdentityStore(this).loadExisting();
+        RemusConnection active;
+        RemusConnection.Listener initial = new CallListeningService.IdentityListener();
+        try {
+            active = new RemusConnection(initial, privateKey);
+        } finally {
+            Arrays.fill(privateKey, (byte) 0);
+        }
+        ConnectionEvents next = new ConnectionEvents(active, peer);
+        active.transferListener(initial, next);
+        connection = active;
+        events = next;
+        ownerToken = new Object();
+        this.peer = peer;
+        this.id = id;
+        outgoing = true;
+        answered = false;
+        network = selected;
+        turn = null;
+        relay = true;
+        automaticRelay = true;
+        connected = false;
+        waitingForContact = true;
+        alertUnavailable = false;
+        historyError = false;
+        endedReason = null;
+        alerts = new OutgoingCallAlerts(this, peer, ConversationStore.hex(active.publicKey()), id,
+            () -> main.post(() -> {
+                if (connection == active && waitingForContact) {
+                    alertUnavailable = true;
+                    try {
+                        ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE))
+                            .notify(NOTIFICATION_ID, notification());
+                    } catch (SecurityException error) {
+                        Log.w("TabulaRemus", "Could not report call invitation failure", error);
+                        finishCall(false, getString(R.string.active_call_notifications_required));
+                    }
+                    notifyState();
+                }
+            }));
+        alerts.start();
+        ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).notify(NOTIFICATION_ID, notification());
+        main.postDelayed(() -> {
+            if (connection == active && id.equals(this.id) && !connected) {
+                finishCall(true, getString(R.string.call_timeout));
+            }
+        }, 45_000);
+        monitorNotifications(id);
+        connector.execute(() -> {
+            try {
+                AutoRelayTransport.Connected link = outgoingConnector.connect(selected, active,
+                    getString(R.string.default_relay_host), 41415, recipient,
+                    getString(R.string.default_turn_address), 3479);
+                main.post(() -> {
+                    if (connection == active && id.equals(this.id)) turn = link.turn;
+                });
+                active.enableLiveDelivery(getApplicationContext(), recipient);
+                boolean initiator = RelayTransport.initiatorFor(ConversationStore.hex(active.publicKey()), peer);
+                new Thread(() -> active.run(link.socket, recipient, initiator), "remus-call-session").start();
+            } catch (IOException | IllegalStateException | SecurityException error) {
+                Log.w("TabulaRemus", "Could not connect outgoing call", error);
+                main.post(() -> {
+                    if (connection == active && id.equals(this.id)) {
+                        finishCall(false, getString(R.string.call_could_not_connect));
+                    }
+                });
+                active.close();
+            }
+        });
+        notifyState();
     }
 
     void startCall(RemusConnection active, RemusConnection.Listener previous, Object token, String peer, String id,
@@ -220,28 +370,44 @@ public final class ActiveCallService extends Service {
         this.peer = peer;
         this.id = id;
         this.outgoing = outgoing;
+        answered = false;
         this.network = network;
         this.turn = turn;
         this.relay = relay;
         this.automaticRelay = automaticRelay;
+        waitingForContact = false;
+        connected = false;
         historyError = false;
         endedReason = null;
         try {
-            if (!notificationsAvailable(this)) throw new IOException("Call notifications are unavailable");
-            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).notify(NOTIFICATION_ID, notification());
-            voice = new VoiceCall(this, network, active.localAddress(), active.remoteAddress(), turn,
-                new VoiceCall.Listener() {
-                    @Override public void onDescription(String type, String sdp) { sendSignal(id, type, sdp); }
-                    @Override public void onConnected() {
-                        connected = true;
-                        notifyState();
-                    }
-                    @Override public void onFailure(String error) {
-                        finishCall(true, getString(R.string.call_failed, error));
+            if (automaticRelay) {
+                ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE))
+                    .notify(NOTIFICATION_ID, notification());
+                connector.execute(() -> {
+                    try {
+                        TurnSettings fresh = turnRefresher.refresh(network, active,
+                            getString(R.string.default_relay_host), 41415,
+                            getString(R.string.default_turn_address), 3479);
+                        main.post(() -> {
+                            if (connection != active || !id.equals(this.id)) return;
+                            this.turn = fresh;
+                            try {
+                                startMedia(offer);
+                            } catch (IOException | IllegalStateException | SecurityException error) {
+                                Log.w("TabulaRemus", "Could not start call media", error);
+                                finishCall(true, getString(R.string.call_failed, error.getMessage()));
+                            }
+                        });
+                    } catch (IOException | IllegalStateException | SecurityException error) {
+                        Log.w("TabulaRemus", "Could not refresh call credentials", error);
+                        main.post(() -> {
+                            if (connection == active && id.equals(this.id)) {
+                                finishCall(true, getString(R.string.call_failed, error.getMessage()));
+                            }
+                        });
                     }
                 });
-            if (outgoing) voice.makeOffer();
-            else voice.answer(offer);
+            } else startMedia(offer);
             main.postDelayed(() -> {
                 if (id.equals(ActiveCallService.this.id) && !connected) {
                     finishCall(true, getString(R.string.call_timeout));
@@ -263,18 +429,57 @@ public final class ActiveCallService extends Service {
             next.returned = previous;
             try {
                 if (!active.transferListener(next, previous)) {
-                    active.close();
+                    sender.execute(active::close);
                     throw new IOException("Could not restore connection owner", error);
                 }
             } catch (IllegalStateException closed) {
-                active.close();
+                sender.execute(active::close);
                 throw new IOException("Could not restore connection owner", error);
             }
             throw new IOException("Could not start call: " + error.getMessage(), error);
         }
     }
 
+    private void startMedia(String offer) throws IOException {
+        if (!notificationsAvailable(this)) throw new IOException("Call notifications are unavailable");
+        String currentId = id;
+        RemusConnection active = connection;
+        ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).notify(NOTIFICATION_ID, notification());
+        voice = new VoiceCall(this, network, active.localAddress(), active.remoteAddress(), turn,
+            new VoiceCall.Listener() {
+                @Override public void onDescription(String type, String sdp) {
+                    if (connection == active && currentId.equals(id)) {
+                        sendSignal(currentId, type, sdp);
+                        if (outgoing && type.equals("offer")) retryOffer(active, currentId, sdp);
+                    }
+                }
+                @Override public void onConnected() {
+                    if (connection != active || !currentId.equals(id)) return;
+                    connected = true;
+                    notifyState();
+                }
+                @Override public void onFailure(String error) {
+                    if (connection == active && currentId.equals(id)) {
+                        finishCall(true, getString(R.string.call_failed, error));
+                    }
+                }
+            });
+        if (outgoing) voice.makeOffer();
+        else voice.answer(offer);
+        notifyState();
+    }
+
+    private void retryOffer(RemusConnection active, String callId, String sdp) {
+        main.postDelayed(() -> {
+            if (connection != active || !callId.equals(id) || connected || answered) return;
+            sendSignal(callId, "offer", sdp);
+            retryOffer(active, callId, sdp);
+        }, 3_000);
+    }
+
     boolean hasCall() { return connection != null; }
+    boolean waitingForContact() { return waitingForContact; }
+    boolean alertUnavailable() { return alertUnavailable; }
     String peer() { return peer; }
     String callId() { return id; }
     boolean isConnected() { return connected; }
@@ -322,9 +527,12 @@ public final class ActiveCallService extends Service {
 
     private void receiveSignal(CallSignal signal) {
         if (signal.type.equals("offer")) {
+            if (signal.id.equals(id) && !outgoing) return;
             sendSignal(signal.id, "decline", "");
         } else if (signal.id.equals(id)) {
             if (signal.type.equals("answer") && outgoing && !connected && voice != null) {
+                if (answered) return;
+                answered = true;
                 try {
                     voice.receiveAnswer(signal.payload);
                 } catch (IOException | IllegalStateException error) {
@@ -411,6 +619,12 @@ public final class ActiveCallService extends Service {
         RemusConnection active = connection;
         String oldId = id;
         id = null;
+        if (alerts != null) {
+            alerts.close();
+            alerts = null;
+        }
+        boolean wasWaiting = waitingForContact;
+        waitingForContact = false;
         if (voice != null) {
             try {
                 voice.close();
@@ -421,13 +635,17 @@ public final class ActiveCallService extends Service {
         }
         connected = false;
         endedReason = reason;
-        if (notifyPeer) sendSignal(oldId, "hangup", "");
+        if (notifyPeer && active.isConnected()) sendSignal(oldId, "hangup", "");
         boolean unattended = observer == null;
+        if (wasWaiting) {
+            connection = null;
+            sender.execute(active::close);
+        }
         if (observer != null) observer.onCallEnded(reason);
         if (connection == active) {
             connection = null;
             sender.execute(active::close);
-            main.postDelayed(active::close, 5_000);
+            main.postDelayed(() -> new Thread(active::close, "remus-call-close").start(), 5_000);
         }
         stopForeground(STOP_FOREGROUND_REMOVE);
         foreground = false;
@@ -454,6 +672,7 @@ public final class ActiveCallService extends Service {
     @Override public void onDestroy() {
         if (connection != null) finishCall(false, getString(R.string.call_connection_lost));
         observer = null;
+        connector.shutdownNow();
         sender.shutdown();
         super.onDestroy();
     }

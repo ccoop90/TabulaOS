@@ -13,6 +13,11 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 final class AutoRelayTransport {
+    interface Connector {
+        Connected connect(Network network, RemusConnection connection, String host, int port,
+            byte[] peer, String turnAddress, int turnPort) throws IOException;
+    }
+
     static final class Connected {
         final Socket socket;
         final TurnSettings turn;

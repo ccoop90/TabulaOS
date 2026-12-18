@@ -26,6 +26,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.Log;
@@ -71,17 +72,20 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
+    static volatile AutoRelayTransport.Connector automaticConnector = AutoRelayTransport::connect;
     private static final int BACKGROUND = Color.rgb(61, 61, 61);
     private static final int PANEL = Color.rgb(32, 33, 36);
     private static final int HOVER = Color.rgb(80, 80, 80);
     private static final int CAMERA_REQUEST = 1;
     private static final int MICROPHONE_REQUEST = 2;
     private static final int DELIVERY_NOTIFICATION_REQUEST = 3;
+    private static final int DEFAULT_DELIVERY_NOTIFICATION_REQUEST = 4;
+    private static final int CALL_LISTENING_NOTIFICATION_REQUEST = 5;
+    static final String DELIVERY_NOTIFICATION_ASKED = "backgroundNotificationPermissionAsked";
     private static final long CALL_TIMEOUT_MS = 45_000;
     private static final ExecutorService historyWorker = ConversationStore.HISTORY_WORKER;
     private final ExecutorService networkWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService sender = Executors.newSingleThreadExecutor();
-    private final ExecutorService credentialWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService connectionCloser = Executors.newSingleThreadExecutor();
     private final ArrayDeque<String> messages = new ArrayDeque<>();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -93,18 +97,21 @@ public final class MainActivity extends Activity {
     private boolean activeCallBindingPending;
     private Intent pendingNotification;
     private String pendingServiceCall;
+    private boolean startingOutgoingCall;
     private long generation;
     private TextView status;
     private String ownKey = "";
     private TextView address;
     private TextView transcript;
     private TextView historyWarning;
+    private TextView deliveryWarning;
     private Button olderMessages;
     private Button latestMessages;
     private long oldestMessage;
     private boolean sending;
     private long historyBefore = Long.MAX_VALUE;
     private boolean viewingOlderHistory;
+    private long historyExpiryRequest;
     private String peerKey = "";
     private EditText peerAddress;
     private EditText port;
@@ -152,8 +159,11 @@ public final class MainActivity extends Activity {
     private boolean relayMode;
     private boolean automaticRelay;
     private boolean automaticConnecting;
+    private long automaticRetryAt = -1;
+    private long automaticRetryGeneration;
+    private String automaticRetryPeer;
+    private final Runnable automaticRetry = this::retryAutomaticConnection;
     private boolean pendingContactCall;
-    private long pendingContactCallRequest;
     private String pendingIncomingCall;
     private String ignoredIncomingCall;
     private long pendingIncomingExpires;
@@ -178,10 +188,20 @@ public final class MainActivity extends Activity {
     private JSONObject appData;
     private Button deliveryToggle;
     private TextView deliveryStatus;
+    private Button callListeningToggle;
+    private TextView callListeningStatus;
     private boolean scanningSetup;
     private final ActiveCallService.Observer activeCallObserver = new ActiveCallService.Observer() {
-        @Override public void onCallStateChanged() { showActiveCallState(); }
+        @Override public void onCallStateChanged() {
+            if (activeCallService != null && activeCallService.hasCall()
+                    && activeCallService.connection() != connection) restoreActiveCall();
+            else showActiveCallState();
+            updateSendEnabled();
+        }
         @Override public void onCallEnded(String reason) {
+            startingOutgoingCall = false;
+            pendingContactCall = false;
+            preparingCall = false;
             ActiveCallService service = activeCallService;
             if (service != null && service.connection() == connection) {
                 try {
@@ -197,6 +217,14 @@ public final class MainActivity extends Activity {
             callStatus.setText(reason);
             updateSendEnabled();
             updateCallButtons();
+            long current = generation;
+            String peer = peerKey;
+            main.post(() -> {
+                if (generation == current && automaticRelay && contactAlias(peer) != null
+                        && (connection == null || !connection.isConnected())) {
+                    scheduleAutomaticRetry(current, peer);
+                }
+            });
         }
         @Override public void onMessageSaved() {
             if (peerKey.equalsIgnoreCase(activeCallService.peer())) {
@@ -212,7 +240,15 @@ public final class MainActivity extends Activity {
             pendingNotification = null;
             activeCallService = ((ActiveCallService.LocalBinder) binder).service();
             if (resumed) activeCallService.setObserver(activeCallObserver);
-            if (pendingServiceCall != null) {
+            if (startingOutgoingCall) {
+                ActiveCallService service = activeCallService;
+                service.whenReady(() -> {
+                    if (service != activeCallService || isDestroyed()) return;
+                    if (service.hasCall()) restoreActiveCall();
+                    else endCall(false, service.endedReason() == null
+                        ? getString(R.string.call_could_not_connect) : service.endedReason());
+                });
+            } else if (pendingServiceCall != null) {
                 startServiceWhenReady();
             } else if (activeCallService.hasCall()) {
                 restoreActiveCall();
@@ -572,6 +608,11 @@ public final class MainActivity extends Activity {
         deliveryToggle = button(getString(R.string.delivery_enable));
         deliveryToggle.setOnClickListener(v -> toggleDelivery());
         settingsPanel.addView(deliveryToggle);
+        callListeningStatus = label("", 13);
+        settingsPanel.addView(callListeningStatus);
+        callListeningToggle = button(getString(R.string.call_listening_enable));
+        callListeningToggle.setOnClickListener(v -> toggleCallListening());
+        settingsPanel.addView(callListeningToggle);
         Button advanced = button(getString(R.string.show_advanced));
         settingsPanel.addView(advanced);
         LinearLayout advancedPanel = panel();
@@ -659,6 +700,8 @@ public final class MainActivity extends Activity {
 
         messagesPanel.addView(label(getString(R.string.messages), 13));
         messagesPanel.addView(label(getString(R.string.messages_temporary), 13));
+        deliveryWarning = label(getString(R.string.delivery_default_warning), 13);
+        messagesPanel.addView(deliveryWarning);
         historyWarning = label("", 13);
         messagesPanel.addView(historyWarning);
         olderMessages = button(getString(R.string.older_messages));
@@ -685,7 +728,14 @@ public final class MainActivity extends Activity {
         callStatus = label(getString(R.string.call_idle), 14);
         callsPanel.addView(callStatus);
         callButton = button(getString(R.string.call_start));
-        callButton.setOnClickListener(v -> requestCall());
+        callButton.setOnClickListener(v -> {
+            if (connection != null && connection.isConnected()) {
+                requestCall();
+            } else {
+                String alias = contactAlias(peerKey);
+                if (alias != null) selectContact(alias, peerKey, true);
+            }
+        });
         callsPanel.addView(callButton);
         acceptCall = button(getString(R.string.call_accept));
         acceptCall.setOnClickListener(v -> requestMicrophone(false));
@@ -695,13 +745,7 @@ public final class MainActivity extends Activity {
         callsPanel.addView(declineCall);
         hangupCall = button(getString(R.string.call_hangup));
         hangupCall.setOnClickListener(v -> {
-            if (pendingContactCall) {
-                pendingContactCall = false;
-                callStatus.setText(R.string.call_cancelled);
-                updateCallButtons();
-            } else {
-                endCall(true, getString(R.string.call_ended));
-            }
+            endCall(true, getString(R.string.call_ended));
         });
         callsPanel.addView(hangupCall);
         muteCall = button(getString(R.string.call_mute));
@@ -737,11 +781,6 @@ public final class MainActivity extends Activity {
             callStatus.setText(R.string.call_cancelled);
             updateCallButtons();
         }
-        if (selected != callsPanel && pendingContactCall) {
-            pendingContactCall = false;
-            callStatus.setText(R.string.call_cancelled);
-            updateCallButtons();
-        }
         chatsPanel.setVisibility(selected == chatsPanel ? View.VISIBLE : View.GONE);
         messagesPanel.setVisibility(selected == messagesPanel ? View.VISIBLE : View.GONE);
         callsPanel.setVisibility(selected == callsPanel ? View.VISIBLE : View.GONE);
@@ -765,6 +804,12 @@ public final class MainActivity extends Activity {
     private void loadAppData() {
         try {
             appData = new AppStore(this).load();
+            if (appData.has(CallListeningService.DELIVERY_ENABLED)) {
+                appData.getBoolean(CallListeningService.DELIVERY_ENABLED);
+            }
+            if (appData.has(CallListeningService.CALLS_WITHOUT_MESSAGES)) {
+                appData.getBoolean(CallListeningService.CALLS_WITHOUT_MESSAGES);
+            }
             if (appData.has("setup")) applySetup(SetupQr.decode(appData.getString("setup")));
             JSONArray contacts = appData.has("contacts") ? appData.getJSONArray("contacts") : new JSONArray();
             for (int i = 0; i < contacts.length(); i++) {
@@ -808,13 +853,22 @@ public final class MainActivity extends Activity {
     }
 
     private boolean deliveryEnabled() {
-        return appData != null && appData.optBoolean(CallListeningService.DELIVERY_ENABLED, false);
+        return appData != null && appData.optBoolean(CallListeningService.DELIVERY_ENABLED, true);
+    }
+
+    private boolean callsWithoutMessages() {
+        return appData != null && appData.optBoolean(CallListeningService.CALLS_WITHOUT_MESSAGES, false);
     }
 
     private void updateDeliveryControls() {
         boolean enabled = deliveryEnabled();
         deliveryToggle.setText(enabled ? R.string.delivery_disable : R.string.delivery_enable);
         deliveryStatus.setText(enabled ? R.string.delivery_enabled : R.string.delivery_disabled);
+        callListeningToggle.setText(callsWithoutMessages()
+            ? R.string.call_listening_disable : R.string.call_listening_enable);
+        callListeningStatus.setText(callsWithoutMessages()
+            ? R.string.call_listening_enabled : R.string.call_listening_disabled);
+        deliveryWarning.setVisibility(enabled ? View.VISIBLE : View.GONE);
         updateSendEnabled();
     }
 
@@ -828,8 +882,12 @@ public final class MainActivity extends Activity {
                 JSONObject updated = new JSONObject(appData.toString());
                 updated.put(CallListeningService.DELIVERY_ENABLED, false);
                 if (saveData(updated)) {
-                    stopService(new Intent(this, CallListeningService.class));
                     updateDeliveryControls();
+                    if (callsWithoutMessages()) {
+                        if (resumed) startDelivery();
+                    } else {
+                        stopService(new Intent(this, CallListeningService.class));
+                    }
                 }
             } catch (JSONException error) {
                 Log.e("TabulaRemus", "Could not disable background delivery", error);
@@ -852,6 +910,44 @@ public final class MainActivity extends Activity {
             .create();
         deliveryDialog.setOnDismissListener(ignored -> deliveryDialog = null);
         deliveryDialog.show();
+    }
+
+    private void toggleCallListening() {
+        if (appData == null) {
+            status.setText(R.string.settings_load_failed);
+            return;
+        }
+        if (!callsWithoutMessages() && Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, CALL_LISTENING_NOTIFICATION_REQUEST);
+            return;
+        }
+        setCallsWithoutMessages(!callsWithoutMessages());
+    }
+
+    private void setCallsWithoutMessages(boolean enabled) {
+        if (appData == null) {
+            status.setText(R.string.settings_load_failed);
+            return;
+        }
+        if (enabled && !CallListeningService.notificationsAvailable(this)) {
+            callListeningStatus.setText(R.string.call_listening_notifications_required);
+            return;
+        }
+        try {
+            JSONObject updated = new JSONObject(appData.toString());
+            updated.put(CallListeningService.CALLS_WITHOUT_MESSAGES, enabled);
+            if (saveData(updated)) {
+                updateDeliveryControls();
+                if (!deliveryEnabled()) {
+                    if (enabled && resumed) startDelivery();
+                    else if (!enabled) stopService(new Intent(this, CallListeningService.class));
+                }
+            }
+        } catch (JSONException error) {
+            Log.e("TabulaRemus", "Could not save background call preference", error);
+            status.setText(R.string.settings_save_failed);
+        }
     }
 
     private void enableDelivery() {
@@ -877,25 +973,48 @@ public final class MainActivity extends Activity {
     }
 
     private void startDelivery() {
-        if (!CallListeningService.notificationsAvailable(this) || !MessageNotifications.notificationsAvailable(this)) {
-            deliveryStatus.setText(R.string.delivery_notifications_required);
+        boolean messages = deliveryEnabled();
+        if (!CallListeningService.notificationsAvailable(this)
+                || (messages && !MessageNotifications.notificationsAvailable(this))) {
+            if (messages) deliveryStatus.setText(R.string.delivery_notifications_required);
+            else callListeningStatus.setText(R.string.call_listening_notifications_required);
             return;
         }
+
         try {
-            Intent service = new Intent(this, CallListeningService.class)
-                .setAction(CallListeningService.ACTION_SYNC_MESSAGES);
+            Intent service = new Intent(this, CallListeningService.class);
+            if (messages) service.setAction(CallListeningService.ACTION_SYNC_MESSAGES);
             if (startForegroundService(service) == null) throw new IllegalStateException("Service unavailable");
-            deliveryStatus.setText(R.string.delivery_requested);
+            if (messages) deliveryStatus.setText(R.string.delivery_requested);
+            else callListeningStatus.setText(R.string.call_listening_requested);
         } catch (IllegalStateException | SecurityException error) {
             Log.e("TabulaRemus", "Could not start background delivery", error);
-            deliveryStatus.setText(R.string.delivery_start_failed);
+            if (messages) deliveryStatus.setText(R.string.delivery_start_failed);
+            else callListeningStatus.setText(R.string.call_listening_start_failed);
+        }
+    }
+
+    private void requestDefaultDeliveryNotifications() {
+        if (Build.VERSION.SDK_INT < 33 || !deliveryEnabled()
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                || appData.optBoolean(DELIVERY_NOTIFICATION_ASKED, false)) return;
+        try {
+            JSONObject updated = new JSONObject(appData.toString());
+            updated.put(DELIVERY_NOTIFICATION_ASKED, true);
+            if (saveData(updated)) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, DEFAULT_DELIVERY_NOTIFICATION_REQUEST);
+            }
+        } catch (JSONException error) {
+            Log.e("TabulaRemus", "Could not save notification permission state", error);
+            status.setText(R.string.settings_save_failed);
         }
     }
 
     private void updateSendEnabled() {
         if (send == null) return;
         send.setEnabled(!sending && connection != null && contactAlias(peerKey) != null
-            && (deliveryEnabled() || connection.isConnected()));
+            && (deliveryEnabled() || connection.isConnected())
+            && (!connection.isConnected() || !connection.deliveryNegotiating()));
     }
 
     private void saveSetup(SetupQr setup) {
@@ -1113,6 +1232,7 @@ public final class MainActivity extends Activity {
                 && (connection.isConnected() || automaticConnecting)) {
             selectedContact.setText(getString(R.string.selected_contact, alias));
             showPanel(call ? callsPanel : messagesPanel);
+            if (!call) loadHistory(key, generation, historyBefore, viewingOlderHistory);
             if (call && callId == null) {
                 if (connection.isConnected()) {
                     requestCall();
@@ -1131,22 +1251,16 @@ public final class MainActivity extends Activity {
         updateSendEnabled();
         if (call) {
             waitForContactCall();
-        }
-        openAutomatic(key);
+        } else openAutomatic(key);
     }
 
     private void waitForContactCall() {
+        if (callId != null || (activeCallService != null && activeCallService.hasCall())) return;
         pendingContactCall = true;
-        long request = ++pendingContactCallRequest;
+        callId = CallSignal.newId();
+        outgoingCall = true;
         callStatus.setText(R.string.call_waiting_contact);
-        updateCallButtons();
-        main.postDelayed(() -> {
-            if (pendingContactCall && request == pendingContactCallRequest) {
-                pendingContactCall = false;
-                callStatus.setText(R.string.call_timeout);
-                updateCallButtons();
-            }
-        }, CALL_TIMEOUT_MS);
+        requestMicrophone(true);
     }
 
     private void editContact(int index, String alias, String key) {
@@ -1227,6 +1341,7 @@ public final class MainActivity extends Activity {
     }
 
     private void resetConnection() {
+        cancelAutomaticRetry();
         endCall(false, getString(R.string.call_idle));
         long current = ++generation;
         closeConnection();
@@ -1291,12 +1406,11 @@ public final class MainActivity extends Activity {
                     automaticConnecting = false;
                     status.setText(R.string.connected);
                     updateSendEnabled();
-                    if (pendingContactCall && resumed && callsPanel.getVisibility() == View.VISIBLE) {
-                        pendingContactCall = false;
-                        requestCall();
-                    }
                     updateCallButtons();
                 });
+            }
+            @Override public void onDeliveryCapabilitiesChanged() {
+                update(MainActivity.this::updateSendEnabled);
             }
             @Override public void onMessage(String text) {
                 saveMessage(messagePeer, current, false, text, null);
@@ -1332,6 +1446,7 @@ public final class MainActivity extends Activity {
                     String reason = activeCallService != null && activeCallService.ownsToken(token)
                         ? activeCallService.endedReason() : null;
                     endCall(false, reason == null ? getString(R.string.call_connection_lost) : reason);
+                    if (automaticRelay) scheduleAutomaticRetry(current, messagePeer);
                 });
             }
         };
@@ -1419,6 +1534,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openAutomatic(String peer) {
+        automaticRelay = true;
         final byte[] key;
         final Network network;
         final String turnIp;
@@ -1437,7 +1553,7 @@ public final class MainActivity extends Activity {
         } catch (IOException error) {
             status.setText(error.getMessage());
             if (pendingContactCall) {
-                pendingContactCall = false;
+                endCall(false, getString(R.string.call_could_not_connect));
                 callStatus.setText(R.string.call_could_not_connect);
                 updateCallButtons();
             }
@@ -1446,6 +1562,7 @@ public final class MainActivity extends Activity {
                 callStatus.setText(R.string.call_could_not_connect);
                 updateCallButtons();
             }
+            scheduleAutomaticRetry(generation, peer);
             return;
         }
         callWifi = null;
@@ -1463,7 +1580,7 @@ public final class MainActivity extends Activity {
         boolean initiator = RelayTransport.initiatorFor(ownKey, peer);
         networkWorker.execute(() -> {
             try {
-                AutoRelayTransport.Connected connected = AutoRelayTransport.connect(network, active,
+                AutoRelayTransport.Connected connected = automaticConnector.connect(network, active,
                     getString(R.string.default_relay_host), 41415, key, turnIp, 3479);
                 runOnUiThread(() -> {
                     if (generation == current && !isFinishing() && !isDestroyed()) callTurn = connected.turn;
@@ -1476,14 +1593,63 @@ public final class MainActivity extends Activity {
                         automaticConnecting = false;
                         status.setText(getString(R.string.connection_failed, error.getMessage()));
                         if (pendingContactCall) {
-                            pendingContactCall = false;
+                            endCall(false, getString(R.string.call_could_not_connect));
                             callStatus.setText(R.string.call_could_not_connect);
                             updateCallButtons();
                         }
+                        scheduleAutomaticRetry(current, peer);
                     }
                 });
             }
         });
+    }
+
+    private void scheduleAutomaticRetry(long current, String peer) {
+        if (automaticRetryAt >= 0 && automaticRetryGeneration == current
+                && peer.equalsIgnoreCase(automaticRetryPeer)) return;
+        cancelAutomaticRetry();
+        automaticRetryGeneration = current;
+        automaticRetryPeer = peer;
+        automaticRetryAt = SystemClock.elapsedRealtime() + MailboxSynchronizer.MESSAGE_RETRY_MS;
+        armAutomaticRetry();
+    }
+
+    private void armAutomaticRetry() {
+        main.removeCallbacks(automaticRetry);
+        if (resumed && automaticRetryAt >= 0) {
+            main.postDelayed(automaticRetry, Math.max(0, automaticRetryAt - SystemClock.elapsedRealtime()));
+        }
+    }
+
+    private void cancelAutomaticRetry() {
+        main.removeCallbacks(automaticRetry);
+        automaticRetryAt = -1;
+        automaticRetryPeer = null;
+    }
+
+    private void retryAutomaticConnection() {
+        long current = automaticRetryGeneration;
+        String peer = automaticRetryPeer;
+        if (!resumed || isFinishing() || isDestroyed()) return;
+        if (automaticRetryAt < 0 || generation != current || !automaticRelay
+                || peer == null || !peer.equalsIgnoreCase(peerKey) || contactAlias(peer) == null) {
+            cancelAutomaticRetry();
+            return;
+        }
+        if (automaticConnecting || (connection != null && connection.isConnected())
+                || callId != null || pendingContactCall || pendingIncomingCall != null
+                || (activeCallService != null && activeCallService.hasCall())) {
+            automaticRetryAt = SystemClock.elapsedRealtime() + MailboxSynchronizer.MESSAGE_RETRY_MS;
+            armAutomaticRetry();
+            return;
+        }
+        long before = historyBefore;
+        boolean older = viewingOlderHistory;
+        resetConnection();
+        if (connection != null) {
+            loadHistory(peer, generation, before, older);
+            openAutomatic(peer);
+        }
     }
 
     private void openRelay(boolean initiator) {
@@ -1562,7 +1728,8 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private static void startSession(RemusConnection active, Socket socket, byte[] key, boolean initiator) {
+    private void startSession(RemusConnection active, Socket socket, byte[] key, boolean initiator) {
+        active.enableLiveDelivery(getApplicationContext(), key);
         new Thread(() -> active.run(socket, key, initiator), "remus-session").start();
     }
 
@@ -1586,7 +1753,8 @@ public final class MainActivity extends Activity {
             status.setText(R.string.key_length);
             return;
         }
-        if (!active.isConnected()) {
+        if (active.isConnected() && active.deliveryNegotiating()) return;
+        if (!active.isConnected() || (deliveryEnabled() && active.supportsLiveDelivery())) {
             if (deliveryEnabled()) queueMessage(target, text, current);
             else updateSendEnabled();
             return;
@@ -1617,6 +1785,7 @@ public final class MainActivity extends Activity {
         sending = true;
         updateSendEnabled();
         Context context = getApplicationContext();
+        RemusConnection live = connection;
         historyWorker.execute(() -> {
             try {
                 if (!new java.io.File(context.getFilesDir(), "identity.v1").exists()) {
@@ -1632,6 +1801,7 @@ public final class MainActivity extends Activity {
                 try (identity; ConversationStore store = new ConversationStore(context)) {
                     MailboxSynchronizer.queueMessage(identity, store, peer, text, System.currentTimeMillis());
                 }
+                if (live != null) live.requestLiveDelivery();
                 runOnUiThread(() -> {
                     if (generation != current || isFinishing() || isDestroyed()) return;
                     if (message.getText().toString().equals(text)) message.setText("");
@@ -1656,20 +1826,27 @@ public final class MainActivity extends Activity {
     private void updateCallButtons() {
         boolean connected = connection != null && connection.isConnected();
         boolean pending = incomingOffer != null && voiceCall == null && !waitingForMicrophone && !preparingCall;
-        callButton.setEnabled(connected && callId == null && !pendingContactCall && pendingIncomingCall == null);
+        callButton.setEnabled((connected || contactAlias(peerKey) != null)
+            && callId == null && !pendingContactCall && pendingIncomingCall == null
+            && (activeCallService == null || !activeCallService.hasCall()));
         acceptCall.setEnabled(connected && pending);
         declineCall.setEnabled(connected && pending);
         hangupCall.setText(pendingContactCall ? R.string.call_cancel : R.string.call_hangup);
         hangupCall.setEnabled(pendingContactCall || (callId != null && !pending));
         boolean active = voiceCall != null || (activeCallService != null && activeCallService.hasCall()
+            && !activeCallService.waitingForContact()
             && activeCallService.connection() == connection);
         muteCall.setEnabled(active);
         speakerCall.setEnabled(active);
     }
 
     private void requestCall() {
+        requestCall(null);
+    }
+
+    private void requestCall(String invitedId) {
         if (connection == null || !connection.isConnected() || callId != null) return;
-        callId = CallSignal.newId();
+        callId = invitedId == null ? CallSignal.newId() : invitedId;
         outgoingCall = true;
         startCallTimeout(callId);
         requestMicrophone(true);
@@ -1706,36 +1883,12 @@ public final class MainActivity extends Activity {
         waitingForMicrophone = false;
         microphoneGrantedPending = false;
         final String id = callId;
-        if (id == null || connection == null || !connection.isConnected()) {
-            endCall(false, getString(R.string.call_connection_lost));
+        if (pendingContactCall && id != null) {
+            startVoiceCall(id);
             return;
         }
-        if (automaticRelay) {
-            preparingCall = true;
-            updateCallButtons();
-            RemusConnection active = connection;
-            Network network = callNetwork;
-            long current = generation;
-            callStatus.setText(R.string.call_connecting);
-            credentialWorker.execute(() -> {
-                try {
-                    TurnSettings fresh = AutoRelayTransport.refreshTurn(network, active,
-                        getString(R.string.default_relay_host), 41415,
-                        getString(R.string.default_turn_address), 3479);
-                    runOnUiThread(() -> {
-                        if (generation == current && id.equals(callId) && resumed && !isDestroyed()) {
-                            callTurn = fresh;
-                            startVoiceCall(id);
-                        }
-                    });
-                } catch (IOException | IllegalStateException | SecurityException error) {
-                    runOnUiThread(() -> {
-                        if (generation == current && id.equals(callId) && !isDestroyed()) {
-                            endCall(true, getString(R.string.call_failed, error.getMessage()));
-                        }
-                    });
-                }
-            });
+        if (id == null || connection == null || !connection.isConnected()) {
+            endCall(false, getString(R.string.call_connection_lost));
             return;
         }
         startVoiceCall(id);
@@ -1743,6 +1896,32 @@ public final class MainActivity extends Activity {
 
     private void startVoiceCall(String id) {
         try {
+            if (pendingContactCall) {
+                preparingCall = true;
+                startingOutgoingCall = true;
+                pendingContactCall = false;
+                Intent service = new Intent(this, ActiveCallService.class)
+                    .setAction(ActiveCallService.ACTION_OUTGOING)
+                    .putExtra(ActiveCallService.EXTRA_PEER, peerKey)
+                    .putExtra(ActiveCallService.EXTRA_OUTGOING_ID, id);
+                if (activeCallService != null) activeCallService.prepareStart();
+                if (startForegroundService(service) == null) throw new IOException("Call service is unavailable");
+                if (!activeCallBound) {
+                    activeCallBound = bindService(service, activeCallBinding, Context.BIND_AUTO_CREATE);
+                    if (!activeCallBound) throw new IOException("Could not bind call service");
+                }
+                if (activeCallService != null) {
+                    ActiveCallService active = activeCallService;
+                    active.whenReady(() -> {
+                        if (active != activeCallService || isDestroyed()) return;
+                        if (active.hasCall()) restoreActiveCall();
+                        else endCall(false, active.endedReason() == null
+                            ? getString(R.string.call_could_not_connect) : active.endedReason());
+                    });
+                }
+                updateCallButtons();
+                return;
+            }
             if (!relayMode && (callWifi == null || !callWifi.address.getHostAddress().equals(connection.localAddress()))) {
                 throw new IOException("The connected Wi-Fi address has changed.");
             }
@@ -1761,6 +1940,7 @@ public final class MainActivity extends Activity {
             }
             updateCallButtons();
         } catch (IOException | IllegalStateException | SecurityException error) {
+            startingOutgoingCall = false;
             pendingServiceCall = null;
             endCall(true, getString(R.string.call_failed, error.getMessage()));
         }
@@ -1802,13 +1982,19 @@ public final class MainActivity extends Activity {
         speaker = service.isSpeaker();
         muteCall.setText(muted ? R.string.call_unmute : R.string.call_mute);
         speakerCall.setText(speaker ? R.string.call_earpiece : R.string.call_speaker);
-        callStatus.setText(callConnected ? R.string.call_connected : R.string.call_connecting);
+        callStatus.setText(service.waitingForContact()
+            ? (service.alertUnavailable() ? R.string.call_alert_send_unavailable : R.string.call_waiting_contact)
+            : callConnected ? R.string.call_connected : R.string.call_connecting);
         updateCallButtons();
     }
 
     private void restoreActiveCall() {
         ActiveCallService service = activeCallService;
         if (service == null || !service.hasCall()) return;
+        startingOutgoingCall = false;
+        pendingContactCall = false;
+        preparingCall = false;
+        waitingForMicrophone = false;
         if (connection != service.connection()) {
             ++generation;
             closeConnection();
@@ -1851,19 +2037,25 @@ public final class MainActivity extends Activity {
     }
 
     private void receiveCallSignal(CallSignal signal) {
+        if (!resumed && contactAlias(peerKey) != null && (deliveryEnabled() || callsWithoutMessages())) {
+            CallListeningService.receiveLiveCallAlert(getApplicationContext(), peerKey, signal);
+            if (signal.type.equals("offer") && callId == null) return;
+        }
         if (signal.type.equals("offer")) {
+            if (signal.id.equals(callId) && incomingOffer != null) return;
             if (!resumed || callId != null || signal.id.equals(ignoredIncomingCall)) {
                 sendCallSignal(signal.id, "decline", "");
                 return;
             }
-            boolean liveBeforeInvitation = pendingIncomingCall == null && deliveryEnabled()
+            boolean liveBeforeInvitation = pendingIncomingCall == null && (deliveryEnabled() || callsWithoutMessages())
                 && contactAlias(peerKey) != null;
             if (liveBeforeInvitation) {
                 pendingIncomingCall = signal.id;
                 pendingIncomingExpires = System.currentTimeMillis() + CALL_TIMEOUT_MS;
             }
             if (pendingIncomingCall != null) {
-                if (!signal.id.equals(pendingIncomingCall) || validatingIncomingOffer
+                if (signal.id.equals(pendingIncomingCall) && validatingIncomingOffer) return;
+                if (!signal.id.equals(pendingIncomingCall)
                         || System.currentTimeMillis() >= pendingIncomingExpires) {
                     sendCallSignal(signal.id, "decline", "");
                     return;
@@ -1873,7 +2065,7 @@ public final class MainActivity extends Activity {
                 long current = generation;
                 byte[] id;
                 try {
-                    id = parseCallId(signal.id);
+                    id = CallSignal.idBytes(signal.id);
                 } catch (IOException error) {
                     validatingIncomingOffer = false;
                     sendCallSignal(signal.id, "decline", "");
@@ -1936,15 +2128,6 @@ public final class MainActivity extends Activity {
                 updateCallButtons();
             });
         }
-    }
-
-    private static byte[] parseCallId(String id) throws IOException {
-        if (id == null || !id.matches("[0-9a-f]{32}")) throw new IOException("Invalid call ID");
-        byte[] bytes = new byte[16];
-        for (int i = 0; i < bytes.length; i++) {
-            bytes[i] = (byte) Integer.parseInt(id.substring(i * 2, i * 2 + 2), 16);
-        }
-        return bytes;
     }
 
     private void ignorePendingIncomingCall() {
@@ -2020,6 +2203,7 @@ public final class MainActivity extends Activity {
     }
 
     private void endCall(boolean notifyPeer, String reason) {
+        startingOutgoingCall = false;
         pendingServiceCall = null;
         if (activeCallService != null && activeCallService.hasCall()
                 && activeCallService.connection() == connection) {
@@ -2146,6 +2330,18 @@ public final class MainActivity extends Activity {
                 enableDelivery();
             } else {
                 deliveryStatus.setText(R.string.delivery_notifications_required);
+            }
+        } else if (requestCode == DEFAULT_DELIVERY_NOTIFICATION_REQUEST) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                if (deliveryEnabled() && resumed) startDelivery();
+            } else if (deliveryEnabled()) {
+                deliveryStatus.setText(R.string.delivery_notifications_required);
+            }
+        } else if (requestCode == CALL_LISTENING_NOTIFICATION_REQUEST) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                setCallsWithoutMessages(true);
+            } else {
+                callListeningStatus.setText(R.string.call_listening_notifications_required);
             }
         }
     }
@@ -2328,6 +2524,8 @@ public final class MainActivity extends Activity {
     }
 
     private void showHistory(ConversationStore.Page page, boolean older) {
+        long expiryRequest = ++historyExpiryRequest;
+        long expiresAt = Long.MAX_VALUE;
         messages.clear();
         transcript.setText(R.string.no_messages);
         for (ConversationStore.Entry entry : page.entries) {
@@ -2336,16 +2534,63 @@ public final class MainActivity extends Activity {
                 line += getString(R.string.message_queued);
             } else if (entry.delivery == ConversationStore.Entry.DELIVERED) {
                 line += getString(R.string.message_delivered);
+            } else if (entry.delivery == ConversationStore.Entry.READ) {
+                line += getString(R.string.message_read);
             } else if (entry.delivery == ConversationStore.Entry.EXPIRED) {
                 line += getString(R.string.message_expired);
             } else if (entry.delivery == ConversationStore.Entry.UNKNOWN) {
                 line += getString(R.string.message_delivery_unknown);
             }
             addMessage(line);
+            if (entry.delivery == ConversationStore.Entry.QUEUED && entry.expiresAt > 0) {
+                expiresAt = Math.min(expiresAt, entry.expiresAt);
+            }
         }
         oldestMessage = page.oldest;
         olderMessages.setEnabled(page.hasOlder);
         latestMessages.setEnabled(older);
+        if (resumed && messagesPanel.getVisibility() == View.VISIBLE && !page.entries.isEmpty()) {
+            queueReadReceipts(peerKey, generation, page.entries);
+            if (expiresAt != Long.MAX_VALUE) {
+                long current = generation;
+                String peer = peerKey;
+                main.postDelayed(() -> {
+                    if (historyExpiryRequest == expiryRequest && generation == current && resumed
+                            && messagesPanel.getVisibility() == View.VISIBLE) {
+                        loadHistory(peer, current, historyBefore, viewingOlderHistory);
+                    }
+                }, Math.max(0, expiresAt - System.currentTimeMillis()));
+            }
+        }
+    }
+
+    private void queueReadReceipts(String peer, long current, List<ConversationStore.Entry> entries) {
+        Context context = getApplicationContext();
+        historyWorker.execute(() -> {
+            try {
+                if (!new java.io.File(context.getFilesDir(), "identity.v1").exists()) {
+                    throw new IOException("Device identity is unavailable");
+                }
+                byte[] privateKey = new IdentityStore(context).loadOrCreate();
+                RemusConnection identity;
+                try {
+                    identity = new RemusConnection(new CallListeningService.IdentityListener(), privateKey);
+                } finally {
+                    Arrays.fill(privateKey, (byte) 0);
+                }
+                try (identity; ConversationStore store = new ConversationStore(context)) {
+                    store.queueReadReceipts(peer, entries, identity, System.currentTimeMillis());
+                }
+            } catch (IOException | GeneralSecurityException | SQLiteException | ProviderException
+                    | IllegalStateException error) {
+                Log.e("TabulaRemus", "Could not queue read receipts", error);
+                runOnUiThread(() -> {
+                    if (generation == current && !isFinishing() && !isDestroyed()) {
+                        historyWarning.setText(R.string.history_save_failed);
+                    }
+                });
+            }
+        });
     }
 
     private static String hex(byte[] bytes) {
@@ -2421,6 +2666,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        cancelAutomaticRetry();
         unregisterReceiver(callEndedReceiver);
         if (contactDialog != null) contactDialog.dismiss();
         if (qrDialog != null) qrDialog.dismiss();
@@ -2437,6 +2683,8 @@ public final class MainActivity extends Activity {
         if (serviceOwnsConnection) {
             connection = null;
             callId = null;
+        } else if (startingOutgoingCall) {
+            callId = null;
         } else {
             endCall(false, getString(R.string.call_ended));
         }
@@ -2444,7 +2692,6 @@ public final class MainActivity extends Activity {
         closeConnection();
         networkWorker.shutdownNow();
         sender.shutdownNow();
-        credentialWorker.shutdownNow();
         connectionCloser.shutdown();
         super.onDestroy();
     }
@@ -2452,6 +2699,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        main.removeCallbacks(automaticRetry);
         if (activeCallService != null) activeCallService.setObserver(null);
         invalidateCallAlertRequest();
         if (pendingIncomingCall != null) {
@@ -2459,14 +2707,10 @@ public final class MainActivity extends Activity {
             callStatus.setText(R.string.call_background);
             updateCallButtons();
         }
-        if (pendingContactCall) {
-            pendingContactCall = false;
-            callStatus.setText(R.string.call_cancelled);
-            updateCallButtons();
-        }
         boolean serviceOwnsCall = activeCallService != null && activeCallService.hasCall()
             && activeCallService.connection() == connection;
-        if (callId != null && !waitingForMicrophone && !serviceOwnsCall && pendingServiceCall == null) {
+        if (callId != null && !waitingForMicrophone && !startingOutgoingCall
+                && !serviceOwnsCall && pendingServiceCall == null) {
             endCall(true, getString(R.string.call_background));
         }
         if (scannerDialog != null) scannerDialog.dismiss();
@@ -2477,12 +2721,14 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        armAutomaticRetry();
         Intent notification = activeCallBindingPending ? null : pendingNotification;
         if (notification != null) pendingNotification = null;
         if (activeCallService != null) {
             activeCallService.setObserver(activeCallObserver);
             if (activeCallService.hasCall()) restoreActiveCall();
-            else if (callId != null && !waitingForMicrophone && !preparingCall && pendingServiceCall == null) {
+            else if (callId != null && !startingOutgoingCall && !waitingForMicrophone
+                    && !preparingCall && pendingServiceCall == null) {
                 String reason = activeCallService.endedReason();
                 endCall(false, reason == null ? getString(R.string.call_connection_lost) : reason);
             }
@@ -2492,6 +2738,12 @@ public final class MainActivity extends Activity {
             openPendingNotification();
         }
         if (microphoneGrantedPending && waitingForMicrophone) beginCall();
-        if (deliveryEnabled()) startDelivery();
+        if (messagesPanel.getVisibility() == View.VISIBLE && contactAlias(peerKey) != null) {
+            loadHistory(peerKey, generation, historyBefore, viewingOlderHistory);
+        }
+        if (deliveryEnabled() || callsWithoutMessages()) {
+            startDelivery();
+            requestDefaultDeliveryNotifications();
+        }
     }
 }

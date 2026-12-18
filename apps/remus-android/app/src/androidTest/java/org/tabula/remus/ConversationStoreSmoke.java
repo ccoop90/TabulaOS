@@ -99,6 +99,8 @@ final class ConversationStoreSmoke {
                     old.execSQL("DROP TABLE call_alerts");
                     old.execSQL("DROP TABLE pending_receipts");
                     old.execSQL("DROP TABLE message_delivery");
+                    old.execSQL("DROP TABLE incoming_ids");
+                    old.execSQL("DROP TABLE outbox_attempts");
                     old.setVersion(1);
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
@@ -107,6 +109,8 @@ final class ConversationStoreSmoke {
                     upgraded.execSQL("DROP TABLE call_alerts");
                     upgraded.execSQL("DROP TABLE pending_receipts");
                     upgraded.execSQL("DROP TABLE message_delivery");
+                    upgraded.execSQL("DROP TABLE incoming_ids");
+                    upgraded.execSQL("DROP TABLE outbox_attempts");
                     upgraded.setVersion(2);
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
@@ -114,18 +118,24 @@ final class ConversationStoreSmoke {
                     upgraded.execSQL("DROP TABLE call_alerts");
                     upgraded.execSQL("DROP TABLE pending_receipts");
                     upgraded.execSQL("DROP TABLE message_delivery");
+                    upgraded.execSQL("DROP TABLE incoming_ids");
+                    upgraded.execSQL("DROP TABLE outbox_attempts");
                     upgraded.setVersion(3);
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
                     SQLiteDatabase upgraded = store.getWritableDatabase();
                     upgraded.execSQL("DROP TABLE pending_receipts");
                     upgraded.execSQL("DROP TABLE message_delivery");
+                    upgraded.execSQL("DROP TABLE incoming_ids");
+                    upgraded.execSQL("DROP TABLE outbox_attempts");
                     upgraded.setVersion(4);
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
                     SQLiteDatabase upgraded = store.getWritableDatabase();
                     store.queueMessage(legacy, legacyId, queuedAt, ciphertext, "legacy queued");
                     upgraded.execSQL("DROP TABLE message_delivery");
+                    upgraded.execSQL("DROP TABLE incoming_ids");
+                    upgraded.execSQL("DROP TABLE outbox_attempts");
                     upgraded.setVersion(5);
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
@@ -144,6 +154,8 @@ final class ConversationStoreSmoke {
                     upgraded.execSQL("CREATE TABLE message_delivery (message_id INTEGER PRIMARY KEY NOT NULL, outbox_id TEXT UNIQUE NOT NULL)");
                     upgraded.execSQL("INSERT INTO message_delivery(message_id, outbox_id) VALUES (?, ?)",
                         new Object[]{legacyEntry.id, ConversationStore.hex(legacyId)});
+                    upgraded.execSQL("DROP TABLE incoming_ids");
+                    upgraded.execSQL("DROP TABLE outbox_attempts");
                     upgraded.setVersion(6);
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
@@ -151,14 +163,30 @@ final class ConversationStoreSmoke {
                         return "Version 6 migration inferred an unconfirmed delivery";
                     }
                     store.queueMessage(third, outgoingId, queuedAt, ciphertext, "queued private message");
-                    store.getWritableDatabase().setVersion(7);
+                    rewindReadSchema(store.getWritableDatabase(), 7);
                 }
                 try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
-                    if (store.getWritableDatabase().getVersion() != 8
+                    if (store.getWritableDatabase().getVersion() != 10
                             || store.latest(legacy).delivery != ConversationStore.Entry.UNKNOWN
                             || store.latest(third).delivery != ConversationStore.Entry.QUEUED
                             || store.pendingOutbox().size() != 1) {
                         return "Version 7 migration changed queued messages or delivery state";
+                    }
+                    rewindReadSchema(store.getWritableDatabase(), 8);
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    if (store.latest(legacy).delivery != ConversationStore.Entry.UNKNOWN
+                            || store.latest(third).delivery != ConversationStore.Entry.QUEUED
+                            || store.pendingOutbox().size() != 1) {
+                        return "Version 8 migration changed queued messages or delivery state";
+                    }
+                    store.getWritableDatabase().execSQL("DROP TABLE outbox_attempts");
+                    store.getWritableDatabase().setVersion(9);
+                }
+                try (ConversationStore store = new ConversationStore(context, DATABASE, ALIAS)) {
+                    if (store.latest(third).delivery != ConversationStore.Entry.QUEUED
+                            || store.pendingOutbox().size() != 1) {
+                        return "Version 9 migration changed queued messages";
                     }
                     store.acceptCall(third, callId, callId, 1000, false, 100);
                     ConversationStore.CallAlert ring = store.nextCallAlert(third, 100, true);
@@ -330,6 +358,22 @@ final class ConversationStoreSmoke {
                     }
                     byte[] confirmationId = new byte[16];
                     confirmationId[0] = 12;
+                    ConversationStore.Outgoing retry = store.pendingOutbox().stream()
+                        .filter(item -> Arrays.equals(item.id, outgoingId)).findFirst().orElseThrow();
+                    if (!store.claimMessageAttempt(retry, queuedAt)
+                            || store.claimMessageAttempt(retry, queuedAt + 1_799_999L)) {
+                        return "Message retry interval was not enforced";
+                    }
+                    try (ConversationStore reopened = new ConversationStore(context, DATABASE, ALIAS)) {
+                        if (!reopened.claimMessageAttempt(retry, queuedAt + 1_800_000L)
+                                || reopened.claimMessageAttempt(retry, queuedAt + 1_800_000L)) {
+                            return "Message retry interval was not persisted";
+                        }
+                    }
+                    if (MailboxSynchronizer.messageExpired(queuedAt, queuedAt + 86_399_999L)
+                            || !MailboxSynchronizer.messageExpired(queuedAt, queuedAt + 86_400_000L)) {
+                        return "Message expiry boundary is incorrect";
+                    }
                     try {
                         store.acceptReceipt(second, confirmationId, outgoingId);
                         return "Wrong contact acknowledged an outbox message";
@@ -356,6 +400,25 @@ final class ConversationStoreSmoke {
                         if (reopened.load(third, Long.MAX_VALUE).entries.get(0).delivery
                                 != ConversationStore.Entry.DELIVERED) {
                             return "Delivery state did not survive reopening";
+                        }
+                    }
+                    byte[] readId = new byte[16];
+                    readId[0] = 97;
+                    try {
+                        store.acceptRead(second, readId, outgoingId);
+                        return "Wrong contact marked a message as read";
+                    } catch (IOException expected) {
+                        if (store.load(third, Long.MAX_VALUE).entries.get(0).delivery
+                                != ConversationStore.Entry.DELIVERED) {
+                            return "Wrong-contact read receipt changed message state";
+                        }
+                    }
+                    store.acceptRead(third, readId, outgoingId);
+                    store.acceptRead(third, readId, outgoingId);
+                    try (ConversationStore reopened = new ConversationStore(context, DATABASE, ALIAS)) {
+                        if (reopened.load(third, Long.MAX_VALUE).entries.get(0).delivery
+                                != ConversationStore.Entry.READ) {
+                            return "Authenticated read state did not survive reopening";
                         }
                     }
                     store.submittedReceipt(receiptId);
@@ -505,6 +568,18 @@ final class ConversationStoreSmoke {
         } catch (Exception error) {
             return "Conversation store test failed: " + error;
         }
+    }
+
+    private static void rewindReadSchema(SQLiteDatabase db, int version) {
+        db.execSQL("DROP TABLE incoming_ids");
+        db.execSQL("DROP TABLE outbox_attempts");
+        db.execSQL("ALTER TABLE message_delivery RENAME TO new_message_delivery");
+        db.execSQL("CREATE TABLE message_delivery (message_id INTEGER PRIMARY KEY NOT NULL, "
+            + "outbox_id TEXT UNIQUE NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)");
+        db.execSQL("INSERT INTO message_delivery(message_id, outbox_id, delivered) "
+            + "SELECT message_id, outbox_id, delivered FROM new_message_delivery");
+        db.execSQL("DROP TABLE new_message_delivery");
+        db.setVersion(version);
     }
 
     static boolean databaseFilesExist(File database) {

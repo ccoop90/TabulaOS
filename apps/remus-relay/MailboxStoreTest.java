@@ -40,7 +40,7 @@ public final class MailboxStoreTest {
                 if (records.size() != 1 || !Arrays.equals(mailbox.read(records.get(0)), message)) {
                     throw new AssertionError("Message did not survive restart");
                 }
-                clock.addAndGet(MailboxStore.RETENTION_MS - 1);
+                clock.addAndGet(86_399_999L);
                 if (mailbox.list(bob, 10).size() != 1) throw new AssertionError("Message expired too early");
                 clock.incrementAndGet();
                 if (!mailbox.list(bob, 10).isEmpty()) throw new AssertionError("Message did not expire");

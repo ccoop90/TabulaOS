@@ -60,6 +60,16 @@ public final class RemusRelayTest {
                     }
                 });
                 thread.start();
+                try (SSLSocket disabled = (SSLSocket) context.getSocketFactory()
+                        .createSocket("localhost", server.getLocalPort())) {
+                    disabled.setSoTimeout(10000);
+                    disabled.startHandshake();
+                    disabled.getOutputStream().write("TCAL1".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    disabled.getOutputStream().flush();
+                    if (disabled.getInputStream().read() != -1) {
+                        throw new AssertionError("Transient calls were enabled without configuration");
+                    }
+                }
                 byte[] wrongRoom = room.clone();
                 wrongRoom[0] ^= 1;
                 try (SSLSocket rejected = connect(context, server.getLocalPort(), wrongRoom, 0)) {
@@ -132,10 +142,121 @@ public final class RemusRelayTest {
             thread.join(5000);
             if (thread.isAlive()) throw new AssertionError("Server did not stop");
             testMailbox(context, directory, room, turnSecret);
-            System.out.println("PASS: relay authentication, pairing, TURN credentials and mailbox protocol");
+            testTransientCalls(context, room, turnSecret);
+            System.out.println("PASS: relay authentication, pairing, TURN, mailbox and transient calls");
         } finally {
             Files.deleteIfExists(keystore);
             Files.deleteIfExists(directory);
+        }
+    }
+
+    private static void testTransientCalls(SSLContext context, byte[] room, byte[] turnSecret) throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("X25519");
+        KeyPair alice = generator.generateKeyPair();
+        KeyPair bob = generator.generateKeyPair();
+        KeyPair stranger = generator.generateKeyPair();
+        byte[] aliceKey = AutoAuth.encode((XECPublicKey) alice.getPublic());
+        byte[] bobKey = AutoAuth.encode((XECPublicKey) bob.getPublic());
+        byte[] strangerKey = AutoAuth.encode((XECPublicKey) stranger.getPublic());
+        byte[] id = new byte[16];
+        byte[] ciphertext = new byte[127];
+        new SecureRandom().nextBytes(id);
+        new SecureRandom().nextBytes(ciphertext);
+        Thread serverThread;
+        try (SSLServerSocket server = (SSLServerSocket) context.getServerSocketFactory().createServerSocket(0)) {
+            serverThread = new Thread(() -> {
+                try {
+                    new RemusRelay(room, turnSecret, null, true).serve(server);
+                } catch (Exception error) {
+                    if (!server.isClosed()) throw new RuntimeException(error);
+                }
+            });
+            serverThread.start();
+            int port = server.getLocalPort();
+            sendCallAlert(context, port, aliceKey, bobKey, alice, id, ciphertext, 0);
+            try (SSLSocket forged = connectAuto(context, port, "TCAL1", aliceKey, bobKey, stranger)) {
+                if (forged.getInputStream().read() != -1) throw new AssertionError("Forged call identity accepted");
+            }
+            byte[] previousSalt = new byte[32];
+            new SecureRandom().nextBytes(previousSalt);
+            try (SSLSocket listening = connectAuto(context, port, "TCAL1", bobKey, new byte[32], bob)) {
+                java.io.DataOutputStream output = new java.io.DataOutputStream(listening.getOutputStream());
+                output.write(previousSalt);
+                output.writeShort(1);
+                output.write(callToken(bob, aliceKey, aliceKey, bobKey, previousSalt));
+                output.flush();
+                DataInputStream input = new DataInputStream(listening.getInputStream());
+                if (input.readUnsignedByte() != 1) throw new AssertionError("Call listener did not register");
+                sendCallAlert(context, port, strangerKey, bobKey, stranger, id, ciphertext, 0);
+                sendCallAlert(context, port, aliceKey, bobKey, alice, id, ciphertext, 1);
+                if (input.readUnsignedByte() != 1 || !Arrays.equals(input.readNBytes(32), aliceKey)
+                        || !Arrays.equals(input.readNBytes(16), id)
+                        || input.readUnsignedShort() != ciphertext.length
+                        || !Arrays.equals(input.readNBytes(ciphertext.length), ciphertext)) {
+                    throw new AssertionError("Transient call alert was changed");
+                }
+            }
+            sendCallAlert(context, port, aliceKey, bobKey, alice, id, ciphertext, 0);
+            try (SSLSocket listening = connectAuto(context, port, "TCAL1", bobKey, new byte[32], bob)) {
+                byte[] salt = previousSalt.clone();
+                salt[0] ^= 1;
+                java.io.DataOutputStream output = new java.io.DataOutputStream(listening.getOutputStream());
+                output.write(salt);
+                output.writeShort(1);
+                output.write(callToken(bob, aliceKey, aliceKey, bobKey, salt));
+                output.flush();
+                DataInputStream input = new DataInputStream(listening.getInputStream());
+                if (input.readUnsignedByte() != 1) throw new AssertionError("Second listener did not register");
+                try (SSLSocket replay = connectAuto(context, port, "TCAL1", aliceKey, bobKey, alice)) {
+                    DataInputStream response = new DataInputStream(replay.getInputStream());
+                    response.readNBytes(32);
+                    java.io.DataOutputStream request = new java.io.DataOutputStream(replay.getOutputStream());
+                    request.write(callToken(alice, bobKey, aliceKey, bobKey, previousSalt));
+                    request.write(id);
+                    request.writeShort(ciphertext.length);
+                    request.write(ciphertext);
+                    request.flush();
+                    if (response.readUnsignedByte() != 0) throw new AssertionError("Old call token was accepted");
+                }
+                sendCallAlert(context, port, aliceKey, bobKey, alice, id, ciphertext, 1);
+                if (input.readUnsignedByte() != 1) throw new AssertionError("Fresh call token was rejected");
+            }
+        }
+        serverThread.join(5000);
+        if (serverThread.isAlive()) throw new AssertionError("Call alert server did not stop");
+    }
+
+    private static void sendCallAlert(SSLContext context, int port, byte[] sender, byte[] recipient,
+            KeyPair signer, byte[] id, byte[] ciphertext, int expected) throws Exception {
+        try (SSLSocket socket = connectAuto(context, port, "TCAL1", sender, recipient, signer)) {
+            byte[] salt = new DataInputStream(socket.getInputStream()).readNBytes(32);
+            if (salt.length != 32) throw new AssertionError("Missing call alert salt");
+            java.io.DataOutputStream output = new java.io.DataOutputStream(socket.getOutputStream());
+            output.write(callToken(signer, recipient, sender, recipient, salt));
+            output.write(id);
+            output.writeShort(ciphertext.length);
+            output.write(ciphertext);
+            output.flush();
+            if (socket.getInputStream().read() != expected) throw new AssertionError("Call alert routing failed");
+        }
+    }
+
+    private static byte[] callToken(KeyPair identity, byte[] peer, byte[] sender, byte[] recipient, byte[] salt)
+            throws Exception {
+        KeyAgreement agreement = KeyAgreement.getInstance("X25519");
+        agreement.init(identity.getPrivate());
+        agreement.doPhase(KeyFactory.getInstance("X25519").generatePublic(
+            new XECPublicKeySpec(NamedParameterSpec.X25519, AutoAuth.decode(peer))), true);
+        byte[] shared = agreement.generateSecret();
+        try {
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(shared, "HmacSHA256"));
+            mac.update("tabula-remus-transient-call-token-v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            mac.update(salt);
+            mac.update(sender);
+            return mac.doFinal(recipient);
+        } finally {
+            Arrays.fill(shared, (byte) 0);
         }
     }
 

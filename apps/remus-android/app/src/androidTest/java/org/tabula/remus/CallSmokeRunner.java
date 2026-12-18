@@ -34,6 +34,110 @@ public final class CallSmokeRunner extends Instrumentation {
     }
 
     @Override public void onStart() {
+        if ("true".equals(arguments.getString("background_live_call_test"))) {
+            String result = ConnectionUiSmoke.run(this, 12);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("background_incoming_turn_test"))) {
+            String result = TransientCallServiceSmoke.runNavigation(this, arguments.getString("call_relay_host"),
+                Integer.parseInt(arguments.getString("call_relay_port")), arguments.getString("call_relay_certificate"), true);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("background_outgoing_media_test"))
+                || "true".equals(arguments.getString("background_outgoing_turn_test"))
+                || "true".equals(arguments.getString("background_outgoing_timeout_test"))
+                || "true".equals(arguments.getString("background_outgoing_permission_test"))) {
+            int mode = "true".equals(arguments.getString("background_outgoing_turn_test")) ? 4
+                : "true".equals(arguments.getString("background_outgoing_media_test")) ? 1
+                : "true".equals(arguments.getString("background_outgoing_permission_test")) ? 3 : 2;
+            String result = TransientCallServiceSmoke.runCaller(this, arguments.getString("call_relay_host"),
+                Integer.parseInt(arguments.getString("call_relay_port")), arguments.getString("call_relay_certificate"), mode);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("transient_call_recovery_test"))) {
+            String result = TransientCallServiceSmoke.runRecovery(this, arguments.getString("call_relay_host"),
+                Integer.parseInt(arguments.getString("call_relay_port")), arguments.getString("call_relay_certificate"));
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("call_listening_preferences_test"))) {
+            String result = CallListeningServiceSmoke.runPreferences(this);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("transient_call_navigation_test"))) {
+            String result = TransientCallServiceSmoke.runNavigation(this, arguments.getString("call_relay_host"),
+                Integer.parseInt(arguments.getString("call_relay_port")), arguments.getString("call_relay_certificate"));
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("transient_call_offer_test"))) {
+            String result = ConnectionUiSmoke.run(this, 11);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("transient_call_caller_test"))) {
+            String result = TransientCallServiceSmoke.runCaller(this, arguments.getString("call_relay_host"),
+                Integer.parseInt(arguments.getString("call_relay_port")), arguments.getString("call_relay_certificate"));
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("transient_call_service_test"))) {
+            String result = TransientCallServiceSmoke.run(this, arguments.getString("call_relay_host"),
+                Integer.parseInt(arguments.getString("call_relay_port")), arguments.getString("call_relay_certificate"));
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("transient_call_test"))) {
+            String result = TransientCallSmoke.run(getTargetContext(), arguments.getString("call_relay_host"),
+                Integer.parseInt(arguments.getString("call_relay_port")), arguments.getString("call_relay_certificate"));
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("live_delivery_ui_test"))) {
+            String result = ConnectionUiSmoke.run(this, 10);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("live_delivery_retry_test"))) {
+            String result = LiveDeliveryRetrySmoke.run(getTargetContext());
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
+        if ("true".equals(arguments.getString("live_delivery_test"))) {
+            String result = LiveDeliverySmoke.run(getTargetContext());
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
         if ("true".equals(arguments.getString("delivery_pair_identity"))
                 || "true".equals(arguments.getString("delivery_pair_setup"))
                 || "true".equals(arguments.getString("delivery_pair_check"))) {

@@ -3,7 +3,10 @@
 /crates/remus-android/target/
 /apps/remus-android/.gradle/
 /apps/remus-android/app/build/
+/apps/remus-android/build/
+/apps/remus-android/app/google-services.json
 /apps/remus-android/local.properties
+/apps/remus-relay/build/
 
 
 # Added by cargo

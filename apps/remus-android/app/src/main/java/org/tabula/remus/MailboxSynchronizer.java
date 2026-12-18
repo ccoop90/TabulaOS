@@ -16,6 +16,8 @@ import java.util.function.LongSupplier;
 
 final class MailboxSynchronizer {
     static final long RETENTION_MS = 30L * 24 * 60 * 60 * 1000;
+    static final long MESSAGE_RETENTION_MS = 24L * 60 * 60 * 1000;
+    static final long MESSAGE_RETRY_MS = 30L * 60 * 1000;
     private static final long CALL_LIFETIME_MS = 45_000;
     private static final long MAX_CLOCK_SKEW_MS = 30_000;
     private static final int MAX_BATCHES = 16;
@@ -203,7 +205,7 @@ final class MailboxSynchronizer {
         if (failure != null) throw failure;
     }
 
-    private IOException dispatchCallAlerts(Map<String, String> contacts, boolean allowRing)
+    IOException dispatchCallAlerts(Map<String, String> contacts, boolean allowRing)
             throws IOException, GeneralSecurityException {
         IOException failure = null;
         for (String peer : contacts.keySet()) {
@@ -263,17 +265,20 @@ final class MailboxSynchronizer {
         long now = clock.getAsLong();
         if (now < 0) throw new IOException("Invalid device clock");
         for (ConversationStore.Outgoing outgoing : store.pendingOutbox()) {
-            if (outgoing.type == OfflinePayload.CALL_CANCEL || outgoing.type == OfflinePayload.CALL) continue;
+            if (outgoing.type == OfflinePayload.CALL_CANCEL || outgoing.type == OfflinePayload.CALL
+                    || outgoing.type == OfflinePayload.READ) continue;
             if (receiptsOnly && outgoing.type != OfflinePayload.RECEIPT) continue;
             if (!contacts.containsKey(outgoing.recipient)) {
                 failure = addFailure(failure, new IOException("An outgoing message belongs to a removed contact"));
                 continue;
             }
-            if (now >= outgoing.created && now - outgoing.created >= RETENTION_MS) {
+            long retention = outgoing.type == OfflinePayload.MESSAGE ? MESSAGE_RETENTION_MS : RETENTION_MS;
+            if (now >= outgoing.created && now - outgoing.created >= retention) {
                 failure = addFailure(failure, new IOException("An outgoing message has expired"));
                 continue;
             }
             try {
+                if (outgoing.type == OfflinePayload.MESSAGE && !store.claimMessageAttempt(outgoing, now)) continue;
                 gateway.put(ConversationStore.peerBytes(outgoing.recipient), outgoing.id, outgoing.ciphertext);
                 if (outgoing.type == OfflinePayload.RECEIPT) store.submittedReceipt(outgoing.id);
             } catch (IOException error) {
@@ -346,45 +351,66 @@ final class MailboxSynchronizer {
                 return;
             }
             if (payload.type == OfflinePayload.MESSAGE) {
-                byte[] receiptId = new byte[16];
-                random.nextBytes(receiptId);
-                long now = clock.getAsLong();
-                byte[] receipt = OfflinePayload.receipt(receiptId, now, entry.id).encode();
-                byte[] ciphertext;
-                try {
-                    ciphertext = identity.sealOffline(entry.sender, receipt);
-                } catch (IllegalStateException error) {
-                    throw new IOException("Could not encrypt delivery receipt", error);
-                } finally {
-                    Arrays.fill(receipt, (byte) 0);
+                if (messageExpired(payload.created, clock.getAsLong())) {
+                    gateway.acknowledge(entry.sender, entry.id);
+                    return;
                 }
-                store.acceptMessage(peer, entry.id, payload.text, receiptId, now, ciphertext);
+                acceptMessage(identity, store, peer, entry.sender, entry.id, payload.text, clock.getAsLong(), random);
                 gateway.acknowledge(entry.sender, entry.id);
             } else if (payload.type == OfflinePayload.RECEIPT) {
                 boolean inserted = store.acceptReceipt(peer, entry.id, payload.reference);
                 if (inserted) listener.onReceipt(peer);
                 gateway.acknowledge(entry.sender, entry.id);
             } else if (payload.type == OfflinePayload.CALL || payload.type == OfflinePayload.CALL_CANCEL) {
-                long now = clock.getAsLong();
-                if (now < 0 || tooFarInFuture(payload.created, now) || tooFarInFuture(entry.created, now)) {
-                    throw new IOException("Call alert clock is invalid");
-                }
-                long start = Math.min(now, Math.min(payload.created, entry.created));
-                long expires = start > Long.MAX_VALUE - CALL_LIFETIME_MS
-                    ? Long.MAX_VALUE : start + CALL_LIFETIME_MS;
-                boolean cancel = payload.type == OfflinePayload.CALL_CANCEL;
-                store.acceptCall(peer, entry.id, cancel ? payload.reference : entry.id, expires, cancel, now);
+                acceptCallPayload(store, peer, entry, payload, clock.getAsLong());
                 gateway.acknowledge(entry.sender, entry.id);
             } else {
                 throw new IOException("Unsupported mailbox item");
             }
+
         } finally {
             Arrays.fill(plaintext, (byte) 0);
         }
     }
 
+    static void acceptCallPayload(ConversationStore store, String peer, MailboxTransport.Entry entry,
+            OfflinePayload payload, long now) throws IOException, GeneralSecurityException {
+        if (payload.type != OfflinePayload.CALL && payload.type != OfflinePayload.CALL_CANCEL) {
+            throw new IOException("Unsupported call alert");
+        }
+        if (now < 0 || tooFarInFuture(payload.created, now) || tooFarInFuture(entry.created, now)) {
+            throw new IOException("Call alert clock is invalid");
+        }
+        long start = Math.min(now, Math.min(payload.created, entry.created));
+        long expires = start > Long.MAX_VALUE - CALL_LIFETIME_MS
+            ? Long.MAX_VALUE : start + CALL_LIFETIME_MS;
+        boolean cancel = payload.type == OfflinePayload.CALL_CANCEL;
+        store.acceptCall(peer, entry.id, cancel ? payload.reference : entry.id, expires, cancel, now);
+    }
+
+    static void acceptMessage(RemusConnection identity, ConversationStore store, String peer,
+            byte[] sender, byte[] id, String text, long now, SecureRandom random)
+            throws IOException, GeneralSecurityException {
+        byte[] receiptId = new byte[16];
+        random.nextBytes(receiptId);
+        byte[] receipt = OfflinePayload.receipt(receiptId, now, id).encode();
+        byte[] ciphertext;
+        try {
+            ciphertext = identity.sealOffline(sender, receipt);
+        } catch (IllegalStateException error) {
+            throw new IOException("Could not encrypt delivery receipt", error);
+        } finally {
+            Arrays.fill(receipt, (byte) 0);
+        }
+        store.acceptMessage(peer, id, text, receiptId, now, ciphertext);
+    }
+
     private static boolean tooFarInFuture(long time, long now) {
         return time > now && time - now > MAX_CLOCK_SKEW_MS;
+    }
+
+    static boolean messageExpired(long created, long now) {
+        return now >= created && now - created >= MESSAGE_RETENTION_MS;
     }
 
     private static IOException addFailure(IOException failure, IOException next) {

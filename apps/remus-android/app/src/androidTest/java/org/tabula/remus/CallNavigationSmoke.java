@@ -48,13 +48,16 @@ final class CallNavigationSmoke {
             keys.load(null);
             File settings = new File(context.getFilesDir(), "settings.v1");
             File database = context.getDatabasePath("conversations.v1.db");
-            if (settings.exists() || ConversationStoreSmoke.databaseFilesExist(database)
+            if (new File(context.getFilesDir(), "identity.v1").exists()
+                    || keys.containsAlias("org.tabula.remus.identity.v1")
+                    || settings.exists() || ConversationStoreSmoke.databaseFilesExist(database)
                     || keys.containsAlias("org.tabula.remus.settings.v1")
                     || keys.containsAlias("org.tabula.remus.conversations.v1")) {
                 return "Existing app data; refusing to overwrite it";
             }
             setupStarted = true;
-            new AppStore(context).save(new JSONObject().put("contacts", new JSONArray().put(
+            new AppStore(context).save(new JSONObject()
+                .put(CallListeningService.DELIVERY_ENABLED, false).put("contacts", new JSONArray().put(
                 new JSONObject().put("key", peer).put("alias", "Alice"))));
             long now = System.currentTimeMillis();
             try (ConversationStore store = new ConversationStore(context)) {
@@ -80,6 +83,12 @@ final class CallNavigationSmoke {
                     || !waitForText(instrumentation, screen, context.getString(R.string.call_could_not_connect))) {
                 return "Notification did not open the correct call when offline";
             }
+            java.lang.reflect.Field retryAt = MainActivity.class.getDeclaredField("automaticRetryAt");
+            retryAt.setAccessible(true);
+            long retryDelay = retryAt.getLong(screen) - SystemClock.elapsedRealtime();
+            if (retryDelay < 1_790_000L || retryDelay > 1_800_000L) {
+                return "Disconnected contact did not schedule a 30-minute retry";
+            }
             java.lang.reflect.Field pending = MainActivity.class.getDeclaredField("pendingIncomingCall");
             pending.setAccessible(true);
             instrumentation.runOnMainSync(() -> {
@@ -100,15 +109,38 @@ final class CallNavigationSmoke {
                     || pending.get(screen) != null) {
                 return "Call cancellation did not dismiss the pending call";
             }
+            java.lang.reflect.Field callButtonField = MainActivity.class.getDeclaredField("callButton");
+            callButtonField.setAccessible(true);
+            instrumentation.runOnMainSync(() -> {
+                try {
+                    Button callButton = (Button) callButtonField.get(screen);
+                    if (!callButton.isEnabled() || !callButton.performClick()) {
+                        throw new AssertionError("Could not retry the call after disconnecting");
+                    }
+                } catch (IllegalAccessException error) {
+                    throw new AssertionError(error);
+                }
+            });
+            if (!waitForText(instrumentation, screen, context.getString(R.string.call_failed,
+                    context.getString(R.string.relay_network_unavailable)))
+                    || pending.get(screen) != null) {
+                return "Retrying a call while offline did not report the connection failure";
+            }
+            java.lang.reflect.Field pendingContact = MainActivity.class.getDeclaredField("pendingContactCall");
+            pendingContact.setAccessible(true);
+            if (pendingContact.getBoolean(screen)) return "Offline call setup remained pending";
             java.lang.reflect.Field current = MainActivity.class.getDeclaredField("callId");
             java.lang.reflect.Field dialogField = MainActivity.class.getDeclaredField("incomingCallDialog");
             java.lang.reflect.Field connected = MainActivity.class.getDeclaredField("callConnected");
+            java.lang.reflect.Field outgoing = MainActivity.class.getDeclaredField("outgoingCall");
             current.setAccessible(true);
             dialogField.setAccessible(true);
             connected.setAccessible(true);
+            outgoing.setAccessible(true);
             instrumentation.runOnMainSync(() -> {
                 try {
                     current.set(screen, ConversationStore.hex(callId));
+                    outgoing.setBoolean(screen, false);
                     AlertDialog dialog = new AlertDialog.Builder(screen).setMessage("Incoming call").create();
                     dialogField.set(screen, dialog);
                     dialog.show();
@@ -173,15 +205,14 @@ final class CallNavigationSmoke {
             if (!"Waiting for call validation".contentEquals(callStatus.getText())) {
                 return "A stale lookup reopened a cancelled call";
             }
-            String timeoutFailure = checkContactCallTimeout(instrumentation, screen, callStatus);
-            if (timeoutFailure != null) return timeoutFailure;
-            return "PASS: call navigation, cancellation races and contact-call timeout";
+            return "PASS: call navigation, cancellation races and offline call rejection";
         } catch (Exception error) {
             return "Call navigation test failed: " + error;
         } finally {
             if (activity != null) {
                 Activity finished = activity;
                 instrumentation.runOnMainSync(finished::finish);
+                instrumentation.waitForIdleSync();
             }
             try {
                 notifications.cancel(peer, callId);
@@ -190,59 +221,16 @@ final class CallNavigationSmoke {
             }
             manager.deleteNotificationChannel(channel);
             if (setupStarted) {
-                context.deleteFile("settings.v1");
-                context.deleteDatabase("conversations.v1.db");
                 try {
-                    KeyStore keys = KeyStore.getInstance("AndroidKeyStore");
-                    keys.load(null);
-                    keys.deleteEntry("org.tabula.remus.settings.v1");
-                    keys.deleteEntry("org.tabula.remus.conversations.v1");
+                    java.lang.reflect.Field worker = MainActivity.class.getDeclaredField("historyWorker");
+                    worker.setAccessible(true);
+                    ((ExecutorService) worker.get(null)).submit(() -> {}).get(10, TimeUnit.SECONDS);
+                    TransientCallServiceSmoke.cleanup(context);
                 } catch (Exception error) {
                     throw new AssertionError("Could not clean up test keys", error);
                 }
             }
         }
-    }
-
-    private static String checkContactCallTimeout(Instrumentation instrumentation, Activity screen,
-            TextView callStatus) throws Exception {
-        java.lang.reflect.Method wait = MainActivity.class.getDeclaredMethod("waitForContactCall");
-        java.lang.reflect.Field pending = MainActivity.class.getDeclaredField("pendingContactCall");
-        java.lang.reflect.Field hangup = MainActivity.class.getDeclaredField("hangupCall");
-        wait.setAccessible(true);
-        pending.setAccessible(true);
-        hangup.setAccessible(true);
-        Runnable start = () -> {
-            try {
-                wait.invoke(screen);
-            } catch (ReflectiveOperationException error) {
-                throw new AssertionError(error);
-            }
-        };
-        instrumentation.runOnMainSync(start);
-        long firstStarted = SystemClock.uptimeMillis();
-        SystemClock.sleep(3000);
-        instrumentation.runOnMainSync(() -> {
-            try {
-                if (!((Button) hangup.get(screen)).performClick()) {
-                    throw new AssertionError("Could not cancel pending call");
-                }
-                wait.invoke(screen);
-            } catch (ReflectiveOperationException error) {
-                throw new AssertionError(error);
-            }
-        });
-        long secondStarted = SystemClock.uptimeMillis();
-        SystemClock.sleep(Math.max(0, firstStarted + 46_000 - SystemClock.uptimeMillis()));
-        instrumentation.waitForIdleSync();
-        if (!pending.getBoolean(screen)) return "An earlier timeout cancelled a newer call";
-        SystemClock.sleep(Math.max(0, secondStarted + 46_000 - SystemClock.uptimeMillis()));
-        instrumentation.waitForIdleSync();
-        if (pending.getBoolean(screen)
-                || !screen.getString(R.string.call_timeout).contentEquals(callStatus.getText())) {
-            return "Waiting for a contact did not time out";
-        }
-        return null;
     }
 
     private static void sendEnded(Context context, String peer, byte[] id) throws Exception {

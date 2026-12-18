@@ -115,14 +115,20 @@ cd apps/remus-android
 ./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 ```
 
-Experimental background messages can be explicitly enabled in Settings for
-testing. They use the configured server setup's relay, or the default relay if
+Experimental background messages are enabled by default and can be disabled in
+Settings; an existing explicit choice to disable them is preserved. Android 13+
+asks for notification permission. They use the configured server setup's relay, or the default relay if
 no setup is saved; the mailbox has not been deployed on the default relay.
-Both contacts must enable the feature and register with the same
-mailbox-enabled relay before delivery can work. When no live connection exists,
-messages are queued locally and show awaiting, delivered, expired, or
-unavailable status; a delivered status requires a recipient receipt. Connected
-messages continue to use the live protocol. The envelope does not provide recipient
+With the same updated app on both phones, messages are saved locally and retried
+at most every 30 minutes for 24 hours over an established live connection.
+Delivery requires a recipient receipt;
+read means the recipient opened the conversation. Lost receipts are retried and
+duplicate messages are suppressed. Both apps must connect; this does not wake
+an offline phone. Older versions can display a compatibility notice and still
+use unconfirmed live messages. An optional mailbox-enabled relay can also
+deliver queued messages while the recipient is offline, but the default relay
+does not provide this. Messages can show awaiting, delivered, read, expired, or
+unavailable status. The envelope does not provide recipient
 forward secrecy, and the protocol has not been independently security reviewed.
 Do not use it for sensitive communications or production use.
 
@@ -145,7 +151,9 @@ contact identities, not private encryption keys or server credentials; the app
 does not display the identity values. A code can still be decoded, and a
 remotely shared code does not prove who owns the identity. Tap
 the other person's contact on both phones within two minutes to connect through
-the relay; the initiator and listener roles are selected automatically. Touch
+the relay; the initiator and listener roles are selected automatically. If that
+connection fails, the open app retries the selected contact after 30 minutes;
+tapping the contact reconnects sooner. Touch
 and hold a contact to edit or delete it. Each app supports one active
 conversation at a time.
 
@@ -154,15 +162,21 @@ codes private and do not share screenshots of them.
 
 Send a message in each direction, then select **Call** beside the contact on one
 phone and **Accept call** on the other. If the contact is not connected yet,
-the call waits up to 45 seconds for them and can be cancelled. Grant microphone
+the call waits up to 45 seconds for them and can be cancelled. Its connection
+setup and invitation retries run in the call foreground service, so the caller
+can leave Remus or recreate the screen while waiting. The Call button
+in the Calls tab can also retry a disconnected contact. Grant microphone
 permission and notification permission when requested, and check audio in both
 directions, mute, speaker routing, decline and hang-up. Once a call is established, its
 foreground-service notification remains visible while the app is backgrounded;
 tap it to return or use its hang-up action. Calls require enabled notifications
-and end if those notifications are blocked. Background ringing is not supported,
-so both apps must be open to receive and accept a call. Active VPNs are not
-supported, and sessions do not automatically switch networks; select the contact
-again after switching. The previous direct local-Wi-Fi controls remain under
+and end if those notifications are blocked. Incoming calls on an existing live
+connection can notify a background recipient; tap the notification to open and
+accept the matching call. Receiving a call without a live connection requires
+the experimental transient listener and a relay supporting it (see below).
+Active VPNs are not supported, and sessions do not automatically switch networks.
+Switching Wi-Fi and cellular can leave a stale connection: testing required
+restarting Remus and reselecting the contact to reconnect. The previous direct local-Wi-Fi controls remain under
 **Settings → Advanced settings**.
 
 Each installation now saves its identity encrypted with an Android Keystore
@@ -179,19 +193,32 @@ app data or uninstalling the app loses the saved history. The local database
 still reveals pseudonymous contact hashes and message ordering. Messages are
 saved after transmission, so an interruption or storage error can prevent a
 message from being saved. Message history from older versions cannot be
-recovered. Outside an active call, closing or recreating the screen, including
-on rotation, still closes the live connection; experimental background messages
-use a separate opt-in queue.
+recovered. Outside a pending or active service-owned call, closing or recreating
+the screen, including on rotation, still closes the live connection; background messages use a
+separate experimental queue.
 Contact names and
 public keys and relay settings are saved in an Android Keystore-encrypted file;
 there is no backup or recovery if the app is uninstalled or its data is cleared.
 Two-way messaging over Wi-Fi has been verified by the user on two phones.
-WebRTC call negotiation and active-call backgrounding have been tested in an
-emulator, but two-phone calling, audible audio, screen lock, physical QR scanning,
-actual mobile networks and Wi-Fi without internet remain unverified. Calls can
+WebRTC call negotiation, pending-call backgrounding, notification answer and
+hang-up, and TLS signaling with TURN-only media have been tested in an
+emulator. Two physical Android phones have also passed instrumented encrypted
+test-message exchange and TURN call connectivity on Wi-Fi and between cellular
+and Wi-Fi. Normal saved-contact UI testing on physical Android 14 and 16 phones
+also passed messaging, delivered/read receipts, offline queue persistence and
+delivery after reconnect, calls in both directions, actual incoming-notification
+taps and answers, decline, cancellation, and hang-up. The user confirmed clear
+two-way voice audio. Mute and speaker controls, screen-off call survival,
+content-free message notifications, and physical contact-code scanning were
+also exercised. Exact 30-minute retry and storage expiry/paging checks passed
+isolated instrumentation with controlled test data; no real-time 24-hour wait
+was performed. Incoming notifications on an existing live connection work, but
+calls to a recipient whose activity has exited still cannot alert them through
+the current public relay. Secure-keyguard behavior and Wi-Fi without internet
+remain unverified. Calls can
 still end if connectivity is lost, the app is force-stopped, its process is
-killed, or its screen is destroyed while the call service is starting. There is
-no background ringing or emergency
+killed, or Android refuses to start the call service before the screen leaves
+the foreground. Calls do not restart after process death. There is no emergency
 calling. Circle/social, Tor, Bluetooth, Wi-Fi Direct and TabulaOS
 interoperability are not implemented. This prototype does not replace the
 phone, messaging or contacts apps.
@@ -199,11 +226,22 @@ phone, messaging or contacts apps.
 Future Android and integrated TabulaOS clients must share the same messaging
 and relay protocols. Notifications are platform-specific wake-up mechanisms:
 Firebase may be used on supported Android devices, while TabulaOS must not
-depend on Google services. The opt-in listener uses a persistent notification
+depend on Google services. The listener uses a persistent notification
 and polls without Google services; its private message notifications open the
 saved conversation without showing message content, unless a different
-contact's call is active. Firebase wake-up delivery and background outgoing
-call invitations are not implemented. Two isolated emulators have exchanged a
+contact's call is active. Experimental transient call alerts can notify an
+online listener without storing messages at the relay. When background messages
+are disabled, a separate setting can keep call listening enabled; existing
+background-message opt-outs remain off unless that setting is enabled. The
+caller can leave Remus after granting microphone and notification permission
+and starting the call; the persistent call notification provides cancellation.
+Permission prompts must be completed while the app is visible. The default
+relay does not yet support these alerts, and Firebase wake-up delivery is not
+implemented. The relay sees calling
+identities and connection metadata, but receives per-registration contact
+authorization tokens rather than the contact list. The call-alert protocol
+and its operational limits have not been independently reviewed; do not enable
+it on a public relay yet. Two isolated emulators have exchanged a
 test-queued message and receipt through the background services and a local
 TLS relay, but this has not been tested on physical devices or the public
 relay. Android can stop the listener, especially after force-stop or reboot;
@@ -233,7 +271,9 @@ the limits are 8 MiB per direction per session and 2 GiB per day, with at most
 not a billing guarantee or comprehensive abuse prevention. TURN credentials are
 renewed before each call and expire after 24 hours.
 The deployed relay has no individual credential revocation, offline delivery or
-automatic discovery. The optional mailbox is experimental and not deployed.
+automatic discovery. The optional mailbox and transient call alerts are
+experimental and not deployed. For isolated tests only, set
+`REMUS_TRANSIENT_CALL_ALERTS=1` on the relay to enable call-alert routing.
 Legacy room-code connections remain available for older clients and require
 separately protected shared credentials.
 

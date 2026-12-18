@@ -29,6 +29,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 final class ConnectionUiSmoke {
+    private static final String DELIVERY_DB = "connection-live-delivery.db";
+    private static final String DELIVERY_ALIAS = "org.tabula.remus.connection-live-delivery";
     static String run(Instrumentation instrumentation) {
         return run(instrumentation, 0);
     }
@@ -53,7 +55,9 @@ final class ConnectionUiSmoke {
                     || ConversationStoreSmoke.databaseFilesExist(context.getDatabasePath("conversations.v1.db"))
                     || keys.containsAlias("org.tabula.remus.identity.v1")
                     || keys.containsAlias("org.tabula.remus.settings.v1")
-                    || keys.containsAlias("org.tabula.remus.conversations.v1")) {
+                    || keys.containsAlias("org.tabula.remus.conversations.v1")
+                    || (mode == 10 && (ConversationStoreSmoke.databaseFilesExist(context.getDatabasePath(DELIVERY_DB))
+                        || keys.containsAlias(DELIVERY_ALIAS)))) {
                 return "Existing app data; refusing to overwrite it";
             }
             ConnectivityManager manager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -81,11 +85,15 @@ final class ConnectionUiSmoke {
             setupStarted = true;
             CountDownLatch connected = new CountDownLatch(1);
             LinkedBlockingQueue<String> messages = new LinkedBlockingQueue<>();
+            LinkedBlockingQueue<String> deliveryNotices = new LinkedBlockingQueue<>();
             LinkedBlockingQueue<CallSignal> signals = new LinkedBlockingQueue<>();
             AtomicReference<String> failure = new AtomicReference<>();
             peer = new RemusConnection(new RemusConnection.Listener() {
                 @Override public void onConnected() { connected.countDown(); }
-                @Override public void onMessage(String text) { messages.add(text); }
+                @Override public void onMessage(String text) {
+                    if (LiveDelivery.isDeliveryNotice(text)) deliveryNotices.add(text);
+                    else messages.add(text);
+                }
                 @Override public void onCallSignal(CallSignal signal) { signals.add(signal); }
                 @Override public void onError(String error) { failure.compareAndSet(null, error); }
                 @Override public void onClosed() {}
@@ -120,6 +128,11 @@ final class ConnectionUiSmoke {
             });
             RemusConnection active = (RemusConnection) connectionField.get(screen);
             byte[] ownKey = active.publicKey();
+            String invitedId = "102030405060708090a0b0c0d0e0f000";
+            if (mode == 10) {
+                remote.enableLiveDelivery(context, ownKey,
+                    () -> new ConversationStore(context, DELIVERY_DB, DELIVERY_ALIAS));
+            }
             Inet4Address target = address;
             peerThread = new Thread(() -> {
                 try {
@@ -145,6 +158,9 @@ final class ConnectionUiSmoke {
             if (!connected.await(15, TimeUnit.SECONDS) || failure.get() != null) {
                 return "Activity connection failed: " + failure.get();
             }
+            if (mode != 10 && deliveryNotices.poll(5, TimeUnit.SECONDS) == null) {
+                return "Legacy peer did not receive the compatibility notice";
+            }
             ExecutorService worker = (ExecutorService) workerField.get(screen);
             worker.submit(() -> {}).get(5, TimeUnit.SECONDS);
             remote.send("Message from peer");
@@ -167,6 +183,10 @@ final class ConnectionUiSmoke {
                 return "Peer did not receive the activity's message";
             }
             if (mode == 0) {
+                long negotiationDeadline = android.os.SystemClock.uptimeMillis() + 5000;
+                while (active.deliveryNegotiating()
+                        && android.os.SystemClock.uptimeMillis() < negotiationDeadline) Thread.sleep(50);
+                if (active.deliveryNegotiating()) return "Legacy peer compatibility check did not finish";
                 java.lang.reflect.Field dataField = MainActivity.class.getDeclaredField("appData");
                 java.lang.reflect.Field messageField = MainActivity.class.getDeclaredField("message");
                 java.lang.reflect.Field sendField = MainActivity.class.getDeclaredField("send");
@@ -196,8 +216,59 @@ final class ConnectionUiSmoke {
                     if (!store.pendingOutbox().isEmpty()) return "Live message was also queued for delivery";
                 }
             }
+            if (mode == 10) {
+                long negotiationDeadline = android.os.SystemClock.uptimeMillis() + 10_000;
+                while (!active.supportsLiveDelivery()
+                        && android.os.SystemClock.uptimeMillis() < negotiationDeadline) Thread.sleep(50);
+                if (!active.supportsLiveDelivery()) return "Updated peers did not negotiate live delivery";
+                java.lang.reflect.Field dataField = MainActivity.class.getDeclaredField("appData");
+                java.lang.reflect.Field messageField = MainActivity.class.getDeclaredField("message");
+                java.lang.reflect.Field sendField = MainActivity.class.getDeclaredField("send");
+                java.lang.reflect.Method updateSend = MainActivity.class.getDeclaredMethod("updateSendEnabled");
+                dataField.setAccessible(true);
+                messageField.setAccessible(true);
+                sendField.setAccessible(true);
+                updateSend.setAccessible(true);
+                instrumentation.runOnMainSync(() -> {
+                    try {
+                        org.json.JSONObject data = (org.json.JSONObject) dataField.get(screen);
+                        data.put("contacts", new org.json.JSONArray().put(new org.json.JSONObject()
+                            .put("key", ConversationStore.hex(remote.publicKey())).put("alias", "Test peer")));
+                        updateSend.invoke(screen);
+                        ((EditText) messageField.get(screen)).setText("reliable live message");
+                        android.widget.Button button = (android.widget.Button) sendField.get(screen);
+                        if (!button.isEnabled() || !button.performClick()) {
+                            throw new AssertionError("Could not send to updated peer");
+                        }
+                    } catch (ReflectiveOperationException | org.json.JSONException error) {
+                        throw new AssertionError(error);
+                    }
+                });
+                String senderPeer = ConversationStore.hex(ownKey);
+                String receiverPeer = ConversationStore.hex(remote.publicKey());
+                long deliveryDeadline = android.os.SystemClock.uptimeMillis() + 20_000;
+                boolean queuedRead = false;
+                while (android.os.SystemClock.uptimeMillis() < deliveryDeadline) {
+                    try (ConversationStore sent = new ConversationStore(context);
+                            ConversationStore received = new ConversationStore(context, DELIVERY_DB, DELIVERY_ALIAS)) {
+                        ConversationStore.Entry outgoing = sent.latest(receiverPeer);
+                        ConversationStore.Entry incomingMessage = received.latest(senderPeer);
+                        if (!queuedRead && outgoing != null
+                                && outgoing.delivery == ConversationStore.Entry.DELIVERED
+                                && incomingMessage != null && incomingMessage.text.equals("reliable live message")) {
+                            received.queueReadReceipts(senderPeer, received.load(senderPeer, Long.MAX_VALUE).entries,
+                                remote, System.currentTimeMillis());
+                            queuedRead = true;
+                        } else if (queuedRead && outgoing != null && outgoing.delivery == ConversationStore.Entry.READ) {
+                            return "PASS: updated peers deliver and acknowledge live messages";
+                        }
+                    }
+                    Thread.sleep(50);
+                }
+                return "Updated live message or its receipts timed out";
+            }
             if (mode != 0) {
-                boolean incoming = mode == 6 || mode == 9;
+                boolean incoming = mode == 6 || mode == 9 || mode == 12;
                 java.lang.reflect.Method request = MainActivity.class.getDeclaredMethod("requestCall");
                 java.lang.reflect.Field serviceField = MainActivity.class.getDeclaredField("activeCallService");
                 request.setAccessible(true);
@@ -215,12 +286,17 @@ final class ConnectionUiSmoke {
                 if (!incoming) {
                     instrumentation.runOnMainSync(() -> {
                         try {
-                            request.invoke(screen);
+                            if (mode == 11) {
+                                java.lang.reflect.Method invited =
+                                    MainActivity.class.getDeclaredMethod("requestCall", String.class);
+                                invited.setAccessible(true);
+                                invited.invoke(screen, invitedId);
+                            } else request.invoke(screen);
                         } catch (ReflectiveOperationException error) {
                             throw new AssertionError(error);
                         }
                     });
-                } else if (mode == 9) {
+                } else if (mode == 9 || mode == 12) {
                     java.lang.reflect.Field dataField = MainActivity.class.getDeclaredField("appData");
                     dataField.setAccessible(true);
                     instrumentation.runOnMainSync(() -> {
@@ -229,7 +305,9 @@ final class ConnectionUiSmoke {
                             data.put("contacts", new org.json.JSONArray().put(new org.json.JSONObject()
                                 .put("key", ConversationStore.hex(remote.publicKey())).put("alias", "Test peer")));
                             data.put(CallListeningService.DELIVERY_ENABLED, true);
-                        } catch (IllegalAccessException | org.json.JSONException error) {
+                            if (mode == 12) new AppStore(context).save(data);
+                        } catch (IllegalAccessException | org.json.JSONException | IOException
+                                | java.security.GeneralSecurityException error) {
                             throw new AssertionError(error);
                         }
                     });
@@ -255,7 +333,25 @@ final class ConnectionUiSmoke {
                 CallSignal offer = incoming ? new CallSignal(CallSignal.newId(), "offer", "pending")
                     : signals.poll(30, TimeUnit.SECONDS);
                 if (offer == null || !offer.type.equals("offer")) return "Call offer was not sent";
+                if (mode == 11 && !invitedId.equals(offer.id)) return "Live offer changed the invitation ID";
                 CountDownLatch mediaConnected = new CountDownLatch(1);
+                AtomicReference<CallSignal> liveOffer = new AtomicReference<>();
+                if (mode == 12) {
+                    context.startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    java.lang.reflect.Field resumed = MainActivity.class.getDeclaredField("resumed");
+                    resumed.setAccessible(true);
+                    long backgroundDeadline = android.os.SystemClock.elapsedRealtime() + 5000;
+                    boolean[] foreground = {true};
+                    while (foreground[0] && android.os.SystemClock.elapsedRealtime() < backgroundDeadline) {
+                        instrumentation.runOnMainSync(() -> {
+                            try { foreground[0] = resumed.getBoolean(screen); }
+                            catch (IllegalAccessException error) { throw new AssertionError(error); }
+                        });
+                        if (foreground[0]) Thread.sleep(50);
+                    }
+                    if (foreground[0]) return "Test activity did not enter the background";
+                }
                 instrumentation.runOnMainSync(() -> {
                     try {
                         if (incoming) {
@@ -268,7 +364,9 @@ final class ConnectionUiSmoke {
                                 @Override public void onDescription(String type, String sdp) {
                                     new Thread(() -> {
                                         try {
-                                            remote.sendCallSignal(new CallSignal(offer.id, type, sdp));
+                                            CallSignal description = new CallSignal(offer.id, type, sdp);
+                                            if (type.equals("offer")) liveOffer.set(description);
+                                            remote.sendCallSignal(description);
                                         } catch (IOException error) {
                                             failure.set(error.toString());
                                             mediaConnected.countDown();
@@ -290,6 +388,19 @@ final class ConnectionUiSmoke {
                     }
                 });
                 if (incoming) {
+                    if (mode == 12) {
+                        long offerDeadline = android.os.SystemClock.elapsedRealtime() + 20_000;
+                        while (liveOffer.get() == null && failure.get() == null
+                                && android.os.SystemClock.elapsedRealtime() < offerDeadline) Thread.sleep(50);
+                        if (liveOffer.get() == null) return "Test peer did not create its live offer: " + failure.get();
+                        java.util.List<android.service.notification.StatusBarNotification> shown =
+                            CallNotificationSmoke.waitForCount(notifications, "remus-incoming-calls", 1);
+                        if (shown.size() != 1) return "Background live offer did not show a notification";
+                        shown.get(0).getNotification().contentIntent.send();
+                        instrumentation.waitForIdleSync();
+                        Thread.sleep(500);
+                        remote.sendCallSignal(liveOffer.get());
+                    }
                     java.lang.reflect.Field dialogField = MainActivity.class.getDeclaredField("incomingCallDialog");
                     dialogField.setAccessible(true);
                     long dialogDeadline = android.os.SystemClock.uptimeMillis() + 30_000;
@@ -314,7 +425,7 @@ final class ConnectionUiSmoke {
                     if (answer == null || !answer.type.equals("answer") || !offer.id.equals(answer.id)) {
                         return "Incoming call answer was not sent";
                     }
-                    if (mode == 9) {
+                    if (mode == 9 || mode == 12) {
                         byte[] callId = new byte[16];
                         for (int i = 0; i < callId.length; i++) {
                             callId[i] = (byte) Integer.parseInt(offer.id.substring(i * 2, i * 2 + 2), 16);
@@ -638,6 +749,10 @@ final class ConnectionUiSmoke {
             }
             if (setupStarted) {
                 try {
+                    if (mode == 12) {
+                        ((NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE))
+                            .deleteNotificationChannel("remus-incoming-calls");
+                    }
                     if (testChannelCreated) {
                         ((NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE))
                             .deleteNotificationChannel("remus-active-call");
@@ -660,6 +775,10 @@ final class ConnectionUiSmoke {
                     keys.deleteEntry("org.tabula.remus.identity.v1");
                     keys.deleteEntry("org.tabula.remus.settings.v1");
                     keys.deleteEntry("org.tabula.remus.conversations.v1");
+                    if (mode == 10) {
+                        context.deleteDatabase(DELIVERY_DB);
+                        keys.deleteEntry(DELIVERY_ALIAS);
+                    }
                 } catch (Exception error) {
                     throw new AssertionError("Could not clean up connection test data", error);
                 }

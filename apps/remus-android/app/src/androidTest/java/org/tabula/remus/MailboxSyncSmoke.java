@@ -181,7 +181,9 @@ final class MailboxSyncSmoke {
                     if (!bobClient.fetch(null).isEmpty() || aliceStore.pendingOutbox().size() != 1) {
                         return "Call-only sync submitted an outgoing message";
                     }
+                    offset.addAndGet(MailboxSynchronizer.MESSAGE_RETRY_MS);
                     aliceSync.sync(aliceContacts);
+                    offset.addAndGet(-MailboxSynchronizer.MESSAGE_RETRY_MS);
                     if (bobClient.fetch(null).size() != 1 || aliceStore.pendingOutbox().size() != 1) {
                         return "Message was not durably queued for the offline recipient";
                     }

@@ -35,6 +35,14 @@ final class IdentityStore {
     }
 
     byte[] loadOrCreate() throws IOException, GeneralSecurityException {
+        return load(true);
+    }
+
+    byte[] loadExisting() throws IOException, GeneralSecurityException {
+        return load(false);
+    }
+
+    private byte[] load(boolean create) throws IOException, GeneralSecurityException {
         KeyStore keystore = KeyStore.getInstance("AndroidKeyStore");
         keystore.load(null);
         boolean hasWrappingKey = keystore.containsAlias(ALIAS);
@@ -61,6 +69,7 @@ final class IdentityStore {
             return privateKey;
         }
 
+        if (!create) throw new IOException("Device identity is unavailable.");
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         generator.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)

@@ -16,6 +16,7 @@ final class OfflinePayload {
     static final int CALL = 2;
     static final int RECEIPT = 3;
     static final int CALL_CANCEL = 4;
+    static final int READ = 5;
     private static final int MAGIC = 0x524d5131;
     private static final int MAX_TEXT = 4096;
     private static final int HEADER = 31;
@@ -60,8 +61,14 @@ final class OfflinePayload {
         return new OfflinePayload(CALL_CANCEL, id, created, "", reference);
     }
 
+    static OfflinePayload read(byte[] id, long created, byte[] reference) throws IOException {
+        validate(id, created);
+        validate(reference, 0);
+        return new OfflinePayload(READ, id, created, "", reference);
+    }
+
     byte[] encode() throws IOException {
-        byte[] bytes = type == RECEIPT || type == CALL_CANCEL ? reference : encodeText(text);
+        byte[] bytes = type == RECEIPT || type == CALL_CANCEL || type == READ ? reference : encodeText(text);
         ByteArrayOutputStream buffer = new ByteArrayOutputStream(HEADER + bytes.length);
         DataOutputStream output = new DataOutputStream(buffer);
         output.writeInt(MAGIC);
@@ -92,6 +99,7 @@ final class OfflinePayload {
         input.readFully(bytes);
         if (type == RECEIPT && length == 16) return receipt(id, created, bytes);
         if (type == CALL_CANCEL && length == 16) return cancelCall(id, created, bytes);
+        if (type == READ && length == 16) return read(id, created, bytes);
         String text = decodeText(bytes);
         if (type == MESSAGE) return message(id, created, text);
         if (type == CALL && length == 0) return call(id, created);

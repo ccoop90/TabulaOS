@@ -13,9 +13,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -26,16 +30,20 @@ public final class RemusRelay {
     private static final byte[] AUTO_MAGIC = "TRLY3".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] TURN_MAGIC = "TAUT1".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] MAILBOX_MAGIC = "TMBX1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] CALL_ALERT_MAGIC = "TCAL1".getBytes(StandardCharsets.US_ASCII);
     private static final int CAPACITY = 64;
     private static final int PER_ADDRESS = 8;
     private static final long AUTO_SESSION_BYTES = 8L * 1024 * 1024;
     private static final long AUTO_DAILY_BYTES = 2L * 1024 * 1024 * 1024;
+    private static final SecureRandom RANDOM = new SecureRandom();
     private final Semaphore slots = new Semaphore(CAPACITY);
     private final Map<String, Waiting> waiting = new HashMap<>();
+    private final Map<String, CallWaiter> callWaiters = new HashMap<>();
     private final Map<InetAddress, Integer> addresses = new HashMap<>();
     private final byte[] allowedRoom;
     private final byte[] turnSecret;
     private final MailboxStore mailbox;
+    private final boolean transientCalls;
     private long trafficDay = -1;
     private long dailyTraffic;
 
@@ -48,9 +56,14 @@ public final class RemusRelay {
     }
 
     RemusRelay(byte[] allowedRoom, byte[] turnSecret, MailboxStore mailbox) {
+        this(allowedRoom, turnSecret, mailbox, false);
+    }
+
+    RemusRelay(byte[] allowedRoom, byte[] turnSecret, MailboxStore mailbox, boolean transientCalls) {
         this.allowedRoom = allowedRoom.clone();
         this.turnSecret = turnSecret == null ? null : turnSecret.clone();
         this.mailbox = mailbox;
+        this.transientCalls = transientCalls;
     }
 
     private static final class Waiting {
@@ -62,6 +75,29 @@ public final class RemusRelay {
         Waiting(int role, byte[] autoIdentity) {
             this.role = role;
             this.autoIdentity = autoIdentity;
+        }
+    }
+
+    private static final class CallAlert {
+        final byte[] sender;
+        final byte[] id;
+        final byte[] ciphertext;
+
+        CallAlert(byte[] sender, byte[] id, byte[] ciphertext) {
+            this.sender = sender;
+            this.id = id;
+            this.ciphertext = ciphertext;
+        }
+    }
+
+    private static final class CallWaiter {
+        final byte[] salt;
+        final Set<String> tokens;
+        final ArrayBlockingQueue<CallAlert> alerts = new ArrayBlockingQueue<>(1);
+
+        CallWaiter(byte[] salt, Set<String> tokens) {
+            this.salt = salt;
+            this.tokens = tokens;
         }
     }
 
@@ -91,7 +127,8 @@ public final class RemusRelay {
             server.bind(new InetSocketAddress(args[0], port));
             System.out.println("Remus relay listening on port " + port);
             new RemusRelay(java.util.HexFormat.of().parseHex(room),
-                autoSecret == null ? null : autoSecret.getBytes(StandardCharsets.US_ASCII), mailbox).serve(server);
+                autoSecret == null ? null : autoSecret.getBytes(StandardCharsets.US_ASCII), mailbox,
+                "1".equals(System.getenv("REMUS_TRANSIENT_CALL_ALERTS"))).serve(server);
         }
     }
 
@@ -138,11 +175,15 @@ public final class RemusRelay {
             boolean automatic = Arrays.equals(magic, AUTO_MAGIC);
             boolean turnOnly = Arrays.equals(magic, TURN_MAGIC);
             boolean mailboxRequest = Arrays.equals(magic, MAILBOX_MAGIC);
+            boolean callAlertRequest = Arrays.equals(magic, CALL_ALERT_MAGIC);
             byte[] identity = null;
             String roomKey;
             int role;
-            if (automatic || turnOnly || mailboxRequest) {
-                if (!mailboxRequest && turnSecret == null) throw new IOException("Automatic enrollment is unavailable");
+            if (automatic || turnOnly || mailboxRequest || callAlertRequest) {
+                if (callAlertRequest && !transientCalls) throw new IOException("Call alerts are unavailable");
+                if (!mailboxRequest && !callAlertRequest && turnSecret == null) {
+                    throw new IOException("Automatic enrollment is unavailable");
+                }
                 if (mailboxRequest && mailbox == null) throw new IOException("Mailbox is unavailable");
                 identity = new byte[32];
                 byte[] target = new byte[32];
@@ -152,7 +193,7 @@ public final class RemusRelay {
                 if (automatic) {
                     AutoAuth.decode(target);
                     if (Arrays.equals(identity, target)) throw new IOException("Invalid identity pair");
-                } else if (mailboxRequest && !Arrays.equals(target, new byte[32])) {
+                } else if ((mailboxRequest || callAlertRequest) && !Arrays.equals(target, new byte[32])) {
                     AutoAuth.decode(target);
                     if (Arrays.equals(identity, target)) throw new IOException("Invalid identity pair");
                 } else if (!Arrays.equals(target, new byte[32])) {
@@ -170,10 +211,15 @@ public final class RemusRelay {
                     handleMailbox(socket, input, identity, target);
                     return;
                 }
+                if (callAlertRequest) {
+                    handleCallAlert(socket, input, identity, target);
+                    return;
+                }
                 if (turnOnly) {
                     writeTurn(socket, identity);
                     return;
                 }
+
                 role = Arrays.compareUnsigned(identity, target) < 0 ? 0 : 1;
                 byte[] first = role == 0 ? identity : target;
                 byte[] second = role == 0 ? target : identity;
@@ -247,6 +293,83 @@ public final class RemusRelay {
                     releaseAddress(peer);
                 }
             }
+        }
+    }
+
+    private void handleCallAlert(SSLSocket socket, DataInputStream input, byte[] identity, byte[] target)
+            throws IOException, InterruptedException {
+        DataOutputStream output = new DataOutputStream(socket.getOutputStream());
+        String identityKey = java.util.HexFormat.of().formatHex(identity);
+        if (Arrays.equals(target, new byte[32])) {
+            byte[] salt = new byte[32];
+            input.readFully(salt);
+            int count = input.readUnsignedShort();
+            if (count > 256) throw new IOException("Too many call alert contacts");
+            Set<String> tokens = new HashSet<>();
+            for (int i = 0; i < count; i++) {
+                byte[] token = new byte[32];
+                input.readFully(token);
+                if (!tokens.add(java.util.HexFormat.of().formatHex(token)))
+                    throw new IOException("Duplicate call alert token");
+            }
+            CallWaiter waiter = new CallWaiter(salt, tokens);
+            synchronized (callWaiters) {
+                if (callWaiters.size() >= CAPACITY / 2) throw new IOException("Call listener capacity reached");
+                if (callWaiters.putIfAbsent(identityKey, waiter) != null) {
+                    throw new IOException("Call listener already registered");
+                }
+            }
+            try {
+                output.writeByte(1);
+                output.flush();
+                CallAlert alert = waiter.alerts.poll(25, TimeUnit.SECONDS);
+                if (alert == null) {
+                    output.writeByte(0);
+                } else {
+                    output.writeByte(1);
+                    output.write(alert.sender);
+                    output.write(alert.id);
+                    output.writeShort(alert.ciphertext.length);
+                    output.write(alert.ciphertext);
+                }
+                output.flush();
+            } finally {
+                synchronized (callWaiters) {
+                    callWaiters.remove(identityKey, waiter);
+                }
+            }
+        } else {
+            String targetKey = java.util.HexFormat.of().formatHex(target);
+            CallWaiter candidate;
+            byte[] salt = new byte[32];
+            synchronized (callWaiters) {
+                candidate = callWaiters.get(targetKey);
+                if (candidate == null) RANDOM.nextBytes(salt);
+                else System.arraycopy(candidate.salt, 0, salt, 0, salt.length);
+            }
+            output.write(salt);
+            output.flush();
+            byte[] token = new byte[32];
+            input.readFully(token);
+            byte[] id = new byte[16];
+            input.readFully(id);
+            int length = input.readUnsignedShort();
+            if (length < 96 || length > 512) throw new IOException("Invalid call alert length");
+            byte[] ciphertext = new byte[length];
+            input.readFully(ciphertext);
+            if (!reserveTraffic(length + 128)) throw new IOException("Call alert traffic limit reached");
+            boolean accepted = false;
+            synchronized (callWaiters) {
+                CallWaiter waiter = callWaiters.get(targetKey);
+                if (waiter != null && waiter == candidate
+                        && waiter.tokens.contains(java.util.HexFormat.of().formatHex(token))
+                        && waiter.alerts.offer(new CallAlert(identity, id, ciphertext))) {
+                    callWaiters.remove(targetKey, waiter);
+                    accepted = true;
+                }
+            }
+            output.writeByte(accepted ? 1 : 0);
+            output.flush();
         }
     }
 

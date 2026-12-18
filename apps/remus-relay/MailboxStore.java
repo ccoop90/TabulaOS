@@ -25,7 +25,7 @@ import java.util.function.LongSupplier;
 
 /** Durable opaque mailbox records. The caller must authenticate identities. */
 final class MailboxStore implements AutoCloseable {
-    static final long RETENTION_MS = 30L * 24 * 60 * 60 * 1000;
+    static final long RETENTION_MS = 24L * 60 * 60 * 1000;
     static final int MAX_CIPHERTEXT = 16_384 + 96;
     static final int MIN_CIPHERTEXT = 96;
     private static final int MAX_RECORDS = 20_000;

@@ -26,6 +26,15 @@ final class CallSignal {
         return UUID.randomUUID().toString().replace("-", "");
     }
 
+    static byte[] idBytes(String id) throws IOException {
+        if (id == null || !id.matches("[0-9a-f]{32}")) throw new IOException("Invalid call ID.");
+        byte[] bytes = new byte[16];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) Integer.parseInt(id.substring(i * 2, i * 2 + 2), 16);
+        }
+        return bytes;
+    }
+
     String encode() {
         return PREFIX + id + ":" + type + ":" + payload;
     }

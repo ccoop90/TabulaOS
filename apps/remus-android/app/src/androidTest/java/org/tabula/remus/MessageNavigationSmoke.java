@@ -81,6 +81,14 @@ final class MessageNavigationSmoke {
                 return "Cold-start message notification did not open the saved conversation: "
                     + ((TextView) field.get(screen)).getText();
             }
+            ConversationStore.HISTORY_WORKER.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            try (ConversationStore store = new ConversationStore(context)) {
+                boolean aliceRead = store.pendingOutbox().stream().anyMatch(
+                    item -> item.type == OfflinePayload.READ && item.recipient.equals(alice));
+                boolean bobRead = store.pendingOutbox().stream().anyMatch(
+                    item -> item.type == OfflinePayload.READ && item.recipient.equals(bob));
+                if (!aliceRead || bobRead) return "Read receipt was not limited to the opened conversation";
+            }
             notifications.show(bob, bobId);
             List<StatusBarNotification> shown = CallNotificationSmoke.waitForCount(manager, channel, 1);
             if (shown.size() != 1) return "Message notification was not shown";
@@ -88,7 +96,35 @@ final class MessageNavigationSmoke {
             if (!waitFor(instrumentation, screen, "transcript", "Bob message")) {
                 return "Notification tap did not open the correct conversation";
             }
+            ConversationStore.HISTORY_WORKER.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            try (ConversationStore store = new ConversationStore(context)) {
+                if (store.pendingOutbox().stream().noneMatch(
+                        item -> item.type == OfflinePayload.READ && item.recipient.equals(bob))) {
+                    return "Opening Bob's conversation did not queue a read receipt";
+                }
+            }
             notifications.cancel(bobId);
+            java.lang.reflect.Field defaultSend = MainActivity.class.getDeclaredField("send");
+            java.lang.reflect.Field defaultToggle = MainActivity.class.getDeclaredField("deliveryToggle");
+            java.lang.reflect.Field warning = MainActivity.class.getDeclaredField("deliveryWarning");
+            defaultSend.setAccessible(true);
+            defaultToggle.setAccessible(true);
+            warning.setAccessible(true);
+            boolean[] defaultReady = {false};
+            instrumentation.runOnMainSync(() -> {
+                try {
+                    defaultReady[0] = ((android.widget.Button) defaultSend.get(screen)).isEnabled()
+                        && ((android.view.View) warning.get(screen)).getVisibility() == android.view.View.VISIBLE
+                        && context.getString(R.string.delivery_disable)
+                            .contentEquals(((android.widget.Button) defaultToggle.get(screen)).getText());
+                    ((android.widget.Button) defaultToggle.get(screen)).performClick();
+                } catch (IllegalAccessException error) {
+                    throw new AssertionError(error);
+                }
+            });
+            if (!defaultReady[0] || new AppStore(context).load().getBoolean(CallListeningService.DELIVERY_ENABLED)) {
+                return "Default offline send or explicit opt-out did not work";
+            }
             byte[] queuedId = new byte[16];
             queuedId[0] = 4;
             try (ConversationStore store = new ConversationStore(context)) {
@@ -112,6 +148,17 @@ final class MessageNavigationSmoke {
             listener.onReceipt(bob);
             if (!waitFor(instrumentation, screen, "transcript", context.getString(R.string.message_delivered))) {
                 return "Receipt did not refresh delivery state in the open conversation";
+            }
+            byte[] expiringId = new byte[16];
+            expiringId[0] = 88;
+            try (ConversationStore store = new ConversationStore(context)) {
+                store.queueMessage(bob, expiringId, System.currentTimeMillis() - 86_400_000L + 3000,
+                    ciphertext, "expiring message");
+            }
+            listener.onReceipt(bob);
+            if (!waitFor(instrumentation, screen, "transcript", "expiring message")
+                    || !waitFor(instrumentation, screen, "transcript", context.getString(R.string.message_expired))) {
+                return "Open conversation did not show the 24-hour expiry";
             }
             java.lang.reflect.Field currentCall = MainActivity.class.getDeclaredField("callId");
             currentCall.setAccessible(true);
@@ -248,7 +295,7 @@ final class MessageNavigationSmoke {
                     return "Background listener ran without persisted consent";
                 }
             }
-            return "PASS: notification navigation, delivery state and opt-in offline queue";
+            return "PASS: notification navigation, default offline queue and persistent opt-out";
         } catch (Exception error) {
             return "Message navigation test failed: " + error;
         } finally {

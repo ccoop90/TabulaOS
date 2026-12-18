@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 const PATTERN: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
 const PROLOGUE: &[u8] = b"Tabula Remus experimental session v0";
 const RELAY_AUTH_CONTEXT: &[u8] = b"tabula-remus-auto-auth-v1";
+const CALL_ALERT_CONTEXT: &[u8] = b"tabula-remus-transient-call-token-v1";
 const MAX_MESSAGE: usize = 65_535;
 const TAG_SIZE: usize = 16;
 
@@ -100,6 +101,31 @@ impl Identity {
         mac.update(&nonce);
         mac.update(&self.public);
         mac.update(&target);
+        Ok(mac.finalize().into_bytes().into())
+    }
+
+    /// Derive a registration-specific token without exposing the contact identity to the relay.
+    pub fn call_alert_token(
+        &self,
+        peer: [u8; 32],
+        salt: [u8; 32],
+        caller: bool,
+    ) -> Result<[u8; 32], Error> {
+        if self.public == peer {
+            return Err(snow::Error::Input.into());
+        }
+        let shared = Zeroizing::new(self.agree(peer)?);
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(shared.as_ref()).map_err(|_| snow::Error::Input)?;
+        mac.update(CALL_ALERT_CONTEXT);
+        mac.update(&salt);
+        if caller {
+            mac.update(&self.public);
+            mac.update(&peer);
+        } else {
+            mac.update(&peer);
+            mac.update(&self.public);
+        }
         Ok(mac.finalize().into_bytes().into())
     }
 
@@ -296,6 +322,43 @@ mod tests {
                 .unwrap()
         );
         assert!(identity.relay_auth_proof([0; 32], nonce, target).is_err());
+    }
+
+    #[test]
+    fn call_tokens_bind_contact_direction_and_registration() {
+        let alice = Identity::generate().unwrap();
+        let bob = Identity::generate().unwrap();
+        let stranger = Identity::generate().unwrap();
+        let salt = [42; 32];
+        let token = alice
+            .call_alert_token(bob.public_key(), salt, true)
+            .unwrap();
+        assert_eq!(
+            token,
+            bob.call_alert_token(alice.public_key(), salt, false)
+                .unwrap()
+        );
+        assert_ne!(
+            token,
+            bob.call_alert_token(alice.public_key(), salt, true)
+                .unwrap()
+        );
+        assert_ne!(
+            token,
+            alice
+                .call_alert_token(bob.public_key(), [43; 32], true)
+                .unwrap()
+        );
+        assert_ne!(
+            token,
+            stranger
+                .call_alert_token(bob.public_key(), salt, true)
+                .unwrap()
+        );
+        assert!(alice.call_alert_token([0; 32], salt, true).is_err());
+        assert!(alice
+            .call_alert_token(alice.public_key(), salt, true)
+            .is_err());
     }
 
     #[test]

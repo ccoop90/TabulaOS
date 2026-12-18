@@ -120,7 +120,7 @@ final class CrossNetworkSmoke {
             if (!callConnected.await(45, TimeUnit.SECONDS) || failure.get() != null) return "Call failed: " + failure.get();
             connection.send("connected");
             if (!peerConnected.await(20, TimeUnit.SECONDS)) return "Peer call did not connect: " + failure.get();
-            return "PASS: encrypted messaging and TURN call connected across emulators";
+            return "PASS: encrypted messaging and TURN call connected between devices";
         } catch (Exception error) {
             return "Cross-network smoke failed: " + error;
         } finally {
