@@ -20,6 +20,7 @@ pub fn client_for_app(app_id: &str) -> Option<(&'static str, &'static str, &'sta
         "photos" => Some(("photos", "gThumb", "gthumb")),
         "calls" => Some(("calls", "GNOME Calls", "gnome-calls")),
         "messages" => Some(("messages", "Chatty", "chatty")),
+        "remus" => Some(("remus", "Remus", "tabula-remus")),
         "contacts" => Some(("contacts", "GNOME Contacts", "gnome-contacts")),
         "camera" => Some(("camera", "Cheese", "cheese")),
         "calendar" => Some(("calendar", "GNOME Calendar", "gnome-calendar")),
@@ -56,7 +57,7 @@ fn executable_on_path(name: &str) -> bool {
 }
 
 #[derive(Default)]
-pub struct NativeApps {
+struct AppSession {
     pending: Option<Receiver<Result<String, String>>>,
     geometry: Option<PathBuf>,
     active_client: Option<&'static str>,
@@ -64,14 +65,13 @@ pub struct NativeApps {
     last_activity: Option<(String, String)>,
 }
 
-impl NativeApps {
+impl AppSession {
     /// Launches the open-source client that fulfils a home-screen app.
     #[cfg(target_os = "linux")]
     pub fn launch_client(
         &mut self,
         app_id: &str,
         data_root: PathBuf,
-        light_theme: bool,
     ) -> Result<&'static str, String> {
         let (kind, name, executable) = client_for_app(app_id)
             .ok_or_else(|| format!("No open-source client is configured for {app_id}."))?;
@@ -80,13 +80,14 @@ impl NativeApps {
                 self.set_backgrounded(false)?;
                 return Ok(name);
             }
+
             return Err("Another app is already open. Return to it and close it first.".to_string());
         }
         if !executable_on_path(executable) {
             return Err(format!("{name} is not installed ({executable})."));
         }
         let profile = data_root.join("native-apps").join("profiles").join(kind);
-        self.spawn(kind, name, profile, &data_root, light_theme)?;
+        self.spawn(kind, name, profile, &data_root)?;
         self.active_client = Some(kind);
         Ok(name)
     }
@@ -98,7 +99,6 @@ impl NativeApps {
         name: &'static str,
         profile: PathBuf,
         data_root: &std::path::Path,
-        light_theme: bool,
     ) -> Result<(), String> {
         if std::env::var_os("DISPLAY").is_none() {
             return Err("Contained apps require an X11 session; they are not supported in the Cage-only phone session yet.".to_string());
@@ -120,7 +120,7 @@ impl NativeApps {
         let directory = data_root.join("native-apps");
         std::fs::create_dir_all(&directory)
             .map_err(|error| format!("Cannot create app state directory: {error}"))?;
-        let geometry = directory.join(format!("surface-{}.bounds", std::process::id()));
+        let geometry = directory.join(format!("surface-{}-{kind}.bounds", std::process::id()));
         for path in [
             &geometry,
             &geometry.with_extension("close"),
@@ -144,7 +144,7 @@ impl NativeApps {
             .spawn(move || {
                 let mut command = Command::new("/usr/bin/python3");
                 command.arg(host).args(["--kind", kind]);
-                command.env("GTK_THEME", if light_theme { "Adwaita" } else { "Adwaita:dark" });
+                command.env("GTK_THEME", "Adwaita:dark");
                 let result = command
                     .arg("--profile")
                     .arg(profile)
@@ -173,7 +173,80 @@ impl NativeApps {
         self.pending = Some(receiver);
         Ok(())
     }
+}
 
+#[derive(Default)]
+pub struct NativeApps {
+    sessions: std::collections::BTreeMap<&'static str, AppSession>,
+    active: Option<&'static str>,
+}
+
+impl NativeApps {
+    #[cfg(target_os = "linux")]
+    pub fn launch_client(&mut self, app_id: &str, data_root: PathBuf) -> Result<&'static str, String> {
+        let (kind, name, _) = client_for_app(app_id)
+            .ok_or_else(|| format!("No open-source client is configured for {app_id}."))?;
+        if !self.sessions.contains_key(kind) {
+            let mut session = AppSession::default();
+            session.launch_client(app_id, data_root)?;
+            self.sessions.insert(kind, session);
+        }
+        if let Some(previous) = self.active.filter(|previous| *previous != kind) {
+            self.sessions.get_mut(previous).unwrap().set_backgrounded(true)?;
+        }
+        self.sessions.get_mut(kind).unwrap().set_backgrounded(false)?;
+        self.active = Some(kind);
+        Ok(name)
+    }
+
+    fn active_session(&mut self) -> Option<&mut AppSession> {
+        self.sessions.get_mut(self.active?)
+    }
+
+    pub fn input_path(&self) -> Option<PathBuf> {
+        self.sessions.get(self.active?)?.geometry.as_ref()
+            .map(|path| path.with_extension("input"))
+    }
+
+    pub fn update_bounds(&mut self, bounds: (i32, i32, u32, u32)) -> Result<(), String> {
+        match self.active_session() {
+            Some(session) => session.update_bounds(bounds),
+            None => Ok(()),
+        }
+    }
+
+    pub fn request_close(&mut self) -> Result<(), String> {
+        match self.active_session() {
+            Some(session) => session.request_close(),
+            None => Ok(()),
+        }
+    }
+
+    pub fn set_backgrounded(&mut self, hidden: bool) -> Result<(), String> {
+        self.active_session().ok_or("No app is available to background.")?
+            .set_backgrounded(hidden)
+    }
+
+    pub fn activity(&mut self) -> Result<Option<(String, String)>, String> {
+        match self.active_session() {
+            Some(session) => session.activity(),
+            None => Ok(None),
+        }
+    }
+
+    pub fn poll(&mut self) -> Option<(bool, Result<String, String>)> {
+        let finished = self.sessions.iter_mut()
+            .find_map(|(kind, session)| session.poll().map(|result| (*kind, result)))?;
+        let foreground = self.active == Some(finished.0);
+        self.sessions.remove(finished.0);
+        if foreground {
+            self.active = None;
+        }
+        Some((foreground, finished.1))
+    }
+}
+
+impl AppSession {
     pub fn update_bounds(&mut self, bounds: (i32, i32, u32, u32)) -> Result<(), String> {
         let Some(path) = &self.geometry else {
             return Ok(());
@@ -272,6 +345,16 @@ impl NativeApps {
     }
 }
 
+impl Drop for NativeApps {
+    fn drop(&mut self) {
+        for session in self.sessions.values() {
+            if let Err(error) = session.request_close() {
+                eprintln!("mobile-os-shell: cannot close app session: {error}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +371,10 @@ mod tests {
 
     #[test]
     fn home_apps_map_to_open_source_clients() {
+        assert_eq!(
+            client_for_app("remus"),
+            Some(("remus", "Remus", "tabula-remus"))
+        );
         assert_eq!(
             client_for_app("email"),
             Some(("email", "Geary", "geary"))
@@ -341,7 +428,7 @@ mod surface_tests {
             .join(format!("native-app-surface-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("task.bounds");
-        let mut apps = NativeApps {
+        let mut apps = AppSession {
             geometry: Some(path.clone()),
             ..Default::default()
         };
@@ -365,34 +452,58 @@ mod surface_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn app_already_open_is_explicitly_rejected() {
-        let (_sender, receiver) = mpsc::channel();
-        let mut apps = NativeApps {
-            pending: Some(receiver),
-            ..Default::default()
-        };
-        assert!(apps
-            .launch_client("email", PathBuf::from("test-data"), false)
-            .unwrap_err()
-            .contains("already open"));
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
     fn backgrounded_app_can_be_resumed_without_starting_another_process() {
         let directory = std::env::temp_dir().join(format!("mobile-app-resume-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("task.bounds");
         let (_sender, receiver) = mpsc::channel();
-        let mut apps = NativeApps {
+        let mut apps = AppSession {
             geometry: Some(path.clone()),
             active_client: Some("email"),
             pending: Some(receiver),
             ..Default::default()
         };
         apps.set_backgrounded(true).unwrap();
-        assert_eq!(apps.launch_client("email", directory.clone(), false).unwrap(), "Geary");
+        assert_eq!(apps.launch_client("email", directory.clone()).unwrap(), "Geary");
         assert!(!path.with_extension("hidden").exists());
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn switching_apps_keeps_sessions_and_background_exit_does_not_close_foreground() {
+        let directory = std::env::temp_dir().join(format!("mobile-app-switch-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let mut apps = NativeApps::default();
+        let (email_sender, email_receiver) = mpsc::channel();
+        let (_calculator_sender, calculator_receiver) = mpsc::channel();
+        for (kind, receiver) in [("email", email_receiver), ("calculator", calculator_receiver)] {
+            apps.sessions.insert(kind, AppSession {
+                geometry: Some(directory.join(format!("{kind}.bounds"))),
+                active_client: Some(kind),
+                pending: Some(receiver),
+                ..Default::default()
+            });
+        }
+        apps.active = Some("email");
+        apps.launch_client("calculator", directory.clone()).unwrap();
+        assert!(directory.join("email.hidden").exists());
+        assert_eq!(apps.sessions.len(), 2);
+        apps.request_close().unwrap();
+        assert!(directory.join("calculator.close").exists());
+        assert!(!directory.join("email.close").exists());
+        std::fs::remove_file(directory.join("calculator.close")).unwrap();
+        apps.launch_client("email", directory.clone()).unwrap();
+        assert!(!directory.join("email.hidden").exists());
+        assert!(directory.join("calculator.hidden").exists());
+        apps.launch_client("calculator", directory.clone()).unwrap();
+        email_sender.send(Ok("Closed Geary".into())).unwrap();
+        assert!(matches!(apps.poll(), Some((false, Ok(_)))));
+        assert_eq!(apps.active, Some("calculator"));
+        assert!(apps.sessions.contains_key("calculator"));
+        apps.set_backgrounded(false).unwrap();
+        drop(apps);
+        std::fs::remove_file(directory.join("calculator.close")).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }
 }

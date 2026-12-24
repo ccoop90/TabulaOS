@@ -52,6 +52,34 @@ if [ "${2:-}" = "--clock-update" ]; then
     echo "enable mobile-os-clock.service and restart the graphical session."
     exit 0
 fi
+if [ "${2:-}" = "--app-runtime-update" ]; then
+    if [ ! -d "$RUNTIME" ]; then
+        echo "error: install the base runtime before updating native apps" >&2
+        exit 1
+    fi
+    install -m 0644 "$ROOT_DIR/scripts/native-app-host.py" "$RUNTIME/native-app-host.py"
+    install -m 0644 "$ROOT_DIR/scripts/native-app-open.py" "$RUNTIME/native-app-open.py"
+    install -m 0644 "$ROOT_DIR/scripts/power-key-monitor.py" "$RUNTIME/power-key-monitor.py"
+    install -m 0644 "$ROOT_DIR/scripts/hardware-settings.py" "$RUNTIME/hardware-settings.py"
+    install -m 0644 "$ROOT_DIR/scripts/clock-service.py" "$RUNTIME/clock-service.py"
+    for version in gtk-3.0 gtk-4.0; do
+        install -d -m 0755 "$RUNTIME/themes/Tabula/$version"
+        install -m 0644 "$ROOT_DIR/os/themes/Tabula/$version/gtk.css" \
+            "$RUNTIME/themes/Tabula/$version/gtk.css"
+        install -m 0644 "$ROOT_DIR/os/themes/Tabula/$version/gtk-dark.css" \
+            "$RUNTIME/themes/Tabula/$version/gtk-dark.css"
+    done
+    install -m 0755 "$ROOT_DIR/os/virtual-phone/mobile-os-session.sh" \
+        "$DEST/usr/local/lib/mobile-os-shell/mobile-os-session.sh"
+    install -m 0755 "$ROOT_DIR/os/virtual-phone/set-display-mode.sh" \
+        "$DEST/usr/local/lib/mobile-os-shell/set-display-mode.sh"
+    install -m 0644 "$ROOT_DIR/os/virtual-phone/openbox.xml" \
+        "$DEST/usr/local/lib/mobile-os-shell/openbox.xml"
+    install -m 0644 "$ROOT_DIR/os/virtual-phone/dunstrc" \
+        "$DEST/usr/local/lib/mobile-os-shell/dunstrc"
+    echo "Native app runtime updated; restart Mobile OS to activate it."
+    exit 0
+fi
 if [ -e "$RUNTIME" ]; then
     echo "error: runtime already exists; move it aside before replacing: $RUNTIME" >&2
     exit 1

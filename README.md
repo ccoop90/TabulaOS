@@ -2,7 +2,10 @@
 
 A native ARM64 Linux mobile OS project with a portrait-oriented shell written
 in Rust and Makepad, native Linux applications, and an experimental OnePlus 12
-CPH2583 (`waffle`) port.
+CPH2583 (`waffle`) port. Tabula Remus is the planned communications product for
+TabulaOS and Android. First-party interfaces, including Remus on Android, should
+follow Tabula's flat, dark gray visual design while respecting platform
+accessibility and system permission dialogs.
 
 **Development prototype: not ready for handset installation.** The virtual
 phone is a test environment, not proof of working phone hardware. The userspace
@@ -14,14 +17,22 @@ The handset kernel is Android-derived for device-specific support.
 - [OS specification sheet](docs/mobile-os-spec-sheet.md)
 - [OnePlus 12 bring-up and safety gates](docs/oneplus-12-linux-bringup.md)
 
-## Current handset milestone (2026-11-16 UTC)
+## Current handset milestone (2026-12-12 UTC)
 
-- The candidate kernel reaches diagnostic PID 1 in diskless QEMU; this is not
-  handset-driver validation.
+- The pinned handset kernel now cross-builds on Linux x86 with the matching
+  Android compiler. Its diagnostic configuration and 376 in-tree modules
+  passed format checks and a diskless QEMU boot, not a handset test.
+- An unsigned offline experiment combining the available official LineageOS
+  kernel and diagnostic ramdisk reaches PID 1 in diskless QEMU. It is not
+  suitable for a phone boot and does not validate handset drivers.
+- The diagnostic init's opt-in USB serial test works with a simulated USB
+  controller only; physical handset USB diagnostics remain blocked.
 - Native module profiles, the Debian rootfs archive and isolated graphical
   session startup have passed their documented checks.
-- The primary rollback target is the working LineageOS installation. Its
-  matching signed bundle and a bootloader-to-Android return were verified.
+- The test-phone recovery goal is a usable LineageOS installation, not an
+  exact rollback. A newer signed bundle is available, but its compatibility
+  and actual reinstall have not been verified; its boot images differ from
+  the installed ones despite 20 selected firmware targets matching.
 - The RAM-console marker was not observable after a LineageOS reboot.
   Reliable native diagnostics and RAM-only generic/vendor ramdisk selection
   remain gates before an experimental candidate boot.
@@ -32,6 +43,13 @@ included in this source repository.
 ## Source layout
 
 - `src/`: Rust shell, navigation, settings and native-client integration.
+- `crates/remus-core/`: experimental, transport-independent Remus session
+  building block.
+- `crates/remus-native/`: Linux TCP transport and backend for authenticated
+  live text sessions.
+- `apps/remus-native/`: experimental native Linux Remus interface.
+- `crates/remus-android/`: native Android bridge to the Remus core.
+- `apps/remus-android/`: experimental Android local-Wi-Fi messaging and calling app.
 - `scripts/`: native-app host, handoff, hardware helpers, QA and VM launchers.
 - `os/virtual-phone/`: ARM64 virtual-phone image and session tooling.
 - `os/oneplus12/`: pinned native compiler, kernel, device-tree, module and
@@ -40,12 +58,40 @@ included in this source repository.
   Upstream base: `https://github.com/makepad/makepad`,
   revision `71c9ddcbb9c01dd208f99621fdd71024a5d35c65`.
 
+Android and native Remus share the release name in `REMUS_VERSION` while
+remaining separate platform projects. When releasing, update that file and the
+native crate's package version together; both builds enforce the match. The
+Android `versionCode` is managed independently and must increase on releases.
+Matching version names do not yet imply feature parity.
+
 The published source snapshot excludes build outputs, downloaded binaries,
 nested duplicate checkouts and machine-specific editor configuration. It
 retains third-party license and attribution files. No license is newly assigned
 to the project-owned code; dependency licenses remain applicable.
 
 ## Development
+
+### Test on the configured LineageOS phone
+
+The test phone has an experimental ARM64 Ubuntu userspace in Termux. Open
+Termux and run:
+
+```sh
+~/bin/tabulaos
+```
+
+Termux:X11 opens the shell. Use Android's Home gesture to leave it running;
+to stop it, return to Termux and press **CTRL**, then **C**. The launcher
+requires the installed `tabulaos` PRoot container, Termux:X11 and the runtime
+packages described in the [bring-up notes](docs/oneplus-12-linux-bringup.md).
+It is not a standalone OS installation and does not replace Android.
+The Slate home screen shows the local clock, next local event and weather,
+with shortcuts to communications, audio, gallery and the expandable app list.
+The Remus tile requests the native Linux `tabula-remus` client. It must be
+installed separately as described below; the shell does not invoke an Android
+app.
+Message counts, call history and media controls are not yet integrated into
+these home shortcuts.
 
 For the shell on a supported desktop with Rust and the platform dependencies:
 
@@ -55,19 +101,487 @@ cargo test --bin mobile-os-shell
 cargo run --bin mobile-os-shell
 ```
 
+The independent Remus core experiment can be tested on the host with:
+
+```sh
+cargo test --manifest-path crates/remus-core/Cargo.toml
+cargo test --manifest-path crates/remus-native/Cargo.toml
+```
+
+For the optional relay protocol test, start an isolated Java relay on loopback,
+set `REMUS_TEST_RELAY_PORT` to its port and `REMUS_TEST_RELAY_CA` to its test
+CA certificate, then run (the UI suite also uses an isolated emulator when
+`REMUS_TEST_ANDROID_SERIAL` is set):
+
+```sh
+cargo test --manifest-path crates/remus-native/Cargo.toml --test relay_interop -- --ignored
+/usr/bin/python3 -m unittest -v apps/remus-native/test_voice_call.py
+/usr/bin/python3 -m unittest -v apps/remus-native/test_client.py
+```
+
+### Experimental native Remus client
+
+The Linux client supports direct live text and a contact-only seven-day feed.
+Both people must manually verify each other's identity codes and connect over
+IPv4 or use the same automatic relay. Up to 500 recent messages and 500 feed
+posts (each within a 256 KiB cap) are saved with the identity in the system
+keyring. Feed posts are encrypted
+separately for every saved contact and retained in a bounded local outbox even
+when disconnected. Delivery is retried until acknowledged while each contact
+is connected; Android peers can also deliver their queued feed posts
+to the native client. Saved-contact text messages can also be queued for up to
+24 hours; their history shows queued, delivered, read, or expired status.
+When disconnected, press Enter or select QUEUE to queue a saved contact's
+message. A later authenticated receipt can update an expired message's status.
+Delivery and retries require both clients to be connected, directly or through
+the relay; native background and offline mailbox delivery are not supported.
+Native clients do not send read receipts.
+Queued items lack recipient forward secrecy: later compromise of a recipient's
+identity key may expose previously recorded queued items.
+Relay mode verifies the relay's TLS certificate and hostname and exposes the
+contact identities and connection metadata to the relay. The local relay path
+has been tested with native and Android emulator peers, not physical devices.
+Native voice calls use GStreamer WebRTC with Opus, DTLS fingerprinting, ICE
+candidate restriction to the selected direct IPv4 address, mute, hangup, and
+decline support. Relay calls use TURN credentials returned by the authenticated
+relay and relay-only ICE candidates. Native-to-native audio has passed both
+local direct WebRTC and the public relay/TURN path. Moto-to-OnePlus Android
+tests passed encrypted messaging and public relay/TURN WebRTC calls in both
+directions, plus direct Wi-Fi media. It uses the experimental shared Remus core
+and has not been independently security reviewed; do not use it for sensitive
+messages.
+On Android, the invitation screen shows the device's public identity code and
+the contacts screen can add a verified code manually. For a direct session,
+select the contact on Android, open Settings and Advanced settings, reset the
+automatic connection, and choose Listen or Connect with the matching address
+and port. Android direct mode requires both devices on the same Wi-Fi subnet.
+
+The client needs Python 3, GTK 3, the Python GI bindings, the Secret 1 and
+GStreamer 1.0 GI typelibs, the GStreamer base/good/bad plugins, PulseAudio,
+the `python3-qrcode` package, system TLS CA certificates, a private
+`XDG_RUNTIME_DIR`, and an unlocked Secret Service keyring. The native client
+can copy its Android-compatible public-key payload or display it as a QR code.
+It accepts raw key codes and Android Remus v1/v2/contact/invitation payloads in
+the contact field. Save verified contact codes
+with a name in the client and select them from the saved contacts list. The
+identity, contacts, and bounded message history are stored in the keyring;
+losing it can permanently lose them. Existing key-only identities are
+preserved when contacts are saved.
+Build and install on the target Linux architecture, choosing a prefix on the
+shell's `PATH`:
+
+```sh
+cargo build --manifest-path crates/remus-native/Cargo.toml --release --locked
+sh apps/remus-native/install.sh "$HOME/.local" \
+  crates/remus-native/target/release/tabula-remus-transport
+```
+
+Add `$HOME/.local/bin` to `PATH` when using this prefix. Existing OS images do
+not yet package the client automatically. The installer checks that its
+backend version matches `REMUS_VERSION`; it does not install dependencies.
+
+### Experimental Tabula Remus Android app
+
+The prototype supports foreground text messaging and experimental voice calls
+either directly on the same IPv4 Wi-Fi subnet or through a self-hosted internet
+relay and TURN server. In relay mode, either peer can use mobile data or Wi-Fi.
+It uses the experimental Noise core and contact codes verified in person; calls use
+WebRTC media negotiated over the authenticated connection. **Its protocol and
+implementation have not been independently reviewed; do not use it for
+sensitive communications.** It does not interoperate with Briar or other
+messaging applications.
+
+On Linux x86_64, install JDK 17 or newer, the Android SDK platform 35, build
+tools 35.0.0, NDK 27.2.12479018, Rust and the
+`aarch64-linux-android` and `x86_64-linux-android` Rust targets. Set
+`ANDROID_HOME` to the SDK directory and make `cargo` available on `PATH`.
+From the repository root:
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo test --manifest-path crates/remus-core/Cargo.toml
+cd apps/remus-android
+./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+```
+
+Experimental background messages are enabled by default and can be disabled in
+Settings; an existing explicit choice to disable them is preserved. Android 13+
+asks for notification permission. They use the configured server setup's relay, or the default relay if
+no setup is saved; the mailbox has not been deployed on the default relay.
+With the same updated app on both phones, messages are saved locally and retried
+at most every 30 minutes for 24 hours over an established live connection.
+Delivery requires a recipient receipt;
+read means the recipient opened the conversation. Lost receipts are retried and
+duplicate messages are suppressed. Both apps must connect; this does not wake
+an offline phone. Older versions can display a compatibility notice and still
+use unconfirmed live messages. An optional mailbox-enabled relay can also
+deliver queued messages while the recipient is offline, but the default relay
+does not provide this. Messages can show awaiting, delivered, read, expired, or
+unavailable status. The envelope does not provide recipient
+forward secrecy, and the protocol has not been independently security reviewed.
+Do not use it for sensitive communications or production use.
+
+Install the same updated `app/build/outputs/apk/debug/app-debug.apk` on each
+Android 8.0+ ARM64 phone using `adb install -r` with the intended device
+selected. Both devices must use the updated version for calls. This is a debug
+build, not a production release.
+
+The app opens to **contacts**. Use the horizontal **messages**, **calls**,
+**contacts**, and **social** track or swipe across the content to switch views;
+**Settings** remains at the top. The bottom action bar searches contacts or
+conversations by contact name and starts a new contact, message or call.
+Contacts have separate **Call** and **Message** actions; messages shows the
+latest saved message for each conversation. Touch and hold a contact name to
+pin up to three contacts, or to edit or delete a contact. Pins are stored with
+the encrypted settings. New incoming messages show unread counts until their
+entries are displayed in an open conversation; existing messages are treated
+as read when upgrading. The social tab allows text posts to the contacts saved
+at posting time. Posts are stored encrypted locally, shown for seven days, and
+deleted from app-managed storage when Remus runs. Delivery requires both
+updated apps to connect to each other; it does not use offline mailboxes and
+is not guaranteed. Older clients do not receive posts. Recipients can copy or
+forward posts, and deletion does not guarantee physical erasure.
+Optional local call history is off by default. When enabled in Settings, active
+calls and incoming alerts displayed by Remus are stored encrypted locally
+and hidden after seven days. An unanswered alert is shown as missed when it
+stops ringing; explicitly declined calls are shown as not connected. Calls that
+do not reach the device cannot be recorded. Remus
+removes expired entries when it opens or records another call. Disabling the
+setting clears app-managed history; deletion is best-effort and does not
+guarantee physical erasure.
+It generates an identity on the device and automatically authenticates
+to the Tabula Connect relay when connecting. No phone number, server setup code,
+or server credentials are needed. Both phones must have this updated version.
+
+Select **Invite someone** and have the other person select **Add contact**,
+scan the code directly from your screen and save a name. They will
+then see a return code for you to scan and name. The codes contain public
+contact identities, not private encryption keys or server credentials; the app
+does not display the identity values. A code can still be decoded, and a
+remotely shared code does not prove who owns the identity. Tap
+the other person's contact on both phones within two minutes to connect through
+the relay; the initiator and listener roles are selected automatically. If that
+connection fails, the open app retries the selected contact after 30 minutes;
+tapping the contact reconnects sooner. Touch
+and hold a contact to edit or delete it. Each app supports one active
+conversation at a time.
+
+Older invitation codes may contain reusable server credentials; keep those
+codes private and do not share screenshots of them.
+
+Send a message in each direction, then select **Call** beside the contact on one
+phone and **Accept call** on the other. If the contact is not connected yet,
+the call waits up to 45 seconds for them and can be cancelled. Its connection
+setup and invitation retries run in the call foreground service, so the caller
+can leave Remus or recreate the screen while waiting. The Call button
+in the Calls tab can also retry a disconnected contact. Grant microphone
+permission and notification permission when requested, and check audio in both
+directions, mute, speaker routing, decline and hang-up. Once a call is established, its
+foreground-service notification remains visible while the app is backgrounded;
+tap it to return or use its hang-up action. Calls require enabled notifications
+and end if those notifications are blocked. Incoming calls on an existing live
+connection can notify a background recipient; tap the notification to open and
+accept the matching call. Receiving a call without a live connection requires
+the experimental transient listener and a relay supporting it (see below).
+Active VPNs are not supported. Automatic contact sessions attempt to reconnect
+when the default network changes or returns. Compatible peers also check for
+unresponsive sessions; recovery can take over a minute. Physical testing with
+both apps open verified Wi-Fi-to-cellular and cellular-to-Wi-Fi recovery and
+subsequent messaging, but recovery is not guaranteed. Network-change reconnects
+are deferred during active or pending calls, but an unresponsive connection can
+still end a call; calls do not seamlessly switch networks. Connection retries
+are separate from the 30-minute message retry
+schedule. The previous direct local-Wi-Fi controls remain under
+**Settings → Advanced settings**.
+
+Each installation now saves its identity encrypted with an Android Keystore
+key that Android does not export. The private key is decrypted into app memory
+for use; hardware-backed protection is device-dependent. Backups and device
+transfer are disabled. There is no identity backup or recovery: uninstalling,
+clearing app data, or wiping the device permanently loses it. If the stored identity
+cannot be opened, the app reports an error instead of silently replacing it.
+Upgrading from the earlier ephemeral prototype generates a new identity once,
+which peers must verify. Messages exchanged in the current version are saved
+encrypted on the device, with older messages accessible in pages. The
+conversation key is protected by Android Keystore and is not backed up; losing
+app data or uninstalling the app loses the saved history. The local database
+still reveals pseudonymous contact hashes and message ordering. Messages are
+saved after transmission, so an interruption or storage error can prevent a
+message from being saved. Message history from older versions cannot be
+recovered. Outside a pending or active service-owned call, closing or recreating
+the screen, including on rotation, still closes the live connection; background messages use a
+separate experimental queue.
+Contact names and
+public keys and relay settings are saved in an Android Keystore-encrypted file;
+there is no backup or recovery if the app is uninstalled or its data is cleared.
+Two-way messaging over Wi-Fi has been verified by the user on two phones.
+WebRTC call negotiation, pending-call backgrounding, notification answer and
+hang-up, and TLS signaling with TURN-only media have been tested in an
+emulator. Two physical Android phones have also passed instrumented encrypted
+test-message exchange and TURN call connectivity on Wi-Fi and between cellular
+and Wi-Fi. Normal saved-contact UI testing on physical Android 14 and 16 phones
+also passed messaging, delivered/read receipts, offline queue persistence and
+delivery after reconnect, calls in both directions, actual incoming-notification
+taps and answers, decline, cancellation, and hang-up. The user confirmed clear
+two-way voice audio. Mute and speaker controls, screen-off call survival,
+content-free message notifications, and physical contact-code scanning were
+also exercised. Exact 30-minute retry and storage expiry/paging checks passed
+isolated instrumentation with controlled test data; no real-time 24-hour wait
+was performed. Incoming notifications on an existing live connection work, but
+calls to a recipient whose activity has exited still cannot alert them through
+the current public relay. Secure-keyguard behavior and Wi-Fi without internet
+remain unverified. Calls can
+still end if connectivity is lost, the app is force-stopped, its process is
+killed, or Android refuses to start the call service before the screen leaves
+the foreground. Calls do not restart after process death. There is no emergency
+calling. Circle, Tor, Bluetooth, Wi-Fi Direct and a complete native TabulaOS
+client are not implemented. The Linux client supports direct live and queued
+text, queued social-feed delivery, authenticated relay connections, and voice
+calls with Android.
+This prototype does not replace the phone, messaging or contacts apps.
+
+Future Android and integrated TabulaOS clients must share the same messaging
+and relay protocols. Notifications are platform-specific wake-up mechanisms:
+Firebase may be used on supported Android devices, while TabulaOS must not
+depend on Google services. The listener uses a persistent notification
+and polls without Google services; its private message notifications open the
+saved conversation without showing message content, unless a different
+contact's call is active. Experimental transient call alerts can notify an
+online listener without storing messages at the relay. When background messages
+are disabled, a separate setting can keep call listening enabled; existing
+background-message opt-outs remain off unless that setting is enabled. The
+caller can leave Remus after granting microphone and notification permission
+and starting the call; the persistent call notification provides cancellation.
+Permission prompts must be completed while the app is visible. The default
+relay supports transient alerts for online listeners; Firebase wake-up delivery
+is not implemented. The relay sees calling
+identities and connection metadata, but receives per-registration contact
+authorization tokens rather than the contact list. The call-alert protocol
+and its operational limits have not received independent professional review;
+the public deployment remains experimental. On an isolated relay, both physical phones have
+exchanged saved-contact call invitations and cancellations while the recipient
+activity was closed; notification delivery, authenticated listener replacement,
+duplicate suppression and late-invitation handling also passed. Both phones
+opened real notifications and answered calls in both directions using the
+isolated alert relay and the existing public signaling and TURN services.
+Two isolated emulators have exchanged a
+test-queued message and receipt through the background services and a local
+TLS relay, but this has not been tested on physical devices or the public
+relay. Android can stop the listener, especially after force-stop or reboot;
+open Remus to restart it. On Android 15 and later, its data-sync foreground
+service is limited to six hours per 24 hours unless the app is brought to the
+foreground.
+
+The APK includes the WebRTC Android SDK and bundled dependency notices in
+`assets/licenses/`. The version-pinned upstream notices are also in
+[`apps/remus-android/app/src/main/assets/licenses/`](apps/remus-android/app/src/main/assets/licenses/).
+
+### Self-hosted internet relay
+
+The relay is an experimental proof of concept, not a
+production service. It has not been independently security reviewed. Its
+operator can observe connection metadata and timing, though the relay forwards
+Noise-encrypted messages and signaling; TURN forwards DTLS-SRTP call media.
+The source includes an optional, experimental one-use invitation protocol,
+disabled unless `REMUS_INVITATION_DIR` is configured. An optional HTTPS download
+page exists for isolated testing, but it is not deployed and the app has no
+sharing or file-import interface yet. The relay can
+observe the public identities and connection metadata of publishers and
+redeemers. Do not treat it as an anonymous or complete invitation feature.
+The current relay source reports connection error types without exception
+messages, reducing accidental log disclosure at the cost of diagnostic detail.
+This does not limit host, TURN, or provider logs, and the change is not yet
+deployed to the default relay.
+Automatic connections authenticate possession of each device identity and use
+short-lived TURN credentials. Relay challenge proofs are implemented in the
+shared Remus core, independently of Android or Google services; a native
+TabulaOS client is not yet implemented. Enrollment is open to anyone, so limit
+traffic, apply TURN quotas, and monitor the server and hosting costs. The automatic relay
+limits concurrent connections per source and total active connections, plus
+per-session and in-memory daily traffic. Its daily counter resets on restart;
+the limits are 8 MiB per direction per session and 2 GiB per day, with at most
+8 connections per source and 64 active connections overall. At most 16
+connections globally and 4 per source may be awaiting authentication, and
+authentication must complete within 10 seconds. When capacity is full, the
+oldest pending connection may be closed to admit a new one; authenticated
+connections are not evicted. These limits are
+not a billing guarantee or comprehensive abuse prevention. TURN credentials are
+renewed before each call and expire after 24 hours.
+The deployed relay has no individual credential revocation, offline delivery or
+automatic discovery. The optional mailbox is experimental and not deployed.
+Transient call alerts are experimental and enabled on the default relay.
+Self-hosted relays enable them by setting `REMUS_TRANSIENT_CALL_ALERTS=1`.
+At most 32 call listeners can register at once; a newer authenticated
+registration for the same identity replaces its previous listener.
+The experimental source also supports an optional
+`REMUS_APPROVED_IDENTITIES_FILE`: an operator-controlled text file containing
+one 64-hex-character public identity per line (blank lines and `#` comments
+are allowed). Never place private keys in this file. When configured, four of
+the 32 listener slots are reserved for approved identities, and unapproved
+connections are limited to 60 globally and six per source. Open enrollment
+continues on a best-effort basis. Invalid or empty files prevent startup;
+changes require a relay restart. The default relay reserves slots for the two
+approved test phones.
+The four protected slots are shared by all approved identities. At saturation,
+unapproved callers may also be unable to connect to approved recipients.
+Isolated capacity tests filled those 32 listener slots using four simulated
+source addresses: another listener was rejected, while TURN credential
+requests from a different address still worked. Eight listeners from one
+address blocked further connections from that address. Previously, 64 idle
+connections filled the shared connection pool before authentication. An
+isolated test now verifies that a new authenticated request and an established
+route remain usable after 64 idle connection attempts, as well as a hard
+authentication deadline.
+On an isolated relay with all 28 shared listener slots occupied, synthetic
+approved identities on both physical phones exchanged call alerts in both
+directions. The protected pool's replacement and expiry recovery also passed
+local tests. The phones exchanged marked messages over the existing public
+relay, and an ordinary public-relay call connected on both phones. After the
+alert deployment, an incoming public-relay notification appeared on OnePlus,
+but a notification-tap-to-connected call was not verified. Audible audio was
+not verified in these tests.
+These limits do not protect availability against coordinated abuse or users
+sharing an address, and the tests do not establish public-service resilience.
+For testing, bind a separate relay to `127.0.0.1`, use test identities and a
+test certificate, and limit load to that isolated instance. Phone tests can use
+ADB reverse port forwarding; do not load-test the shared public service.
+Legacy room-code connections remain available for older clients and require
+separately protected shared credentials.
+
+You need a publicly reachable host, a DNS name and a valid TLS certificate
+trusted by Android, Java 17+, and an authenticated coturn server. Forward the
+relay's TCP port, coturn's UDP listening port and its configured UDP relay
+port range through any host and network firewalls. The TURN server must
+advertise the same public IPv4 address entered in the app on **both** phones;
+IPv6-only TURN servers and TCP/TLS TURN are not supported. If the server is
+behind NAT, configure coturn's external IP mapping. The prototype uses TURN
+only for internet calls and does not fall back to direct media paths.
+
+Compile the relay on the server:
+
+```sh
+cd apps/remus-relay
+mkdir -p build
+javac -d build AutoAuth.java MailboxStore.java InvitationStore.java InvitationWeb.java RemusRelay.java
+```
+
+Convert the host's certificate chain and private key to a PKCS#12 keystore
+outside the repository, protecting it with a strong password and restrictive
+filesystem permissions:
+
+```sh
+openssl pkcs12 -export -name remus -in /path/to/fullchain.pem \
+  -inkey /path/to/privkey.pem -out /secure/path/remus-relay.p12
+```
+
+The server still requires a 64-hex-character legacy room code for backward
+compatibility. Automatic enrollment also needs a separate 64-hex-character
+TURN REST secret. Generate both independently and store them and the keystore
+password in a protected server environment file. Set
+`REMUS_RELAY_ROOM`, `REMUS_RELAY_KEYSTORE_PASSWORD`, and
+`REMUS_AUTO_TURN_SECRET` when starting the relay. The following shell prompts
+avoid placing those secrets in command arguments:
+
+```sh
+read -rs -p 'Relay room code: ' REMUS_RELAY_ROOM; echo
+read -rs -p 'Keystore password: ' REMUS_RELAY_KEYSTORE_PASSWORD; echo
+read -rs -p 'TURN REST secret: ' REMUS_AUTO_TURN_SECRET; echo
+export REMUS_RELAY_ROOM REMUS_RELAY_KEYSTORE_PASSWORD REMUS_AUTO_TURN_SECRET
+java -cp build RemusRelay 0.0.0.0 41415 /secure/path/remus-relay.p12
+```
+
+Configure coturn separately using TURN REST authentication and the **same
+ASCII hex secret** as `REMUS_AUTO_TURN_SECRET`. Use a separate coturn instance
+and UDP relay range if retaining the legacy fixed-credential TURN service.
+For the app's current default server and automatic TURN port, the relevant
+settings are:
+
+```ini
+listening-port=3479
+realm=relay.tabulaconnect.com
+external-ip=PUBLIC_IPV4
+use-auth-secret
+static-auth-secret=REPLACE_WITH_SAME_TURN_REST_SECRET
+min-port=49201
+max-port=49250
+user-quota=2
+total-quota=8
+max-bps=131072
+bps-capacity=262144
+no-cli
+no-tcp
+no-multicast-peers
+no-tcp-relay
+```
+
+Protect that configuration file (for example, mode `0600`), apply access
+controls and quotas, and start coturn using your distribution's service
+instructions. Ensure its relay address is reachable at `PUBLIC_IPV4` and that
+the configured UDP relay ports are open. Relay and TURN are separate services;
+neither is deployed by the Android build. Rotate the shared TURN REST secret on
+both services together. Carrier or network UDP restrictions may prevent calls.
+
 Native-client containment and the Onboard keyboard require a Linux X11
 session and the installed runtime packages. A desktop shell build alone does
 not install them or produce a bootable phone OS.
+
+For fast everyday UI and app testing on Linux, use:
+
+```sh
+bash scripts/native-shell.sh check
+bash scripts/native-shell.sh
+```
+
+This builds for the host CPU and starts a portrait desktop window with a
+private session bus and separate persistent test data in
+`~/.local/share/tabulaos-native-test` (or under `XDG_DATA_HOME`).
+`MOBILE_OS_NATIVE_PROFILE` overrides that test directory. Native clients
+must be installed on the host; missing clients report an error when opened.
+On Ubuntu/Mint, install the Home clients with:
+
+```sh
+sudo apt-get install thunar lollypop gnome-maps gnote gnome-calculator gthumb \
+  gnome-calls chatty cheese geary epiphany-browser gnome-contacts \
+  gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
+```
+
+Home backgrounds apps; different apps can stay open and resume from their tiles.
+The shell uses dark mode only. Home shows its large clock once; native apps
+show time in the bottom navigation bar. The battery bar remains visible.
+Settings opens Tabula preferences with a GNOME Settings button; battery
+percentage defaults to off and its toggle is saved across restarts.
+The keyboard starts hidden and is positioned before being shown; manually
+showing it keeps it open until explicitly hidden.
+This is not a sandbox: hardware and power controls affect the host, and
+system services such as the deployed clock scheduler are not provisioned.
+
+Keep ARM64 as the deployment target and check it separately:
+
+```sh
+bash os/virtual-phone/build-shell-arm64.sh --release
+bash scripts/virtual-phone.sh run
+```
+
+The cross-build requires the provisioned ARM64 sysroot. Rebuild the VM bundle
+with `os/virtual-phone/build-bundle-linux.sh` to test new ARM64 changes;
+launching an existing bundle does not update its shell. Native desktop testing
+does not validate ARM64 execution or OnePlus hardware.
 
 On a Linux host, `scripts/virtual-phone.sh` launches an existing virtual-phone
 boot bundle (default `~/mobile-os-qemu`); the PowerShell launchers remain for
 Windows hosts. The bundle itself can be rebuilt on a Linux x86_64 host with
 the `os/virtual-phone` scripts `provision-build-root.sh`,
 `build-shell-arm64.sh` and `build-bundle-linux.sh`; see the bring-up
-documentation for the procedure and its limits.
+documentation for the procedure and its limits. The image builder checks
+the RTC driver directly in uncompressed CPIO initramfs files, falling back
+to `lsinitramfs` for other formats.
 
-Handset preparation scripts are intended for an ARM64 Linux build host.
+Handset kernel and module build scripts currently require an ARM64 Linux host.
+Pinned handset sources can be fetched on Linux x86_64 or ARM64, and the
+diagnostic initramfs can also be cross-built on x86_64 Linux.
 Read the bring-up documentation before running them. Rootfs archives and
 unsigned offline reference reconstructions are not installable handset images.
+The existing-system userspace installer selects available legacy or `t64`
+library packages after refreshing APT metadata; it does not install a kernel.
 Physical-device boot or partition writes require a separately reviewed,
 explicitly authorized procedure and a verified recovery path.

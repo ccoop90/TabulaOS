@@ -322,6 +322,8 @@ pub struct ScrollBar {
     /// Whether to enable drag scrolling
     #[live(false)]
     drag_scrolling: bool,
+    #[live]
+    mouse_drag_children: bool,
     /// Whether the bar fades out once scrolling stops and the pointer leaves it.
     #[live(true)]
     auto_hide: bool,
@@ -1014,7 +1016,10 @@ impl ScrollBar {
         // A cancellation is terminal cleanup of this box's own press: it is
         // never an unrelated mouse gesture, so no held mouse stops it.
         let touch_event = matches!(event, Event::TouchUpdate(_) | Event::FingerCancel(_));
-        if !touch_event && cx.fingers.is_mouse_held_outside(&[scroll_area]) {
+        if !touch_event
+            && !self.mouse_drag_children
+            && cx.fingers.is_mouse_held_outside(&[scroll_area])
+        {
             if matches!(self.scroll_state, ScrollState::Drag { .. }) {
                 self.scroll_state = ScrollState::Stopped;
                 if self.overscroll != 0.0 {
@@ -1025,7 +1030,12 @@ impl ScrollBar {
             return;
         }
 
-        match event.hits(cx, scroll_area) {
+        let hit = if self.mouse_drag_children {
+            event.hits_with_capture_overload(cx, scroll_area, true)
+        } else {
+            event.hits(cx, scroll_area)
+        };
+        match hit {
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
                 let abs = match self.axis {
                     ScrollAxis::Horizontal => fe.abs.x,
@@ -1535,7 +1545,7 @@ mod pointer_capture_tests {
 
     /// A 300x200 box holding 1000 points of content, so it really scrolls,
     /// with a button under it to hold the pointer with.
-    fn scene(cx: &mut Cx) -> WidgetRef {
+    fn scene(cx: &mut Cx, mouse_drag_children: bool) -> WidgetRef {
         cx.with_vm(|vm| {
             let value = crate::script_eval!(vm, {
                 use mod.prelude.widgets.*
@@ -1548,6 +1558,7 @@ mod pointer_capture_tests {
                         width: 300.
                         height: 200.
                         flow: Down
+                        scroll_bars.scroll_bar_y.mouse_drag_children: #(mouse_drag_children)
                         inner := Button{width: 100. height: 40. text: "inner"}
                         tall := View{width: Fill height: 1000.}
                     }
@@ -1702,16 +1713,21 @@ mod pointer_capture_tests {
             .y
     }
 
-    fn start(cx: &mut Cx) -> (WidgetRef, WidgetRef, WidgetRef) {
+    fn start_with_mouse_children(cx: &mut Cx, enabled: bool)
+        -> (WidgetRef, WidgetRef, WidgetRef) {
         cx.init_cx_os();
         cx.with_vm(crate::script_mod);
-        let root = scene(cx);
+        let root = scene(cx, enabled);
         let mut target = Target::new(cx);
         target.draw(cx, &root);
         let page = root.widget(cx, ids!(page));
         let grab = root.widget(cx, ids!(grab));
         assert_eq!(scroll_y(&page), 0.0, "starts at the top");
         (root, page, grab)
+    }
+
+    fn start(cx: &mut Cx) -> (WidgetRef, WidgetRef, WidgetRef) {
+        start_with_mouse_children(cx, false)
     }
 
     /// The control: with nothing else holding the pointer, a drag upward over
@@ -1760,6 +1776,20 @@ mod pointer_capture_tests {
         // the button's capture on the release, so the pointer stays locked for
         // the rest of this `Cx`.
         cx.fingers.first_mouse_button = None;
+    }
+
+    #[test]
+    fn an_opted_in_page_scrolls_when_a_mouse_drag_starts_on_a_button() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (root, page, _grab) = start_with_mouse_children(&mut cx, true);
+        let inner = root.widget(&cx, ids!(inner));
+        let on_inner = middle(&cx, &inner);
+        hold(&mut cx, &root, on_inner);
+        assert!(cx.fingers.is_mouse_held_outside(&[page.area()]));
+        send(&mut cx, &root, mouse_move(dvec2(on_inner.x, on_inner.y - 60.0)));
+        send(&mut cx, &root, release(dvec2(on_inner.x, on_inner.y - 60.0)));
+        cx.fingers.first_mouse_button = None;
+        assert_eq!(scroll_y(&page), 60.0);
     }
 
     /// Only the mouse locks. A finger held on a control does not stop a drag

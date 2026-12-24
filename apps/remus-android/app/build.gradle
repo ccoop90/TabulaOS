@@ -1,0 +1,79 @@
+plugins {
+    id 'com.android.application'
+}
+
+def repoRoot = rootProject.projectDir.toPath().resolve('../..').normalize().toFile()
+def releaseVersion = new File(repoRoot, 'REMUS_VERSION').getText('UTF-8').trim()
+if (!(releaseVersion ==~ /[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?/)) {
+    throw new GradleException('Invalid Remus release version')
+}
+
+android {
+    namespace 'org.tabula.remus'
+    compileSdk 35
+    ndkVersion '27.2.12479018'
+
+    defaultConfig {
+        applicationId 'org.tabula.remus'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName releaseVersion
+        testInstrumentationRunner 'org.tabula.remus.CallSmokeRunner'
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir('generated/remusJni')
+}
+
+dependencies {
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    implementation 'com.google.zxing:core:3.5.3'
+    implementation 'io.github.webrtc-sdk:android:150.7871.10'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}
+
+def nativeManifest = new File(repoRoot, 'crates/remus-android/Cargo.toml')
+def nativeTargets = [
+    [task: 'Arm64', target: 'aarch64-linux-android', abi: 'arm64-v8a', linker: 'aarch64-linux-android26-clang', env: 'CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER'],
+    [task: 'X86_64', target: 'x86_64-linux-android', abi: 'x86_64', linker: 'x86_64-linux-android26-clang', env: 'CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER']
+]
+
+nativeTargets.each { target ->
+    tasks.register("buildRemus${target.task}", Exec) {
+        workingDir repoRoot
+        environment target.env,
+            new File(android.ndkDirectory, "toolchains/llvm/prebuilt/linux-x86_64/bin/${target.linker}").absolutePath
+        environment 'RUSTFLAGS', ((System.getenv('RUSTFLAGS') ?: '') + ' -C link-arg=-Wl,-z,max-page-size=16384').trim()
+        commandLine 'cargo', 'build', '--locked', '--release', '--target', target.target,
+            '--manifest-path', nativeManifest.absolutePath
+        doLast {
+            copy {
+                from new File(repoRoot, "crates/remus-android/target/${target.target}/release/libremus_android.so")
+                into layout.buildDirectory.dir("generated/remusJni/${target.abi}")
+            }
+        }
+    }
+}
+
+tasks.named('preBuild').configure {
+    dependsOn nativeTargets.collect { tasks.named("buildRemus${it.task}") }
+}
+
+tasks.register('buildRemusHost', Exec) {
+    workingDir repoRoot
+    commandLine 'cargo', 'build', '--locked', '--manifest-path', nativeManifest.absolutePath
+}
+
+tasks.withType(Test).configureEach {
+    dependsOn tasks.named('buildRemusHost')
+    systemProperty 'java.library.path', new File(repoRoot, 'crates/remus-android/target/debug').absolutePath
+}

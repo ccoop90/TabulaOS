@@ -34,6 +34,14 @@ if command -v pulseaudio >/dev/null 2>&1; then
     pulseaudio --start --exit-idle-time=-1
 fi
 
+if command -v gnome-keyring-daemon >/dev/null 2>&1; then
+    keyring_environment=$(gnome-keyring-daemon --start --components=secrets 2>/dev/null || :)
+    if [ -n "$keyring_environment" ]; then
+        eval "$keyring_environment"
+        dbus-update-activation-environment GNOME_KEYRING_CONTROL
+    fi
+fi
+
 xset s off
 xset -dpms
 openbox --config-file /usr/local/lib/mobile-os-shell/openbox.xml &

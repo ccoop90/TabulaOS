@@ -7,7 +7,6 @@ Conflicts=getty@tty1.service display-manager.service
 [Service]
 Type=simple
 User=mobile
-PAMName=login
 WorkingDirectory=/home/mobile
 Environment=RUST_LOG=info
 Environment=HOME=/home/mobile
@@ -15,17 +14,11 @@ Environment=XDG_SESSION_TYPE=x11
 Environment=MOBILE_OS_RENDERER=auto
 Environment=MOBILE_OS_FIRST_RUN=1
 Environment=MOBILE_OS_NATIVE_APP_HOST=/usr/local/lib/mobile-os-shell/runtime/native-app-host.py
-ExecStart=/usr/bin/xinit /usr/local/lib/mobile-os-shell/mobile-os-session.sh -- :0 vt1 -keeptty -nolisten tcp -s 0 -dpms
+ExecStart=/usr/bin/xinit /usr/local/lib/mobile-os-shell/mobile-os-session.sh -- :0 -nolisten tcp -s 0 -dpms
 Restart=on-failure
 RestartSec=2
-StandardInput=tty
-StandardOutput=journal
-StandardError=journal
-TTYPath=/dev/tty1
-TTYReset=yes
-TTYVHangup=yes
-TTYVTDisallocate=no
-UtmpIdentifier=tty1
+StandardOutput=append:/var/log/mobile-os-shell.log
+StandardError=append:/var/log/mobile-os-shell.log
 
 [Install]
 WantedBy=graphical.target

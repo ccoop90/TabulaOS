@@ -108,7 +108,9 @@ chroot "$ROOTFS_DIR" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
     udev \
     kmod
 chroot "$ROOTFS_DIR" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    python3-gi python3-dbus libglib2.0-bin gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core dbus-x11 polkitd \
+    python3-gi python3-dbus python3-qrcode libglib2.0-bin gir1.2-gtk-3.0 gir1.2-atspi-2.0 gir1.2-gstreamer-1.0 \
+    gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad at-spi2-core dbus-x11 polkitd \
     wmctrl xdotool x11-utils onboard onboard-data mousepad evince ristretto vlc xarchiver libreoffice libreoffice-gtk3 \
     geary epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
     xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk \
@@ -126,6 +128,10 @@ install -D -m 0755 "$SCRIPT_DIR/update-userspace.sh" \
     "$ROOTFS_DIR/usr/local/sbin/mobile-os-update"
 install -D -m 0644 "$SCRIPT_DIR/mobile-os-shell.service" \
     "$ROOTFS_DIR/etc/systemd/system/mobile-os-shell.service"
+install -D -m 0644 "$SCRIPT_DIR/Xwrapper.config" \
+    "$ROOTFS_DIR/etc/X11/Xwrapper.config"
+install -D -m 0644 "$SCRIPT_DIR/20-tabula-msm.conf" \
+    "$ROOTFS_DIR/etc/X11/xorg.conf.d/20-tabula-msm.conf"
 
 if [ ! -x "$ROOTFS_DIR/lib/ld-linux-aarch64.so.1" ]; then
     echo "error: rootfs lacks the AArch64 dynamic loader" >&2

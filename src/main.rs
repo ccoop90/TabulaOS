@@ -100,27 +100,17 @@ struct ShellColors {
     toolbar: Vec4,
 }
 
-fn shell_colors(cx: &mut Cx) -> ShellColors {
-    shell_colors_for(base_theme(cx))
+fn shell_colors(_cx: &mut Cx) -> ShellColors {
+    shell_colors_dark()
 }
 
-fn shell_colors_for(theme: BaseTheme) -> ShellColors {
-    if theme == BaseTheme::Light {
-        ShellColors {
-            background: vec4(0.949, 0.949, 0.949, 1.0),
-            text: vec4(0.125, 0.125, 0.125, 1.0),
-            hover: vec4(0.84, 0.84, 0.84, 1.0),
-            line: vec4(0.40, 0.40, 0.40, 1.0),
-            toolbar: vec4(0.90, 0.90, 0.90, 1.0),
-        }
-    } else {
-        ShellColors {
-            background: vec4(0.239, 0.239, 0.239, 1.0),
-            text: vec4(1.0, 1.0, 1.0, 1.0),
-            hover: vec4(0.314, 0.314, 0.314, 1.0),
-            line: vec4(0.6, 0.6, 0.6, 1.0),
-            toolbar: vec4(0.125, 0.129, 0.141, 1.0),
-        }
+fn shell_colors_dark() -> ShellColors {
+    ShellColors {
+        background: vec4(16.0 / 255.0, 17.0 / 255.0, 20.0 / 255.0, 1.0),
+        text: vec4(236.0 / 255.0, 234.0 / 255.0, 228.0 / 255.0, 1.0),
+        hover: vec4(46.0 / 255.0, 50.0 / 255.0, 59.0 / 255.0, 1.0),
+        line: vec4(46.0 / 255.0, 50.0 / 255.0, 59.0 / 255.0, 1.0),
+        toolbar: vec4(23.0 / 255.0, 25.0 / 255.0, 30.0 / 255.0, 1.0),
     }
 }
 
@@ -132,6 +122,12 @@ script_mod! {
     let ShellHover = #(shell_colors(vm.cx_mut()).hover)
     let ShellLine = #(shell_colors(vm.cx_mut()).line)
     let ShellToolbar = #(shell_colors(vm.cx_mut()).toolbar)
+    let SlateGraphite = #x1b1e24
+    let SlateAmber = #xd49a42
+    let SlateSteel = #x283645
+    let SlateIndigo = #x243b55
+    let SlatePassive = #x15171c
+    let SlatePassiveLine = #x262a33
 
     let CalendarDay = View{
         width: Fill
@@ -175,13 +171,102 @@ script_mod! {
         draw_bg +: {
             shell_bg: uniform(ShellBg)
             shell_hover: uniform(ShellHover)
-            shell_line: uniform(ShellText)
+            shell_line: uniform(ShellLine)
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                 sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
                 sdf.fill(mix(self.shell_bg, self.shell_hover, max(max(self.hover, self.focus), self.down)))
                 sdf.rect(0.0, self.rect_size.y - 10.0, self.rect_size.x, 2.0)
                 sdf.fill(self.shell_line)
+                return sdf.result
+            }
+        }
+    }
+
+    let SlateTile = Button{
+        width: Fill
+        height: Fill
+        enable_long_press: true
+        padding: Inset{left: 14 right: 14 top: 14 bottom: 14}
+        align: Align{x: 0.0 y: 0.0}
+        draw_text +: {
+            color: ShellText
+            color_hover: ShellText
+            color_down: ShellText
+            color_focus: ShellText
+            text_style: theme.font_bold{font_size: 15}
+        }
+        draw_bg +: {
+            color: uniform(ShellToolbar)
+            color_hover: uniform(ShellToolbar)
+            color_down: uniform(ShellToolbar)
+            color_focus: uniform(ShellToolbar)
+            border_color: uniform(ShellLine)
+            border_color_hover: uniform(ShellText)
+            border_color_down: uniform(ShellText)
+            border_color_focus: uniform(ShellText)
+            border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+            border_radius: uniform(0.0)
+            border_size: uniform(1.0)
+        }
+        animator +: {
+            hover: {
+                off: AnimatorState{
+                    from: {all: Forward{duration: 0.08}}
+                    apply: {draw_bg: {down: 0.0, hover: 0.0} draw_text: {down: 0.0, hover: 0.0}}
+                }
+                on: AnimatorState{
+                    from: {all: Forward{duration: 0.08}}
+                    apply: {draw_bg: {down: 0.0, hover: 1.0} draw_text: {down: 0.0, hover: 1.0}}
+                }
+                down: AnimatorState{
+                    from: {all: Forward{duration: 0.08}}
+                    apply: {draw_bg: {down: 1.0, hover: 1.0} draw_text: {down: 1.0, hover: 1.0}}
+                }
+            }
+        }
+    }
+
+    let SlateCommunication = SlateTile{
+        draw_bg +: {
+            slate_graphite: uniform(SlateGraphite)
+            slate_amber: uniform(SlateAmber)
+            slate_line: uniform(ShellLine)
+            slate_ink: uniform(ShellText)
+            pixel: fn() {
+                if self.pos.x * self.rect_size.x < 2.0 {
+                    return self.slate_amber
+                }
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                sdf.fill(self.slate_graphite)
+                sdf.rect(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0)
+                sdf.stroke(mix(self.slate_line, self.slate_ink, max(max(self.hover, self.focus), self.down)), 1.0)
+                return sdf.result
+            }
+        }
+    }
+
+    let SlateGallery = SlateTile{
+        draw_bg +: {
+            slate_surface: uniform(SlatePassive)
+            slate_line: uniform(SlatePassiveLine)
+            slate_ink: uniform(ShellText)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                sdf.fill(self.slate_surface)
+                sdf.rect(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0)
+                sdf.stroke(mix(self.slate_line, self.slate_ink, max(max(self.hover, self.focus), self.down)), 1.0)
+                let x = self.rect_size.x - 42.0
+                sdf.rect(x, 16.0, 24.0, 18.0)
+                sdf.stroke(self.slate_ink, 1.0)
+                sdf.circle(x + 17.0, 21.0, 2.0)
+                sdf.fill(self.slate_ink)
+                sdf.rect(x + 4.0, 27.0, 6.0, 3.0)
+                sdf.fill(self.slate_ink)
+                sdf.rect(x + 10.0, 25.0, 5.0, 5.0)
+                sdf.fill(self.slate_ink)
                 return sdf.result
             }
         }
@@ -232,14 +317,14 @@ script_mod! {
 
     let ClockLink = Button{
         width: Fill
-        height: 54
+        height: 96
         padding: 0
         align: Align{x: 0.0 y: 0.5}
         draw_text +: {
             color: ShellText
             color_hover: ShellText
             color_down: ShellText
-            text_style: theme.font_regular{font_size: 40}
+            text_style: theme.font_regular{font_size: 64}
         }
         draw_bg +: {
             color: uniform(ShellBg)
@@ -311,6 +396,17 @@ script_mod! {
                             }
                         }
                     }
+                    system_status := View{
+                        visible: false
+                        width: Fill height: 28 flow: Right
+                        padding: Inset{left: 12 right: 12}
+                        show_bg: true draw_bg.color: ShellToolbar
+                        View{width: Fill height: Fill}
+                        status_battery := Label{
+                            width: Fit height: Fill align: Align{y: 0.5}
+                            text: "Battery unavailable" draw_text +: {color: ShellText}
+                        }
+                    }
                     shell_content_scroll := ScrollYView{
                         width: Fill
                         height: Fill
@@ -320,8 +416,8 @@ script_mod! {
                         width: Fill
                         height: Fill
                         flow: Down
-                        spacing: 14
-                        padding: 24
+                        spacing: 8
+                        padding: 16
                         show_bg: true
                         draw_bg.color: ShellBg
 
@@ -351,11 +447,16 @@ script_mod! {
                                     text: "9:41 AM"
                                     draw_text +: {
                                         color: ShellText
-                                        text_style: theme.font_regular{font_size: 40}
+                                        text_style: theme.font_regular{font_size: 64}
                                     }
+                                }
+                                home_date := Label{
+                                    width: Fill height: 24 text: ""
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 15}}
                                 }
                             }
                             weather_box := View{
+                                visible: false
                                 width: 144
                                 height: 100
                                 flow: Right
@@ -623,20 +724,28 @@ script_mod! {
 
                         calendar_panel := RoundedView{
                             width: Fill
-                            height: 172
+                            height: 112
                             flow: Down
                             spacing: 4
-                            padding: 0
+                            padding: 12
                             draw_bg +: {
-                                color: ShellBg
+                                color: SlateIndigo
                                 border_radius: 0
                                 border_size: 0
                                 border_color: #x161616
                             }
                             calendar_month := CalendarOpenButton{
-                                text: "October 2026 · Open"
+                                height: 32
+                                align: Align{x: 0.0 y: 0.5}
+                                draw_bg +: {
+                                    color: uniform(SlateIndigo)
+                                    color_hover: uniform(SlateIndigo)
+                                    color_down: uniform(SlateIndigo)
+                                }
+                                text: "NEXT EVENT"
                             }
                             View{
+                                visible: false
                                 width: Fill
                                 height: 22
                                 flow: Right
@@ -649,6 +758,7 @@ script_mod! {
                                 saturday_label := Label{width: Fill align: Align{x: 0.5 y: 0.5} text: "Sa" draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 11}}}
                             }
                             calendar_days := View{
+                                visible: false
                                 width: Fill
                                 height: 32
                                 flow: Down
@@ -658,6 +768,7 @@ script_mod! {
                                 }
                             }
                             events_title := Label{
+                                visible: false
                                 height: 18
                                 text: "UP NEXT"
                                 draw_text +: {
@@ -675,12 +786,11 @@ script_mod! {
                                     text_style: theme.font_regular{font_size: 11}
                                 }
                             }
-                            View{width: Fill height: 1 show_bg: true draw_bg.color: ShellLine}
                         }
 
                         utility_title := Label{
-                            height: 16
-                            text: "APPS"
+                            height: 24
+                            text: "SLATES"
                             draw_text +: {
                                 color: ShellText
                                 text_style: theme.font_bold{font_size: 11}
@@ -693,6 +803,7 @@ script_mod! {
                             spacing: 8
                             clip_y: true
                             scroll_bars.scroll_bar_y.show_handle: false
+                            scroll_bars.scroll_bar_y.mouse_drag_children: true
                             utility_status := Label{
                                 width: Fill
                                 height: Fit
@@ -715,10 +826,45 @@ script_mod! {
                                 first_run_settings := PhoneActionButton{text: "Open Settings"}
                                 first_run_continue := PhoneActionButton{text: "I have read this"}
                             }
+                            home_slates := View{
+                                width: Fill height: Fit flow: Down spacing: 8
+                                slate_communications := View{width: Fill height: 180 flow: Right spacing: 8
+                                    slate_messages := SlateCommunication{
+                                        text: "MESSAGES"
+                                    }
+                                    slate_phone := SlateCommunication{
+                                        text: "PHONE"
+                                    }
+                                }
+                                slate_ambient := View{width: Fill height: 180 flow: Right spacing: 8
+                                    slate_weather := SlateTile{
+                                        text: "WEATHER\nLoading..."
+                                        draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
+                                    }
+                                    slate_audio := SlateTile{
+                                        text: "AUDIO"
+                                        draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
+                                    }
+                                }
+                                slate_remus := SlateCommunication{height: 96 text: "REMUS"}
+                                slate_gallery := SlateGallery{height: 180 text: "GALLERY"}
+                                slate_all_apps := SlateTile{
+                                    height: 56 text: "SETTINGS & ALL APPS  →"
+                                    draw_bg +: {
+                                        color: uniform(SlatePassive)
+                                        color_hover: uniform(SlatePassive)
+                                        color_down: uniform(SlatePassive)
+                                        color_focus: uniform(SlatePassive)
+                                        border_color: uniform(SlatePassiveLine)
+                                    }
+                                }
+                            }
                                 power_settings := View{
                                     visible: false
                                     width: Fill height: Fit flow: Down spacing: 8
                                     Label{width: Fill height: Fit text: "SETTINGS"}
+                                    battery_percentage_toggle := PhoneActionButton{text: "Battery percentage: Off"}
+                                    system_settings := PhoneActionButton{text: "GNOME Settings"}
                                     settings_refresh := PhoneActionButton{text: "Refresh hardware status"}
                                     settings_result := Label{width: Fill height: Fit max_lines: 80 text: "Actions require supported drivers and authorized system services."}
                                     Label{width: Fill height: Fit text: "WI-FI"}
@@ -777,7 +923,7 @@ script_mod! {
                                         cancel_power := UtilityTile{text: "Cancel"}
                                     }
                                 }
-                            app_tiles := View{width: Fill height: Fit flow: Down spacing: 8
+                            app_tiles := View{visible: false width: Fill height: Fit flow: Down spacing: 8
                             View{width: Fill height: 68 flow: Right spacing: 12
                                 phone_button := UtilityTile{text: "PHONE"}
                                 messages_button := UtilityTile{text: "MESSAGES"}
@@ -806,7 +952,7 @@ script_mod! {
                             View{width: Fill height: 68 flow: Right spacing: 12
                                 settings_button := UtilityTile{text: "SETTINGS"}
                                 connectivity_button := UtilityTile{text: "DEVICE STATUS"}
-                                appearance_button := UtilityTile{text: "LIGHT THEME"}
+                                View{width: Fill height: 68}
                             }
                             Label{
                                 width: Fill height: Fit max_lines: 8
@@ -931,7 +1077,7 @@ pub struct App {
     #[rust]
     battery_display: Option<(f32, battery::Band)>,
     #[rust]
-    theme_refresh_pending: bool,
+    show_battery_percentage: bool,
     #[rust]
     app_usage: Option<AppUsage>,
     #[rust]
@@ -956,7 +1102,58 @@ fn first_run_needed(state: Option<&str>) -> Result<bool, &'static str> {
     }
 }
 
+fn battery_percentage_setting(state: Option<&str>) -> Result<bool, &'static str> {
+    match state {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err("Invalid battery percentage setting."),
+    }
+}
+
+fn format_clock_time(hour: u32, minute: u32) -> String {
+    let display_hour = match hour % 12 {
+        0 => 12,
+        value => value,
+    };
+    format!("{display_hour}:{minute:02} {}", if hour < 12 { "AM" } else { "PM" })
+}
+
+fn format_home_clock(hour: u32, minute: u32) -> String {
+    let display_hour = match hour % 12 {
+        0 => 12,
+        value => value,
+    };
+    format!("{display_hour}:{minute:02}")
+}
+
+fn home_slate_size(width: f64) -> f64 {
+    ((width - 40.0) / 2.0).max(0.0)
+}
+
+fn format_slate_weather(text: &str) -> String {
+    format!("WEATHER\n{}", text.strip_prefix("Weather\n").unwrap_or(text))
+}
+
 impl App {
+    fn refresh_navigation_clock(&mut self, cx: &mut Cx) {
+        let now = makepad_civil_time::local_now();
+        let text = if self.current_screen == AppScreen::Home
+            && !self.ui.widget(cx, ids!(power_settings)).visible()
+        {
+            "Home".to_string()
+        } else {
+            format_clock_time(now.hour, now.minute)
+        };
+        self.ui.label(cx, ids!(navigation_title)).set_text(cx, &text);
+    }
+
+    fn refresh_battery_preference(&mut self, cx: &mut Cx) {
+        self.ui.widget(cx, ids!(system_status)).set_visible(cx, self.show_battery_percentage);
+        self.ui.button(cx, ids!(battery_percentage_toggle)).set_text(
+            cx, if self.show_battery_percentage { "Battery percentage: On" } else { "Battery percentage: Off" });
+        self.update_battery_bar(cx);
+    }
+
     fn refresh_app_tiles(&mut self, cx: &mut Cx) {
         let ordered = self.app_usage.clone().unwrap_or_default().ordered();
         for (slot, (_, _, label)) in home_app_slots().into_iter().zip(ordered) {
@@ -982,24 +1179,15 @@ impl App {
         Ok(())
     }
 
-    fn apply_shell_theme(&mut self, cx: &mut Cx, theme: BaseTheme) {
-        set_base_theme(cx, theme);
-        self.ui.button(cx, ids!(appearance_button)).set_text(
-            cx,
-            if theme == BaseTheme::Light { "DARK THEME" } else { "LIGHT THEME" },
-        );
-        self.calendar_day = None;
-        self.theme_refresh_pending = true;
-        cx.request_style_reload();
-    }
-
     fn show_home(&mut self, cx: &mut Cx) {
         self.refresh_app_tiles(cx);
         self.pending_power = None;
         self.ui
             .widget(cx, ids!(power_settings))
             .set_visible(cx, false);
-        self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, true);
+        self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, false);
+        self.ui.widget(cx, ids!(home_slates)).set_visible(cx, true);
+        self.ui.button(cx, ids!(slate_all_apps)).set_text(cx, "SETTINGS & ALL APPS  →");
         self.current_screen = AppScreen::Home;
         self.restore_shell_content(cx);
         self.ui.widget(cx, ids!(header)).set_visible(cx, true);
@@ -1015,6 +1203,7 @@ impl App {
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: true});
         scroll.set_scroll_pos(cx, dvec2(0.0, 0.0));
         self.ui.label(cx, ids!(navigation_title)).set_text(cx, "Home");
+        self.ui.redraw(cx);
     }
 
     /// Contained apps hide the scrolling shell; every non-app screen must undo that.
@@ -1043,13 +1232,7 @@ impl App {
             .set_visible(cx, true);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: false});
-        self.ui.label(cx, ids!(navigation_title)).set_text(cx, match screen {
-            AppScreen::Home => "Home",
-            AppScreen::Calendar => "Old Calendar",
-            AppScreen::Clock => "Old Clock",
-            AppScreen::Weather => "Old Weather",
-            AppScreen::NativeReader => "App",
-        });
+        self.refresh_navigation_clock(cx);
         for (id, visible) in [
             (ids!(calendar_app_panel), screen == AppScreen::Calendar),
             (ids!(clock_app_panel), screen == AppScreen::Clock),
@@ -1170,7 +1353,7 @@ impl App {
                 .ok_or_else(|| "Persistent app storage is unavailable.".to_string())
                 .and_then(|store| {
                     self.native_apps
-                        .launch_client(app_id, store.root().to_path_buf(), base_theme(cx) == BaseTheme::Light)
+                        .launch_client(app_id, store.root().to_path_buf())
                 })?;
             self.pending_app_usage = HOME_APPS
                 .iter()
@@ -1182,7 +1365,6 @@ impl App {
             self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
             self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
             self.ui.label(cx, ids!(native_app_title)).set_text(cx, name);
-            self.ui.label(cx, ids!(navigation_title)).set_text(cx, name);
             self.ui.label(cx, ids!(native_app_status)).set_text(
                 cx,
                 &format!("Opening {name}… First launch can be slow in the virtual phone."),
@@ -1210,9 +1392,6 @@ impl App {
                     self.ui
                         .label(cx, ids!(native_app_title))
                         .set_text(cx, &title);
-                    self.ui
-                        .label(cx, ids!(navigation_title))
-                        .set_text(cx, &title);
                     self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
                     self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, false);
                     self.ui.label(cx, ids!(native_app_status)).set_text(
@@ -1239,7 +1418,14 @@ impl App {
             }
             Ok(None) => {}
         }
-        if let Some(result) = self.native_apps.poll() {
+        if let Some((foreground, result)) = self.native_apps.poll() {
+            if !foreground {
+                if let Err(error) = result {
+                    log!("mobile-os-shell: background app failed: {error}");
+                    self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
+                }
+                return;
+            }
             self.pending_app_usage = None;
             if self.current_screen == AppScreen::NativeReader {
                 self.show_home(cx);
@@ -1422,6 +1608,7 @@ impl App {
     fn set_weather_status(&mut self, cx: &mut Cx, widget_text: Option<&str>, status: &str) {
         if let Some(text) = widget_text {
             self.ui.button(cx, ids!(weather_widget)).set_text(cx, text);
+            self.ui.button(cx, ids!(slate_weather)).set_text(cx, &format_slate_weather(text));
         }
         self.ui
             .label(cx, ids!(weather_app_status))
@@ -1660,8 +1847,16 @@ impl App {
         let scale = (size.x / 430.0).min(size.y / 900.0).clamp(0.72, 1.5);
         let mut time = self.ui.widget(cx, ids!(time_label));
         script_apply_eval!(cx, time, {
-            draw_text.text_style.font_size: #(40.0 * scale)
+            height: #(96.0 * scale),
+            draw_text.text_style.font_size: #(64.0 * scale)
         });
+        let slate_size = home_slate_size(size.x);
+        for id in [ids!(slate_communications), ids!(slate_ambient)] {
+            let mut row = self.ui.widget(cx, id);
+            script_apply_eval!(cx, row, {height: #(slate_size)});
+        }
+        let mut gallery = self.ui.widget(cx, ids!(slate_gallery));
+        script_apply_eval!(cx, gallery, {height: #(slate_size)});
         let mut month = self.ui.widget(cx, ids!(calendar_month));
         script_apply_eval!(cx, month, {draw_text.text_style.font_size: #(16.0 * scale)});
         let mut events_title = self.ui.widget(cx, ids!(events_title));
@@ -1743,24 +1938,21 @@ impl App {
 
     fn update_clock(&mut self, cx: &mut Cx) {
         let now = makepad_civil_time::local_now();
-        let hour = match now.hour % 12 {
-            0 => 12,
-            hour => hour,
-        };
-        let period = if now.hour < 12 { "AM" } else { "PM" };
-        let time = format!("{hour}:{:02} {period}", now.minute);
+        let time = format_home_clock(now.hour, now.minute);
         let minute_key = (now.year, now.month, now.day, now.hour, now.minute);
 
         if self.event_minute != Some(minute_key) {
             self.ui.button(cx, ids!(time_label)).set_text(cx, &time);
         }
+        self.refresh_navigation_clock(cx);
         let day_key = (now.year, now.month, now.day);
         if self.calendar_day != Some(day_key) {
             self.calendar_day = Some(day_key);
-            self.ui.button(cx, ids!(calendar_month)).set_text(
-                cx,
-                &format!("{} {} · This week", MONTHS[(now.month - 1) as usize], now.year),
-            );
+            let weekday = makepad_civil_time::weekday(
+                makepad_civil_time::from_ymd(now.year, now.month, now.day)) as usize;
+            self.ui.label(cx, ids!(home_date)).set_text(cx, &format!(
+                "{}, {} {}", WEEKDAYS[weekday], MONTHS[(now.month - 1) as usize], now.day
+            ).to_uppercase());
             let day_labels = [
                 ids!(calendar_days.day_1),
                 ids!(calendar_days.day_2),
@@ -1802,6 +1994,10 @@ impl App {
     }
 
     fn activate_utility(&mut self, cx: &mut Cx, name: &str, app_id: &str) {
+        if app_id == "settings" {
+            self.open_power_settings(cx);
+            return;
+        }
         let status = match self.open_client_app(cx, app_id, AppScreen::Home) {
             Ok(status) => status,
             Err(error) => {
@@ -1825,8 +2021,8 @@ impl App {
         self.show_home(cx);
         self.ui.widget(cx, ids!(header)).set_visible(cx, false);
         self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, false);
+        self.ui.widget(cx, ids!(home_slates)).set_visible(cx, false);
         self.ui.widget(cx, ids!(utility_title)).set_visible(cx, false);
-        self.ui.label(cx, ids!(navigation_title)).set_text(cx, "Hardware / Power");
         self.ui
             .widget(cx, ids!(calendar_panel))
             .set_visible(cx, false);
@@ -1837,6 +2033,7 @@ impl App {
         self.ui
             .widget(cx, ids!(power_settings))
             .set_visible(cx, true);
+        self.refresh_navigation_clock(cx);
         self.ui.label(cx, ids!(power_status)).set_text(
             cx,
             "Choose Restart or Shut down, then Confirm. Unsaved work may be lost.",
@@ -1908,6 +2105,11 @@ impl App {
             }
         };
         let (charge, band) = battery::display(state);
+        let text = match state {
+            Some(state) => format!("{}%{}", state.percentage, if state.charging { " charging" } else { "" }),
+            None => "Battery unavailable".to_string(),
+        };
+        self.ui.label(cx, ids!(status_battery)).set_text(cx, &text);
         if self.battery_display == Some((charge, band)) {
             return;
         }
@@ -1927,6 +2129,7 @@ impl App {
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
+        set_base_theme(cx, BaseTheme::Dark);
         #[cfg(target_os = "linux")]
         match fs::read_to_string("/run/mobile-os-power/request") {
             Ok(request) => self.power_key_request = request,
@@ -1939,6 +2142,17 @@ impl MatchEvent for App {
         self.keyboard_layout(cx);
         match DataStore::from_environment() {
             Ok(store) => {
+                match store.read_state("battery-percentage")
+                    .map_err(|error| format!("Cannot read battery percentage setting: {error}"))
+                    .and_then(|state| battery_percentage_setting(state.as_deref()).map_err(str::to_string))
+                {
+                    Ok(show) => self.show_battery_percentage = show,
+                    Err(error) => {
+                        log!("mobile-os-shell: {error}");
+                        self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
+                    }
+                }
+                self.refresh_battery_preference(cx);
                 match store.read_state("app-usage")
                     .map_err(|error| format!("Cannot read app usage: {error}"))
                     .and_then(|state| AppUsage::from_state(state.as_deref()))
@@ -1951,20 +2165,6 @@ impl MatchEvent for App {
                         log!("mobile-os-shell: {error}");
                         self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
                     }
-                }
-                match store.read_state("appearance") {
-                    Ok(Some(value)) if value == "light" => self.apply_shell_theme(cx, BaseTheme::Light),
-                    Ok(Some(value)) if value != "dark" => {
-                        let error = "Invalid appearance setting; using dark theme.";
-                        log!("mobile-os-shell: {error}");
-                        self.ui.label(cx, ids!(utility_status)).set_text(cx, error);
-                    }
-                    Err(error) => {
-                        let error = format!("Cannot read appearance setting: {error}");
-                        log!("mobile-os-shell: {error}");
-                        self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
-                    }
-                    _ => {}
                 }
                 if std::env::var_os("MOBILE_OS_FIRST_RUN").as_deref()
                     == Some(std::ffi::OsStr::new("1"))
@@ -2029,22 +2229,20 @@ impl MatchEvent for App {
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        if self.ui.button(cx, ids!(appearance_button)).clicked(actions) {
-            let theme = if base_theme(cx) == BaseTheme::Light {
-                BaseTheme::Dark
-            } else {
-                BaseTheme::Light
-            };
+        if self.ui.button(cx, ids!(battery_percentage_toggle)).clicked(actions) {
+            let show = !self.show_battery_percentage;
             let result = self.store.as_ref()
                 .ok_or_else(|| "Persistent app storage is unavailable.".to_string())
-                .and_then(|store| store.save_state("appearance", theme.id())
-                    .map_err(|error| format!("Cannot save appearance setting: {error}")));
+                .and_then(|store| store.save_state("battery-percentage", if show { "true" } else { "false" })
+                    .map_err(|error| format!("Cannot save battery percentage setting: {error}")));
             match result {
-                Ok(()) => self.apply_shell_theme(cx, theme),
+                Ok(()) => {
+                    self.show_battery_percentage = show;
+                    self.refresh_battery_preference(cx);
+                }
                 Err(error) => {
                     log!("mobile-os-shell: {error}");
-                    self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
-                    self.ui.widget(cx, ids!(apps_scroll)).set_scroll_pos(cx, Vec2d::default());
+                    self.ui.label(cx, ids!(settings_result)).set_text(cx, &error);
                 }
             }
         }
@@ -2141,6 +2339,7 @@ impl MatchEvent for App {
             }
         }
         for (button, client) in [
+            (ids!(system_settings), "settings"),
             (ids!(bluetooth_pairing), "bluetooth-settings"),
             (ids!(email_accounts), "online-accounts"),
         ] {
@@ -2196,6 +2395,26 @@ impl MatchEvent for App {
         self.handle_keyboard_actions(cx, actions);
         if self.ui.button(cx, ids!(native_app_back)).clicked(actions) {
             self.close_native_app(cx);
+        }
+        if self.ui.button(cx, ids!(slate_all_apps)).clicked(actions) {
+            let expanded = !self.ui.widget(cx, ids!(app_tiles)).visible();
+            self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, expanded);
+            self.ui.button(cx, ids!(slate_all_apps)).set_text(cx,
+                if expanded { "HIDE ALL APPS  ↑" } else { "SETTINGS & ALL APPS  →" });
+        }
+        if self.ui.button(cx, ids!(slate_remus)).clicked(actions) {
+            self.activate_utility(cx, "Remus", "remus");
+        }
+        for (button, name, app_id) in [
+            (ids!(slate_messages), "Messages", "messages"),
+            (ids!(slate_phone), "Phone", "calls"),
+            (ids!(slate_weather), "Weather", "weather"),
+            (ids!(slate_audio), "Audio", "music"),
+            (ids!(slate_gallery), "Gallery", "photos"),
+        ] {
+            if self.ui.button(cx, button).clicked(actions) {
+                self.activate_utility(cx, name, app_id);
+            }
         }
         if self.ui.button(cx, ids!(calendar_month)).clicked(actions) {
             self.activate_utility(cx, "Calendar", "calendar");
@@ -2280,7 +2499,7 @@ impl MatchEvent for App {
             self.save_alarm(cx);
         }
 
-        if !self.theme_refresh_pending {
+        {
             let ordered = self.app_usage.clone().unwrap_or_default().ordered();
             for (button_id, (app_id, name, _)) in home_app_slots().into_iter().zip(ordered) {
                 if self.ui.button(cx, button_id).clicked(actions) {
@@ -2346,14 +2565,6 @@ impl AppMain for App {
             .as_ref()
             .is_some_and(|timer| timer.is_event(event).is_some())
         {
-            if self.theme_refresh_pending {
-                self.theme_refresh_pending = false;
-                self.calendar_day = None;
-                self.battery_display = None;
-                self.refresh_app_tiles(cx);
-                self.update_font_sizes(cx);
-                self.update_battery_bar(cx);
-            }
             self.update_clock(cx);
             self.battery_ticks += 1;
             if self.battery_ticks >= 10 {
@@ -2427,6 +2638,9 @@ impl AppMain for App {
 }
 
 const WEEKDAYS_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const WEEKDAYS: [&str; 7] = [
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+];
 const MONTHS: [&str; 12] = [
     "January",
     "February",
@@ -2823,11 +3037,7 @@ impl App {
     fn update_keyboard_focus(&mut self, cx: &mut Cx) {
         let mut target = String::new();
         if self.current_screen == AppScreen::NativeReader {
-            if let Some(store) = &self.store {
-                let path = store
-                    .root()
-                    .join("native-apps")
-                    .join(format!("surface-{}.input", std::process::id()));
+            if let Some(path) = self.native_apps.input_path() {
                 match fs::read_to_string(path) {
                     Ok(state) => match onboard::NativeInputFocus::parse(&state) {
                         Ok(focus) => {
@@ -3023,8 +3233,10 @@ impl App {
 mod tests {
     use super::{
         calendar_week, compact_json, escape_ical, first_run_needed, format_timer,
-        ical_event_as_legacy_text, json_value, parse_local_event, shell_colors_for,
-        upcoming_local_events, valid_alarm_time, valid_zip, weather_icon_from_nws, BaseTheme,
+        battery_percentage_setting, format_clock_time, format_home_clock, format_slate_weather,
+        home_slate_size,
+        ical_event_as_legacy_text, json_value, parse_local_event, shell_colors_dark,
+        upcoming_local_events, valid_alarm_time, valid_zip, weather_icon_from_nws,
         AppUsage, LocalEvent, Vec4, HOME_APPS,
     };
     use makepad_civil_time::LocalDateTime;
@@ -3049,20 +3261,52 @@ mod tests {
     }
 
     #[test]
-    fn shell_text_contrast_meets_wcag_for_both_themes() {
+    fn battery_percentage_is_opt_in_and_rejects_invalid_saved_state() {
+        assert_eq!(battery_percentage_setting(None), Ok(false));
+        assert_eq!(battery_percentage_setting(Some("false")), Ok(false));
+        assert_eq!(battery_percentage_setting(Some("true")), Ok(true));
+        assert!(battery_percentage_setting(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn clock_formats_midnight_noon_and_afternoon_for_navigation() {
+        assert_eq!(format_clock_time(0, 5), "12:05 AM");
+        assert_eq!(format_clock_time(12, 30), "12:30 PM");
+        assert_eq!(format_clock_time(23, 9), "11:09 PM");
+        assert_eq!(format_home_clock(0, 5), "12:05");
+        assert_eq!(format_home_clock(12, 30), "12:30");
+        assert_eq!(format_home_clock(23, 9), "11:09");
+    }
+
+    #[test]
+    fn slate_weather_does_not_repeat_its_label() {
+        assert_eq!(format_slate_weather("Weather\nOffline"), "WEATHER\nOffline");
+        assert_eq!(format_slate_weather("43°F\nRain"), "WEATHER\n43°F\nRain");
+    }
+
+    #[test]
+    fn home_slate_pairs_are_square_and_fill_the_available_width() {
+        for width in [240.0, 430.0, 800.0] {
+            assert_eq!(home_slate_size(width) * 2.0 + 40.0, width);
+        }
+        assert_eq!(home_slate_size(20.0), 0.0);
+    }
+
+    #[test]
+    fn shell_text_contrast_meets_wcag_for_dark_theme() {
         fn luminance(color: Vec4) -> f32 {
             fn channel(value: f32) -> f32 {
                 if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
             }
             0.2126 * channel(color.x) + 0.7152 * channel(color.y) + 0.0722 * channel(color.z)
         }
-        for theme in [BaseTheme::Dark, BaseTheme::Light] {
-            let colors = shell_colors_for(theme);
+        {
+            let colors = shell_colors_dark();
             for background in [colors.background, colors.hover, colors.toolbar] {
                 let text = luminance(colors.text);
                 let surface = luminance(background);
                 let ratio = (text.max(surface) + 0.05) / (text.min(surface) + 0.05);
-                assert!(ratio >= 4.5, "{theme:?} text contrast: {ratio}");
+                assert!(ratio >= 4.5, "Dark text contrast: {ratio}");
             }
         }
     }

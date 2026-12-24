@@ -71,7 +71,9 @@ run apt-get install -y \
 run apt-get install -y \
     xserver-xorg xinit x11-xserver-utils x11-utils xauth \
     openbox dunst xdotool wmctrl onboard \
-    python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-atspi-2.0 \
+    python3-gi python3-gi-cairo python3-qrcode gir1.2-gtk-3.0 gir1.2-atspi-2.0 gir1.2-gstreamer-1.0 \
+    gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad \
     xdg-desktop-portal xdg-desktop-portal-gtk
 # Native application clients launched by Home.
 run apt-get install -y \

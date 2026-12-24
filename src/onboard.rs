@@ -17,7 +17,7 @@ pub fn settings_keyfile(theme: &Path) -> String {
         "[org/onboard]\n\
          use-system-defaults=false\n\
          show-status-icon=false\n\
-         start-minimized=false\n\
+         start-minimized=true\n\
          show-tooltips=false\n\
          system-theme-tracking-enabled=false\n\
          layout='Phone'\n\
@@ -27,10 +27,12 @@ pub fn settings_keyfile(theme: &Path) -> String {
          force-to-top=true\n\
          window-decoration=false\n\
          docking-enabled=false\n\
+         enable-inactive-transparency=false\n\
          window-handles=''\n\
          \n\
          [org/onboard/auto-show]\n\
          enabled=false\n\
+         hide-on-key-press=false\n\
          \n\
          [org/onboard/keyboard]\n\
          input-event-source='GTK'\n\
@@ -316,33 +318,18 @@ mod host {
         shell: &mut Option<String>,
         bounds: Option<Bounds>,
     ) -> Result<(), String> {
-        run(
-            "gdbus",
-            &[
-                "call",
-                "--session",
-                "--dest",
-                service,
-                "--object-path",
-                "/org/onboard/Onboard/Keyboard",
-                "--method",
-                if bounds.is_some() {
-                    "org.onboard.Onboard.Keyboard.Show"
-                } else {
-                    "org.onboard.Onboard.Keyboard.Hide"
-                },
-            ],
-        )?;
-        let Some((x, y, width, height)) = bounds else {
-            return xdotool(&["windowunmap", window]).map(|_| ());
-        };
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !window_is_viewable(&run("xwininfo", &["-id", window])?) {
-            if Instant::now() >= deadline {
-                return Err("Onboard did not show its keyboard window".into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        if bounds.is_none() {
+            run(
+                "gdbus",
+                &[
+                    "call", "--session", "--dest", service,
+                    "--object-path", "/org/onboard/Onboard/Keyboard",
+                    "--method", "org.onboard.Onboard.Keyboard.Hide",
+                ],
+            )?;
+            return Ok(());
         }
+        let (x, y, width, height) = bounds.unwrap();
         if shell.is_none() {
             let found = xdotool(&["search", "--onlyvisible", "--class", "^mobile-os-shell$"])?;
             let shells: Vec<_> = found.split_whitespace().collect();
@@ -360,6 +347,28 @@ mod host {
             width.to_string(),
             height.to_string(),
         );
+        xdotool(&["windowsize", window, &width, &height,
+            "windowmove", window, &x, &y])?;
+        run(
+            "gdbus",
+            &[
+                "call",
+                "--session",
+                "--dest",
+                service,
+                "--object-path",
+                "/org/onboard/Onboard/Keyboard",
+                "--method",
+                "org.onboard.Onboard.Keyboard.Show",
+            ],
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !window_is_viewable(&run("xwininfo", &["-id", window])?) {
+            if Instant::now() >= deadline {
+                return Err("Onboard did not show its keyboard window".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         xdotool(&[
             "windowsize",
             window,
@@ -461,7 +470,8 @@ mod onboard_tests {
         let keyfile = settings_keyfile(Path::new("/data/keyboard/Gboard.theme"));
         assert!(keyfile.contains("layout='Phone'"));
         assert!(keyfile.contains("theme='/data/keyboard/Gboard.theme'"));
-        assert!(keyfile.contains("[org/onboard/auto-show]\nenabled=false"));
+        assert!(keyfile.contains("[org/onboard/auto-show]\nenabled=false\nhide-on-key-press=false"));
+        assert!(keyfile.contains("start-minimized=true"));
         assert!(keyfile.contains("show-status-icon=false"));
         // Onboard's XInput event filter segfaults on the first touch.
         assert!(keyfile.contains("input-event-source='GTK'"));
@@ -506,6 +516,7 @@ pub struct InputState {
     pub visible: bool,
     pub target: String,
     dismissed: String,
+    manual: bool,
 }
 
 impl InputState {
@@ -516,6 +527,10 @@ impl InputState {
     }
 
     pub fn follow(&mut self, target: String) {
+        if self.manual {
+            self.target = target;
+            return;
+        }
         if target != self.target {
             self.dismissed.clear();
             self.target = target;
@@ -527,6 +542,7 @@ impl InputState {
     }
 
     pub fn hide(&mut self) {
+        self.manual = false;
         self.dismissed = self.target.clone();
         self.visible = false;
     }
@@ -536,6 +552,7 @@ impl InputState {
             self.hide();
         } else {
             self.dismissed.clear();
+            self.manual = true;
             self.visible = true;
         }
     }
@@ -582,6 +599,9 @@ mod tests {
     fn manual_toggle_works_without_accessibility() {
         let mut keyboard = InputState::default();
         keyboard.toggle();
+        keyboard.follow(String::new());
+        assert!(keyboard.visible);
+        keyboard.follow("field".into());
         keyboard.follow(String::new());
         assert!(keyboard.visible);
         keyboard.toggle();

@@ -12,10 +12,17 @@ if [[ $(uname -m) != aarch64 || $(id -u) != 0 ]]; then
     echo "error: run as root in the native ARM64 build VM" >&2
     exit 1
 fi
-for tool in mkfs.ext4 mount tar chroot qemu-img readelf strip lsinitramfs; do
+for tool in mkfs.ext4 mount tar chroot qemu-img readelf strip cpio lsinitramfs; do
     command -v "$tool" >/dev/null || { echo "error: missing $tool" >&2; exit 1; }
 done
-if ! lsinitramfs "/boot/initrd.img-$kernel" | grep 'rtc-pl031\.ko' >/dev/null; then
+has_rtc_driver() {
+    local initrd=$1
+    # Uncompressed newc images can be listed directly, avoiding the slow
+    # per-header scan in unmkinitramfs. Fall back for compressed/concatenated images.
+    cpio -it --quiet < "$initrd" 2>/dev/null | grep 'rtc-pl031\.ko' >/dev/null \
+        || lsinitramfs "$initrd" | grep 'rtc-pl031\.ko' >/dev/null
+}
+if ! has_rtc_driver "/boot/initrd.img-$kernel"; then
     echo "error: initramfs is missing the QEMU ARM RTC driver rtc-pl031" >&2
     exit 1
 fi

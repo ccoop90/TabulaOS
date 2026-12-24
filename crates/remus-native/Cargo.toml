@@ -1,0 +1,10 @@
+[package]
+name = "remus-native"
+version = "0.1.0-experimental"
+edition = "2021"
+publish = false
+
+[dependencies]
+remus-core = { path = "../remus-core" }
+serde_json = "1"
+zeroize = "1"

@@ -28,12 +28,19 @@ checks do not establish that the native candidate can be booted safely.
 
 ## Interface and built-in features
 
+Tabula Remus and other first-party interfaces should follow the same flat,
+dark gray Tabula design across platforms, while retaining accessible contrast
+and platform-native system permission dialogs.
+
 - Home retains Tabula's flat gray style, with a current-week calendar, one
   upcoming local event and an independently scrolling, scrollbar-free app
   grid. App tiles are ordered by confirmed Home launches, recorded locally;
   ties retain the original estimated order. A bottom bar
-  provides Back, Home and keyboard controls. The Light Theme / Dark Theme
-  tile changes the shell palette and remembers the selection.
+  provides Back, Home and keyboard controls. The shell and hosted clients
+  use the dark theme only. Home shows its large clock once; native apps show
+  time in the bottom navigation bar instead of the app name. The battery bar
+  remains visible above apps and the keyboard. Battery percentage is off by
+  default and can be enabled in Tabula Settings; that preference is saved.
 - The OnePlus session shows a one-time safety notice and a Settings link; it
   does not provision credentials, locale or time zone.
 - Home's existing calendar and weather widgets use Tabula's local `.ics` files
@@ -55,7 +62,8 @@ checks do not establish that the native candidate can be booted safely.
   withdraw its own notification. Clock's persistent alerts use a separate
   presenter; application notification delivery and wake remain unverified
   on the handset.
-- Settings opens GNOME Settings; its panels and hardware integration remain
+- Settings opens Tabula's settings, including the battery-percentage toggle
+  and a GNOME Settings button. GNOME's panels and hardware integration remain
   unverified. Tabula Hardware / Power retains the previous controls for Wi-Fi,
   Bluetooth, mobile data/APN, brightness, speaker volume and mute, plus power
   actions. These controls are not proof that OnePlus hardware works.
@@ -82,15 +90,17 @@ client reports an error instead of falling back to an Android app.
 | Notes | Gnote |
 | Calculator | GNOME Calculator |
 | Calendar / Clock / Weather | GNOME Calendar / GNOME Clocks / GNOME Weather |
-| Settings | GNOME Settings |
+| Settings | Tabula preferences and hardware controls, with a GNOME Settings button |
 | Device status | Built into the shell |
 
 The clients share the local Evolution Data Server address book. Native link
 and attachment handoff covers supported HTTP(S), email, SMS, geographic,
 folder and file requests; telephone links require confirmation. App windows
 are managed within the shell with a Back control. Home backgrounds the
-current app; selecting its tile resumes it. Only one app session can be open
-at a time, so it must be closed before opening another. First launch can be
+current app; selecting its tile resumes it. Multiple app sessions can remain
+open; selecting another app backgrounds the previous session without closing
+it. Back closes only the selected app, preserving its normal save prompts.
+First launch can be
 slow under ARM software emulation. This visual containment is
 not a claim of security isolation between applications: clients share the
 local session bus and other desktop services.

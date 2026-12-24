@@ -50,7 +50,9 @@ if grep -qx 'deb https://ports.ubuntu.com/ubuntu-ports noble main universe' /etc
 fi
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    network-manager bluez modemmanager blueman dunst pulseaudio pulseaudio-utils sound-theme-freedesktop python3-gi gir1.2-gtk-3.0 \
+    network-manager bluez modemmanager blueman dunst pulseaudio pulseaudio-utils sound-theme-freedesktop \
+    python3-gi python3-qrcode gir1.2-gtk-3.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-bad-1.0 \
+    gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
     geary epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
     evolution-data-server libfolks-eds26 gnome-contacts libxi6 \
     xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk

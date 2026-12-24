@@ -11,6 +11,9 @@ MAX_REQUEST_BYTES = 16384
 
 
 def socket_path():
+    selected = os.environ.get("MOBILE_OS_APP_SOCKET")
+    if selected:
+        return Path(selected)
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if not runtime:
         raise RuntimeError("The local session has no XDG_RUNTIME_DIR.")

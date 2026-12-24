@@ -47,7 +47,31 @@ validate_aarch64_elf "$SHELL_BINARY"
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 sh "$SCRIPT_DIR/install-runtime.sh" "" --check
 
+select_abi_packages() {
+    ABI_PACKAGES=
+    for base in libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2; do
+        selected=
+        for package in "${base}t64" "$base"; do
+            if ! policy=$(LC_ALL=C apt-cache policy "$package"); then
+                echo "error: unable to inspect package $package" >&2
+                return 1
+            fi
+            candidate=$(printf '%s\n' "$policy" | sed -n 's/^  Candidate: //p')
+            if [ -n "$candidate" ] && [ "$candidate" != "(none)" ]; then
+                selected=$package
+                break
+            fi
+        done
+        if [ -z "$selected" ]; then
+            echo "error: no installable ABI package found for $base" >&2
+            return 1
+        fi
+        ABI_PACKAGES="$ABI_PACKAGES $selected"
+    done
+}
+
 apt-get update
+select_abi_packages
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
     binutils \
     bluez \
@@ -58,15 +82,17 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
     systemd-resolved \
     util-linux
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    python3-gi python3-dbus libglib2.0-bin gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core dbus-x11 polkitd \
+    python3-gi python3-dbus python3-qrcode libglib2.0-bin gir1.2-gtk-3.0 gir1.2-atspi-2.0 gir1.2-gstreamer-1.0 \
+    gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad at-spi2-core dbus-x11 polkitd \
     wmctrl xdotool x11-utils onboard onboard-data mousepad evince ristretto vlc xarchiver libreoffice libreoffice-gtk3 \
     geary epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
     xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk \
     thunar lollypop gnome-maps gnote gnome-calculator gthumb \
     gnome-calls chatty cheese \
     evolution-data-server libfolks-eds26 gnome-contacts \
-    libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libasound2 libgbm1 libx11-6 libxi6 \
-    libxcomposite1 libxdamage1 libxrandr2 libxkbcommon0 libcups2
+    libnss3 libnspr4 libgbm1 libx11-6 libxi6 \
+    libxcomposite1 libxdamage1 libxrandr2 libxkbcommon0 $ABI_PACKAGES
 
 if [ ! -x /usr/bin/xinit ]; then
     echo "error: expected the X11 session launcher at /usr/bin/xinit" >&2
@@ -101,6 +127,10 @@ install -D -m 0755 "$SHELL_BINARY" /usr/local/bin/mobile-os-shell
 install -D -m 0755 "$SCRIPT_DIR/update-userspace.sh" /usr/local/sbin/mobile-os-update
 install -D -m 0644 "$SCRIPT_DIR/mobile-os-shell.service" \
     /etc/systemd/system/mobile-os-shell.service
+install -D -m 0644 "$SCRIPT_DIR/Xwrapper.config" \
+    /etc/X11/Xwrapper.config
+install -D -m 0644 "$SCRIPT_DIR/20-tabula-msm.conf" \
+    /etc/X11/xorg.conf.d/20-tabula-msm.conf
 
 systemctl enable dbus.service
 if [ -f /usr/lib/systemd/system/iwd.service ] || [ -f /lib/systemd/system/iwd.service ]; then
