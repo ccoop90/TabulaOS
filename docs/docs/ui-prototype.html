@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TabulaOS interface prototype</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #3d3d3d; --surface: #3d3d3d; --raised: #3d3d3d;
+      --text: #ffffff; --muted: #e0e0e0; --accent: #87cefa;
+      --on-accent: #172534; --line: #999999;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f2f2f2; --surface: #f2f2f2; --raised: #f2f2f2;
+      --text: #202020; --muted: #484848; --accent: #145da4;
+      --on-accent: #ffffff; --line: #777777;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #070a0e; color: var(--text); font: 16px system-ui, sans-serif; }
+    button, input { font: inherit; }
+    button { color: inherit; cursor: pointer; }
+    button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    .frame { width: min(100%, 430px); height: min(920px, 100dvh); min-height: 480px; margin: auto;
+      background: var(--bg); display: flex; flex-direction: column; overflow: hidden; }
+    .status { border-top: 3px solid #22c55e; padding: 14px 20px 4px; display: flex; justify-content: space-between; font-size: 13px; font-weight: 700; }
+    .screen { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none;
+      flex: 1; padding: 16px 20px 20px; }
+    .screen::-webkit-scrollbar { display: none; }
+    h1 { font-size: 28px; line-height: 1.15; margin: 0 0 6px; letter-spacing: -.03em; }
+    h2 { font-size: 13px; text-transform: uppercase; margin: 20px 0 10px; }
+    p { margin: 0; line-height: 1.4; }
+    .muted, small { color: var(--muted); }
+    small { font-size: 13px; }
+    .card { background: var(--surface); border-bottom: 1px solid var(--line); padding: 8px 0 12px; }
+    .row { display: flex; gap: 12px; align-items: center; }
+    .row > :first-child { flex: 1; }
+    .card strong { display: block; margin: 4px 0; }
+    .event { border-bottom: 1px solid var(--line); }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .app, .nav button, .setting, .action {
+      border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
+      min-height: 48px; background: var(--raised);
+    }
+    .app { display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 6px; min-height: 86px; font-size: 13px; }
+    .icon { display: grid; place-items: center; width: 36px; height: 36px;
+      background: var(--surface); color: var(--accent); font-weight: 800; font-size: 16px; }
+    .nav { display: flex; align-items: center; gap: 8px; padding: 10px 20px 16px; background: var(--surface); }
+    .nav button { padding: 0 14px; }
+    .nav .title { flex: 1; text-align: center; color: var(--muted); font-size: 13px; }
+    .list { display: grid; gap: 8px; }
+    .setting { width: 100%; text-align: left; padding: 12px 2px; display: flex; align-items: center; gap: 10px; }
+    .setting span:first-child { flex: 1; }
+    .action { padding: 12px 18px; background: var(--accent); color: var(--on-accent); font-weight: 700; }
+    .panel { display: grid; gap: 14px; }
+    .line { height: 1px; background: var(--line); margin: 4px 0; }
+    input[type="text"] { width: 100%; border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
+      background: var(--bg); color: var(--text); min-height: 48px; padding: 10px 12px; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); min-height: 48px; }
+    input[type="checkbox"] { width: 22px; height: 22px; accent-color: var(--accent); }
+    .notification { margin-bottom: 14px; border: 1px solid var(--line); }
+    .notification button, .keyboard button { min-height: 48px; }
+    .keyboard { display: none; padding: 10px 12px; background: var(--surface); }
+    .keyboard.visible { display: block; }
+    .keys { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; }
+    .keys span { min-height: 36px; border-bottom: 1px solid var(--line); background: var(--raised); text-align: center; padding-top: 7px; }
+    .keyboard p { margin-bottom: 8px; }
+    .banner { margin: 12px 0 0; color: var(--muted); font-size: 12px; }
+    .is-home .status span:first-child { visibility: hidden; }
+    .is-home .screen { display: flex; flex-direction: column; overflow: hidden; min-height: 0; }
+    .is-home .screen > :not(.app-scroll) { flex-shrink: 0; }
+    .is-home .app-scroll { flex: 1 1 0; min-height: 0; overflow-y: auto;
+      overscroll-behavior: contain; scrollbar-width: none; }
+    .is-home .app-scroll::-webkit-scrollbar { display: none; }
+    .is-home .home-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+    .is-home .home-time { color: var(--text); border: 0; background: none; padding: 0;
+      text-align: left; font-size: 40px; line-height: 1.1; min-height: 48px; }
+    .is-home .home-weather { color: var(--text); border: 0; background: none; text-align: left;
+      min-height: 48px; font-size: 13px; font-weight: 700; }
+    .is-home h2 { font-size: 13px; text-transform: uppercase; margin: 20px 0 10px; }
+    .is-home .week { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; text-align: center; }
+    .is-home .week span { min-height: 38px; display: grid; place-items: center; font-size: 14px; }
+    .is-home .today { color: #172534; background: #87cefa; border-radius: 50%; width: 30px;
+      height: 30px; min-height: 30px !important; justify-self: center; align-self: center; }
+    .is-home .card { border-radius: 0; border: 0; border-bottom: 1px solid var(--line); padding: 8px 0 12px; }
+    .is-home .app, .is-home .nav button {
+      border-radius: 0; border: 0; border-bottom: 1px solid var(--line); text-align: left;
+      align-items: flex-start; justify-content: center; padding: 8px 2px; min-height: 56px;
+      text-transform: uppercase; font-size: 11px;
+    }
+    .is-home .nav button { text-align: center; padding: 8px 12px; min-height: 48px; }
+    .is-home .nav { background: var(--bg); }
+    .is-home .icon { display: none; }
+  </style>
+</head>
+<body>
+<div class="frame" id="frame">
+  <div class="status"><span>9:41</span><span>Prototype &middot; 87%</span></div>
+  <main class="screen" id="screen" aria-live="polite"></main>
+  <div class="keyboard" id="keyboard" aria-label="Illustrative keyboard, not an input method">
+    <p class="row"><small>Keyboard preview</small><button type="button" id="hide-keyboard">Hide</button></p>
+    <div class="keys" aria-hidden="true"><span>Q</span><span>W</span><span>E</span><span>R</span><span>T</span><span>Y</span><span>U</span><span>I</span><span>O</span><span>P</span></div>
+  </div>
+  <nav class="nav" aria-label="System navigation">
+    <button id="back" type="button">Back</button><span class="title" id="title">Home</span>
+    <button id="home" type="button">Home</button>
+  </nav>
+</div>
+<script>
+  const screen = document.getElementById("screen");
+  const frame = document.getElementById("frame");
+  const title = document.getElementById("title");
+  const keyboard = document.getElementById("keyboard");
+  let current = "Home";
+  let history = [];
+  let notifications = true;
+  const icons = {
+    Phone: "Ph", Messages: "Me", Browser: "Br", Camera: "Ca", Email: "Em",
+    Photos: "Ph", Maps: "Ma", Music: "Mu", Calendar: "Ca", Clock: "Cl",
+    Weather: "We", Files: "Fi", Contacts: "Co", Notes: "No", Calculator: "Ca",
+    Settings: "Se", "Device Status": "De"
+  };
+  function homeView() {
+    return `<div class="home-header"><button class="home-time" data-screen="Clock">9:41 AM</button>
+      <button class="home-weather" data-screen="Weather">&#9728; 48&deg;F<br>Clear</button></div>
+      <h2>December 2026 &middot; This week</h2><div class="week" aria-label="Week of December 6">
+      <span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span>
+      <span class="today">6</span><span>7</span><span>8</span><span>9</span><span>10</span><span>11</span><span>12</span></div>
+      <h2>Up next</h2><div class="card event"><small>10:30 AM &middot; Calendar</small>
+      <strong>Project catch-up</strong><small>In 49 minutes</small></div>
+      <h2>Apps</h2><div class="app-scroll"><div class="grid">${Object.entries(icons).map(([name, icon]) =>
+        `<button class="app" data-screen="${name}"><span class="icon">${icon}</span>${name}</button>`).join("")}</div>
+      <p class="banner">Illustrative sample data. This prototype does not control the device.</p></div>`;
+  }
+  function settingsView() {
+    return `<h1>Settings</h1><p class="muted">Device and preferences</p><h2>Categories</h2>
+      <div class="list">${["Network", "Sound", "Display", "System"].map(name =>
+        `<button class="setting" data-screen="${name}"><span>${name}</span><span aria-hidden="true">&rsaquo;</span></button>`).join("")}</div>`;
+  }
+  function categoryView(name) {
+    const content = {
+      Network: `<label class="setting"><span>Wi-Fi<br><small>Example network connected</small></span><input type="checkbox" checked></label>
+        <button class="setting" data-screen="Network details"><span>Wi-Fi networks</span><span>&rsaquo;</span></button>
+        <label class="setting"><span>Bluetooth<br><small>Available devices</small></span><input type="checkbox"></label>`,
+      Sound: `<label>Speaker volume<input type="range" min="0" max="100" value="65"></label>
+        <label class="setting"><span>Mute microphone</span><input type="checkbox"></label>`,
+      Display: `<label>Brightness<input type="range" min="0" max="100" value="70"></label>
+        <button class="setting" id="theme"><span>Appearance<br><small>Switch dark / light</small></span><span>&rsaquo;</span></button>`,
+      System: `<button class="setting" data-screen="Device Status"><span>Device status<br><small>Diagnostics and support</small></span><span>&rsaquo;</span></button>
+        <button class="setting" data-screen="Date and time"><span>Date and time</span><span>&rsaquo;</span></button>`
+    };
+    return `<h1>${name}</h1><p class="muted">Example controls only</p><h2>Preferences</h2><div class="panel">${content[name]}</div>
+      <p class="banner">Changes here are simulated, not applied to system services.</p>`;
+  }
+  function appView(name) {
+    if (name === "Calendar") return `<h1>Calendar</h1><p class="muted">A single-column app screen concept</p>
+      <h2>Today</h2><div class="card event"><small>10:30 AM</small><strong>Project catch-up</strong><small>30 minutes</small></div>
+      <h2>New event</h2><label>Title<input type="text" placeholder="Add a title"></label>
+      <p class="banner">Select the field to preview keyboard space.</p><p><button class="action" type="button">Add event</button></p>`;
+    return `<h1>${name}</h1><p class="muted">Example app surface</p><h2>Overview</h2>
+      <div class="card"><strong>Simple, focused content</strong><small>Secondary actions can live in an overflow menu.</small></div>
+      <h2>Notifications</h2><button class="setting" id="show-notification"><span>Show sample notification</span><span>&rsaquo;</span></button>`;
+  }
+  function render() {
+    keyboard.classList.remove("visible");
+    frame.classList.toggle("is-home", current === "Home");
+    title.textContent = current;
+    screen.innerHTML = current === "Home" ? homeView() : current === "Settings" ? settingsView() :
+      ["Network", "Sound", "Display", "System"].includes(current) ? categoryView(current) : appView(current);
+    if (notifications && current === "Home") screen.insertAdjacentHTML("afterbegin",
+      `<div class="card notification row"><div><strong>Calendar reminder</strong><small>Project catch-up in 49 minutes</small></div>
+       <button id="dismiss" type="button" aria-label="Dismiss sample notification">Dismiss</button></div>`);
+    screen.scrollTop = 0;
+  }
+  function open(name) { if (name === current) return; history.push(current); current = name; render(); }
+  document.addEventListener("click", event => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    if (button.dataset.screen) open(button.dataset.screen);
+    else if (button.id === "back") { current = history.pop() || "Home"; render(); }
+    else if (button.id === "home") { current = "Home"; history = []; render(); }
+    else if (button.id === "theme") {
+      document.documentElement.dataset.theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    } else if (button.id === "dismiss") { notifications = false; render(); }
+    else if (button.id === "show-notification") { notifications = true; current = "Home"; history = []; render(); }
+    else if (button.id === "hide-keyboard") keyboard.classList.remove("visible");
+  });
+  screen.addEventListener("focusin", event => {
+    if (event.target.matches('input[type="text"]')) {
+      keyboard.classList.add("visible");
+      event.target.scrollIntoView({block: "nearest"});
+    }
+  });
+  render();
+</script>
+</body>
+</html>
