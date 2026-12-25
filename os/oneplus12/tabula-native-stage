@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+
+stage=${1:?usage: tabula-native-stage STAGE}
+case "$stage" in
+    systemd) slot=50 ;;
+    kiosk-start) slot=60 ;;
+    kiosk-probe-start) slot=78 ;;
+    kiosk-running)
+        sleep 15
+        slot=80
+        {
+            echo "processes:"
+            timeout 2 ps -eo pid,comm,args 2>&1 \
+                | grep -E 'Xorg|xinit|mobile-os-shell' | grep -v grep || true
+            echo "devices:"
+            ls -la /dev/dri 2>&1 || true
+            ls -la /dev/fb* 2>&1 || true
+            echo "connectors:"
+            for path in /sys/class/drm/card*-*; do
+                [ -e "$path" ] || continue
+                echo "== $path"
+                for field in status enabled modes; do
+                    [ -r "$path/$field" ] && {
+                        echo "$field:"
+                        timeout 1 cat "$path/$field" 2>&1 || true
+                    }
+                done
+            done
+            echo "backlights:"
+            for path in /sys/class/backlight/*; do
+                [ -e "$path" ] || continue
+                echo "== $path"
+                for field in brightness actual_brightness max_brightness; do
+                    [ -r "$path/$field" ] && {
+                        echo "$field:"
+                        timeout 1 cat "$path/$field" 2>&1 || true
+                    }
+                done
+            done
+        } > /tmp/tabula-kiosk-running.log
+        ;;
+    kiosk-stop)
+        slot=70
+        if [ -s /var/log/mobile-os-shell.log ]; then
+            tail -c 3500 /var/log/mobile-os-shell.log > /tmp/tabula-kiosk-tail.log
+        fi
+        ;;
+    *) exit 2 ;;
+esac
+
+record=/tmp/tabula-native-stage
+printf 'TABULA-NATIVE-DIAGNOSTIC\n%s\n' "$stage" > "$record"
+if [ "${stage}" = kiosk-stop ] && [ -s /tmp/tabula-kiosk-tail.log ]; then
+    cat /tmp/tabula-kiosk-tail.log >> "$record"
+elif [ "${stage}" = kiosk-running ] && [ -s /tmp/tabula-kiosk-running.log ]; then
+    cat /tmp/tabula-kiosk-running.log >> "$record"
+fi
+truncate -s 4096 "$record"
+dd if="$record" of=/dev/sda13 bs=4096 seek=$((4017152 + slot)) \
+    count=1 conv=notrunc,fsync status=none

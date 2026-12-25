@@ -1,0 +1,12 @@
+[Unit]
+Description=Record TabulaOS native systemd reachability
+After=local-fs.target
+Before=graphical.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tabula-native-stage systemd
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

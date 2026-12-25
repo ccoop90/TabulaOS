@@ -128,6 +128,12 @@ install -D -m 0755 "$SCRIPT_DIR/update-userspace.sh" \
     "$ROOTFS_DIR/usr/local/sbin/mobile-os-update"
 install -D -m 0644 "$SCRIPT_DIR/mobile-os-shell.service" \
     "$ROOTFS_DIR/etc/systemd/system/mobile-os-shell.service"
+install -D -m 0755 "$SCRIPT_DIR/tabula-native-stage" \
+    "$ROOTFS_DIR/usr/local/sbin/tabula-native-stage"
+install -D -m 0644 "$SCRIPT_DIR/tabula-native-stage.service" \
+    "$ROOTFS_DIR/etc/systemd/system/tabula-native-stage.service"
+install -D -m 0644 "$SCRIPT_DIR/tabula-display-diag.service" \
+    "$ROOTFS_DIR/etc/systemd/system/tabula-display-diag.service"
 install -D -m 0644 "$SCRIPT_DIR/Xwrapper.config" \
     "$ROOTFS_DIR/etc/X11/Xwrapper.config"
 install -D -m 0644 "$SCRIPT_DIR/20-tabula-msm.conf" \
@@ -154,6 +160,8 @@ systemctl --root="$ROOTFS_DIR" enable bluetooth.service
 systemctl --root="$ROOTFS_DIR" enable ModemManager.service
 systemctl --root="$ROOTFS_DIR" enable systemd-resolved.service
 systemctl --root="$ROOTFS_DIR" enable mobile-os-shell.service
+systemctl --root="$ROOTFS_DIR" enable tabula-native-stage.service
+systemctl --root="$ROOTFS_DIR" enable tabula-display-diag.service
 systemctl --root="$ROOTFS_DIR" enable mobile-os-power-keys.service
 systemctl --root="$ROOTFS_DIR" enable mobile-os-clock.service
 systemctl --root="$ROOTFS_DIR" set-default graphical.target

@@ -127,6 +127,12 @@ install -D -m 0755 "$SHELL_BINARY" /usr/local/bin/mobile-os-shell
 install -D -m 0755 "$SCRIPT_DIR/update-userspace.sh" /usr/local/sbin/mobile-os-update
 install -D -m 0644 "$SCRIPT_DIR/mobile-os-shell.service" \
     /etc/systemd/system/mobile-os-shell.service
+install -D -m 0755 "$SCRIPT_DIR/tabula-native-stage" \
+    /usr/local/sbin/tabula-native-stage
+install -D -m 0644 "$SCRIPT_DIR/tabula-native-stage.service" \
+    /etc/systemd/system/tabula-native-stage.service
+install -D -m 0644 "$SCRIPT_DIR/tabula-display-diag.service" \
+    /etc/systemd/system/tabula-display-diag.service
 install -D -m 0644 "$SCRIPT_DIR/Xwrapper.config" \
     /etc/X11/Xwrapper.config
 install -D -m 0644 "$SCRIPT_DIR/20-tabula-msm.conf" \
@@ -141,6 +147,8 @@ systemctl enable bluetooth.service
 systemctl enable ModemManager.service
 systemctl enable systemd-resolved.service
 systemctl enable mobile-os-shell.service
+systemctl enable tabula-native-stage.service
+systemctl enable tabula-display-diag.service
 systemctl enable mobile-os-power-keys.service
 systemctl enable mobile-os-clock.service
 systemctl set-default graphical.target

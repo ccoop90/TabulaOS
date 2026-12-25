@@ -1,0 +1,12 @@
+[Unit]
+Description=Record TabulaOS native display runtime state
+After=mobile-os-shell.service
+Wants=mobile-os-shell.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/local/sbin/tabula-native-stage kiosk-probe-start
+ExecStart=/usr/local/sbin/tabula-native-stage kiosk-running
+
+[Install]
+WantedBy=graphical.target

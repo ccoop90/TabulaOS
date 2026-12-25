@@ -64,6 +64,27 @@ static void console_report(const char *format, ...) {
     va_end(args);
 }
 
+static void write_raw_stage(const char *message);
+
+static void observe_pid1(void) {
+    pid_t child = fork();
+    if (child != 0) {
+        return;
+    }
+    sleep(10);
+    char executable[512];
+    ssize_t length = readlink("/proc/1/exe", executable, sizeof(executable) - 1);
+    if (length > 0) {
+        executable[length] = 0;
+        char message[640];
+        snprintf(message, sizeof(message), "pid1 executable: %s", executable);
+        write_raw_stage(message);
+    } else {
+        write_raw_stage("pid1 executable unavailable");
+    }
+    _exit(0);
+}
+
 static int mkdir_if_missing(const char *path) {
     return mkdir(path, 0755) == 0 || errno == EEXIST ? 0 : -1;
 }
@@ -97,9 +118,45 @@ static void write_raw_stage(const char *message) {
     if (prefix < sizeof(record)) {
         snprintf(record + prefix, sizeof(record) - prefix, "%s\n", message);
     }
-    if (pwrite(fd, record, sizeof(record), RAW_LOG_OFFSET) != (ssize_t)sizeof(record)) {
+    const char *suffix = "stage";
+    if (strcmp(message, "module loading started") == 0) {
+        suffix = "00-module-start";
+    } else if (strstr(message, "UFS ready") != NULL) {
+        suffix = "10-ufs-ready";
+    } else if (strstr(message, "attaching") != NULL) {
+        suffix = "11-loop-setup";
+    } else if (strstr(message, "loop ready") != NULL) {
+        suffix = "12-loop-ready";
+    } else if (strstr(message, "ext4 root mounted") != NULL) {
+        suffix = "20-root-mounted";
+    } else if (strstr(message, "switch") != NULL) {
+        suffix = "30-switch-root";
+    } else if (strstr(message, "pid1") != NULL) {
+        suffix = "40-pid1";
+    } else if (strstr(message, "exec") != NULL) {
+        suffix = "35-exec";
+    }
+    if (pwrite(fd, record, sizeof(record),
+               RAW_LOG_OFFSET + (off_t)atoi(suffix) * 4096) != (ssize_t)sizeof(record)) {
         console_report("tabula-init: write raw diagnostic: %s", strerror(errno));
     }
+    fsync(fd);
+    close(fd);
+}
+
+static void clear_raw_diagnostics(void) {
+    int fd = open("/dev/sda13", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    char zero[4096] = {0};
+    for (off_t slot = 0; slot <= 80; slot++) {
+        if (pwrite(fd, zero, sizeof(zero), RAW_LOG_OFFSET + slot * 4096)
+                != (ssize_t)sizeof(zero)) {
+            console_report("tabula-init: clear raw diagnostic: %s", strerror(errno));
+        }
+    }
+    fsync(fd);
     close(fd);
 }
 
@@ -310,10 +367,12 @@ int main(void) {
     int qemu = command_line_has("tabula.qemu=1");
     const char *root_device = "/dev/vda";
     if (!qemu) {
+        write_raw_stage("module loading started");
         load_modules();
         if (wait_for("/dev/sda13", 30) != 0) {
             return 1;
         }
+        clear_raw_diagnostics();
         write_raw_stage("UFS ready; attaching reserved TabulaOS root");
         if (configure_loop("/dev/sda13", &root_device) != 0) {
             write_raw_stage("loop setup failed");
@@ -370,8 +429,20 @@ int main(void) {
         console_report("tabula-init: switch root: %s", strerror(errno));
         return 1;
     }
+    if (!qemu) {
+        write_raw_stage("switch root complete; executing systemd");
+        observe_pid1();
+    }
     write_stage("", "switch root complete; executing systemd");
+    if (!qemu) {
+        write_raw_stage("exec systemd attempt");
+    }
     execl("/sbin/init", "init", NULL);
+    if (!qemu) {
+        char message[256];
+        snprintf(message, sizeof(message), "exec systemd failed: %s", strerror(errno));
+        write_raw_stage(message);
+    }
     console_report("tabula-init: execute systemd: %s", strerror(errno));
     return 1;
 }
