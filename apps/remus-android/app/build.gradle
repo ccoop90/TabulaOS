@@ -25,6 +25,25 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig true
+    }
+
+    buildTypes {
+        debug {
+            buildConfigField 'boolean', 'ALLOW_SCREEN_CAPTURE', 'false'
+        }
+        release {
+            buildConfigField 'boolean', 'ALLOW_SCREEN_CAPTURE', 'false'
+        }
+        demo {
+            initWith debug
+            applicationIdSuffix '.demo'
+            versionNameSuffix '-demo'
+            buildConfigField 'boolean', 'ALLOW_SCREEN_CAPTURE', 'true'
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

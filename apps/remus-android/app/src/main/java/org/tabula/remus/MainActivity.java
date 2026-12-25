@@ -371,7 +371,9 @@ public final class MainActivity extends Activity {
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        if (!BuildConfig.ALLOW_SCREEN_CAPTURE) {
+            getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        }
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
         buildInterface();
@@ -2849,7 +2851,9 @@ public final class MainActivity extends Activity {
                 endCall(true, getString(R.string.call_declined)))
             .setOnCancelListener(ignored -> endCall(true, getString(R.string.call_declined)))
             .create();
-        dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        if (!BuildConfig.ALLOW_SCREEN_CAPTURE) {
+            dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        }
         incomingCallDialog = dialog;
         dialog.setOnDismissListener(ignored -> {
             if (incomingCallDialog == dialog) incomingCallDialog = null;
@@ -2992,7 +2996,9 @@ public final class MainActivity extends Activity {
         AlertDialog dialog = new AlertDialog.Builder(this)
             .setTitle(title).setMessage(message).setView(content)
             .setPositiveButton(android.R.string.ok, null).create();
-        dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        if (!BuildConfig.ALLOW_SCREEN_CAPTURE) {
+            dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        }
         qrDialog = dialog;
         dialog.setOnDismissListener(ignored -> {
             if (qrDialog == dialog) qrDialog = null;
@@ -3058,7 +3064,9 @@ public final class MainActivity extends Activity {
             .setView(camera)
             .setNegativeButton(android.R.string.cancel, null)
             .create();
-        dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        if (!BuildConfig.ALLOW_SCREEN_CAPTURE) {
+            dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        }
         scannerDialog = dialog;
         dialog.setOnDismissListener(ignored -> {
             camera.pause();
