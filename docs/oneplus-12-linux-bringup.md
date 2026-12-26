@@ -3447,6 +3447,26 @@ is not sufficient. Firmware must be obtained and handled in accordance with
 its applicable licensing and device-support instructions; firmware blobs must
 not be committed to this repository.
 
+### Native display handoff status (2026-12-25)
+
+The inactive-slot native candidate now boots the pinned SELinux-disabled ARM64
+kernel, mounts the reserved `TABULAOS` extent, loads the complete first-stage
+vendor module list, and successfully opens `/dev/dri/card0`. Optional Android
+`dsi_prop` firmware requests are rejected so the driver falls back to the
+physical DT panel data. A physical `libdrm` probe reports connector 69
+(`DSI-1`) with 1080x2400 modes and backlight property 88; its initial value is 0.
+
+The v36 bundle is prepared but was not flashed. It:
+
+- limits Xorg to `DSI-1`, avoiding the two synthetic 5K `Virtual-*` outputs;
+- selects `1080x2400x60vid` instead of the 144 Hz preferred mode;
+- sets the DSI connector brightness property to its maximum before Xorg;
+- keeps the Linux boot on the inactive slot and retains Android B as fallback.
+
+v36 artifacts are stored outside the repository in
+`/home/archxerxes/tabulaos-oneplus12-build/out/waffle-native-install-v36`.
+No v36 handset boot result is claimed.
+
 ## Device safety
 
 The documented bootloader unlock command is `fastboot flashing unlock`.

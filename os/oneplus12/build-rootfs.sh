@@ -102,6 +102,7 @@ chroot "$ROOTFS_DIR" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
     network-manager \
     modemmanager \
     xserver-xorg xinit xauth openbox dunst pulseaudio pulseaudio-utils sound-theme-freedesktop blueman \
+    libdrm-tests \
     systemd-resolved \
     systemd-sysv \
     util-linux \

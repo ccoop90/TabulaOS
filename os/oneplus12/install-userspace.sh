@@ -79,6 +79,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
     network-manager \
     modemmanager \
     xserver-xorg xinit xauth openbox dunst pulseaudio pulseaudio-utils sound-theme-freedesktop blueman \
+    libdrm-tests \
     systemd-resolved \
     util-linux
 DEBIAN_FRONTEND=noninteractive apt-get install -y \

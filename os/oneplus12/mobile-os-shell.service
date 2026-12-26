@@ -1,7 +1,7 @@
 [Unit]
 Description=Mobile OS shell
-After=systemd-logind.service dbus.service systemd-user-sessions.service
-Wants=dbus.service
+DefaultDependencies=no
+After=local-fs.target systemd-journald-dev-log.socket
 Conflicts=getty@tty1.service display-manager.service
 
 [Service]
@@ -23,4 +23,4 @@ StandardOutput=append:/var/log/mobile-os-shell.log
 StandardError=append:/var/log/mobile-os-shell.log
 
 [Install]
-WantedBy=graphical.target
+WantedBy=multi-user.target graphical.target

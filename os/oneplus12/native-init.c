@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <linux/loop.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,10 +13,12 @@
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define ARRAY_SIZE(items) (sizeof(items) / sizeof((items)[0]))
 #define RAW_LOG_OFFSET (32137216ULL * 512ULL)
+#define RAW_KMSG_OFFSET (RAW_LOG_OFFSET + 100ULL * 4096ULL)
 
 static const char *modules[] = {
     "qcom-cpufreq-hw.ko",
@@ -64,29 +67,118 @@ static void console_report(const char *format, ...) {
     va_end(args);
 }
 
-static void write_raw_stage(const char *message);
-
-static void observe_pid1(void) {
-    pid_t child = fork();
-    if (child != 0) {
+static void dump_file_to_raw(const char *path, off_t offset, size_t limit) {
+    int input = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int output = open("/dev/sda13", O_WRONLY | O_CLOEXEC);
+    if (input < 0 || output < 0) {
+        if (input >= 0) {
+            close(input);
+        }
+        if (output >= 0) {
+            close(output);
+        }
         return;
     }
-    sleep(10);
-    char executable[512];
-    ssize_t length = readlink("/proc/1/exe", executable, sizeof(executable) - 1);
-    if (length > 0) {
-        executable[length] = 0;
-        char message[640];
-        snprintf(message, sizeof(message), "pid1 executable: %s", executable);
-        write_raw_stage(message);
-    } else {
-        write_raw_stage("pid1 executable unavailable");
+    char buffer[4096];
+    size_t written = 0;
+    while (written < limit) {
+        ssize_t length = read(input, buffer, sizeof(buffer));
+        if (length == 0 || (length < 0 && errno == EAGAIN)) {
+            break;
+        }
+        if (length < 0) {
+            continue;
+        }
+        size_t amount = (size_t)length;
+        if (amount > limit - written) {
+            amount = limit - written;
+        }
+        ssize_t stored = pwrite(output, buffer, amount, offset + written);
+        if (stored <= 0) {
+            break;
+        }
+        written += (size_t)stored;
     }
-    _exit(0);
+    fsync(output);
+    close(input);
+    close(output);
 }
+
+static void dump_kernel_tail_to_raw(off_t offset, size_t limit) {
+    char *buffer = malloc(limit);
+    int output = open("/dev/sda13", O_WRONLY | O_CLOEXEC);
+    if (buffer == NULL || output < 0) {
+        free(buffer);
+        if (output >= 0) {
+            close(output);
+        }
+        return;
+    }
+    int length = syscall(SYS_syslog, 3, buffer, (int)limit);
+    if (length > 0) {
+        if (pwrite(output, buffer, (size_t)length, offset) != length) {
+            console_report("tabula-init: short kernel log write");
+        }
+        fsync(output);
+    }
+    close(output);
+    free(buffer);
+}
+
+static int wait_for_drm_device(int attempts) {
+    for (int attempt = 0; attempt < attempts; attempt++) {
+        if (access("/dev/dri/card0", F_OK) == 0) {
+            return 0;
+        }
+        if (attempt == 5) {
+            dump_kernel_tail_to_raw(
+                RAW_LOG_OFFSET + 180ULL * 4096ULL, 240 * 1024);
+        }
+        sleep(1);
+    }
+    return -1;
+}
+
+static void write_raw_stage(const char *message);
 
 static int mkdir_if_missing(const char *path) {
     return mkdir(path, 0755) == 0 || errno == EEXIST ? 0 : -1;
+}
+
+static void write_text(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        console_report("tabula-init: open %s: %s", path, strerror(errno));
+        return;
+    }
+    if (write(fd, text, strlen(text)) != (ssize_t)strlen(text)) {
+        console_report("tabula-init: write %s: %s", path, strerror(errno));
+    }
+    close(fd);
+}
+
+static void abort_optional_display_firmware(void) {
+    if (fork() != 0) {
+        return;
+    }
+    static const char *paths[] = {
+        "/sys/class/firmware/dsi_prop/loading",
+        "/sys/class/firmware/dsi_prop_sec/loading",
+    };
+    bool aborted[ARRAY_SIZE(paths)] = {false};
+    for (int attempt = 0; attempt < 1200; attempt++) {
+        for (size_t index = 0; index < ARRAY_SIZE(paths); index++) {
+            if (!aborted[index] && access(paths[index], F_OK) == 0) {
+                write_text(paths[index], "-1\n");
+                aborted[index] = true;
+            }
+        }
+        if (aborted[0] && aborted[1]) {
+            _exit(0);
+        }
+        usleep(10000);
+    }
+    _exit(0);
 }
 
 static int mount_tree(const char *source, const char *target, const char *type) {
@@ -127,6 +219,8 @@ static void write_raw_stage(const char *message) {
         suffix = "11-loop-setup";
     } else if (strstr(message, "loop ready") != NULL) {
         suffix = "12-loop-ready";
+    } else if (strstr(message, "DRM device ready") != NULL) {
+        suffix = "13-drm-ready";
     } else if (strstr(message, "ext4 root mounted") != NULL) {
         suffix = "20-root-mounted";
     } else if (strstr(message, "switch") != NULL) {
@@ -135,26 +229,18 @@ static void write_raw_stage(const char *message) {
         suffix = "40-pid1";
     } else if (strstr(message, "exec") != NULL) {
         suffix = "35-exec";
+    } else if (strstr(message, "timed out waiting for DRM") != NULL) {
+        suffix = "14-drm-timeout";
+    } else if (strstr(message, "DRM open probe") != NULL) {
+        suffix = "15-drm-open";
+    } else if (strstr(message, "brightness status") != NULL) {
+        suffix = "16-brightness";
+    } else if (strstr(message, "modetest status") != NULL) {
+        suffix = "17-modetest";
     }
     if (pwrite(fd, record, sizeof(record),
                RAW_LOG_OFFSET + (off_t)atoi(suffix) * 4096) != (ssize_t)sizeof(record)) {
         console_report("tabula-init: write raw diagnostic: %s", strerror(errno));
-    }
-    fsync(fd);
-    close(fd);
-}
-
-static void clear_raw_diagnostics(void) {
-    int fd = open("/dev/sda13", O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        return;
-    }
-    char zero[4096] = {0};
-    for (off_t slot = 0; slot <= 80; slot++) {
-        if (pwrite(fd, zero, sizeof(zero), RAW_LOG_OFFSET + slot * 4096)
-                != (ssize_t)sizeof(zero)) {
-            console_report("tabula-init: clear raw diagnostic: %s", strerror(errno));
-        }
     }
     fsync(fd);
     close(fd);
@@ -258,11 +344,6 @@ static int load_modules(void) {
                 loaded[i] = 1;
                 remaining--;
                 progress++;
-                if (strcmp(names[i], "msm_drm.ko") == 0
-                    && access("/dev/sda13", F_OK) == 0) {
-                    console_report("tabula-init: DRM initialized; continuing to systemd");
-                    return 0;
-                }
             }
         }
         if (progress == 0) {
@@ -367,12 +448,23 @@ int main(void) {
     int qemu = command_line_has("tabula.qemu=1");
     const char *root_device = "/dev/vda";
     if (!qemu) {
+        write_text("/sys/class/firmware/timeout", "1\n");
+        abort_optional_display_firmware();
         write_raw_stage("module loading started");
         load_modules();
         if (wait_for("/dev/sda13", 30) != 0) {
             return 1;
         }
-        clear_raw_diagnostics();
+        if (wait_for_drm_device(20) != 0) {
+            write_raw_stage("timed out waiting for DRM device");
+            dump_file_to_raw("/proc/modules", RAW_KMSG_OFFSET, 16 * 4096);
+            dump_kernel_tail_to_raw(
+                RAW_KMSG_OFFSET + 16 * 4096, 240 * 1024);
+            return 1;
+        }
+        write_raw_stage("DRM device ready");
+        dump_kernel_tail_to_raw(
+            RAW_LOG_OFFSET + 180ULL * 4096ULL, 240 * 1024);
         write_raw_stage("UFS ready; attaching reserved TabulaOS root");
         if (configure_loop("/dev/sda13", &root_device) != 0) {
             write_raw_stage("loop setup failed");
@@ -431,18 +523,109 @@ int main(void) {
     }
     if (!qemu) {
         write_raw_stage("switch root complete; executing systemd");
-        observe_pid1();
     }
     write_stage("", "switch root complete; executing systemd");
     if (!qemu) {
-        write_raw_stage("exec systemd attempt");
-    }
-    execl("/sbin/init", "init", NULL);
-    if (!qemu) {
+        mkdir_if_missing("/run");
+        mkdir_if_missing("/run/user");
+        mkdir_if_missing("/run/user/1000");
+        if (chown("/run/user/1000", 1000, 1000) != 0
+            || chmod("/run/user/1000", 0700) != 0) {
+            console_report("tabula-init: runtime directory: %s", strerror(errno));
+            return 1;
+        }
+        if (chown("/dev/dri/card0", 0, 44) != 0
+            || chmod("/dev/dri/card0", 0666) != 0) {
+            console_report("tabula-init: DRM permissions: %s", strerror(errno));
+            return 1;
+        }
+        int drm = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+        if (drm < 0) {
+            console_report("tabula-init: DRM open probe: %s", strerror(errno));
+            write_raw_stage("DRM open probe failed");
+            return 1;
+        }
+        close(drm);
+        write_raw_stage("DRM open probe passed");
+        if (access("/dev/dri/renderD128", F_OK) == 0
+            && (chown("/dev/dri/renderD128", 0, 994) != 0
+                || chmod("/dev/dri/renderD128", 0660) != 0)) {
+            console_report("tabula-init: render permissions: %s", strerror(errno));
+            return 1;
+        }
+        mkdir_if_missing("/tmp/.X11-unix");
+        if (chmod("/tmp/.X11-unix", 01777) != 0) {
+            console_report("tabula-init: X11 socket directory: %s", strerror(errno));
+            return 1;
+        }
+        setenv("HOME", "/home/mobile", 1);
+        setenv("USER", "mobile", 1);
+        setenv("LOGNAME", "mobile", 1);
+        setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
+        setenv("XDG_SESSION_TYPE", "x11", 1);
+        setenv("MOBILE_OS_RENDERER", "auto", 1);
+        setenv("MOBILE_OS_NATIVE_APP_HOST",
+               "/usr/local/lib/mobile-os-shell/runtime/native-app-host.py", 1);
+        pid_t modetest = fork();
+        if (modetest == 0) {
+            int log = open("/var/log/modetest.log",
+                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (log >= 0) {
+                dup2(log, STDOUT_FILENO);
+                dup2(log, STDERR_FILENO);
+                close(log);
+            }
+            execl("/usr/bin/modetest", "modetest", "-c", NULL);
+            _exit(127);
+        }
+        if (modetest > 0) {
+            int status;
+            waitpid(modetest, &status, 0);
+            char message[256];
+            snprintf(message, sizeof(message), "modetest status: %d", status);
+            write_raw_stage(message);
+        }
+        pid_t brightness = fork();
+        if (brightness == 0) {
+            int log = open("/var/log/modetest.log",
+                           O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            if (log >= 0) {
+                dup2(log, STDOUT_FILENO);
+                dup2(log, STDERR_FILENO);
+                close(log);
+            }
+            execl("/usr/bin/modetest", "modetest", "-w", "69:brightness:65535", NULL);
+            _exit(127);
+        }
+        if (brightness > 0) {
+            int status;
+            waitpid(brightness, &status, 0);
+            char message[256];
+            snprintf(message, sizeof(message), "brightness status: %d", status);
+            write_raw_stage(message);
+        }
+        if (access("/usr/bin/xinit", X_OK) != 0
+            || access("/usr/local/lib/mobile-os-shell/mobile-os-session.sh", X_OK) != 0) {
+            write_raw_stage("direct kiosk prerequisite missing");
+            return 1;
+        }
+        write_raw_stage("exec direct kiosk");
+        int xinit_log = open("/var/log/direct-xinit.log",
+                             O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (xinit_log >= 0) {
+            dup2(xinit_log, STDOUT_FILENO);
+            dup2(xinit_log, STDERR_FILENO);
+            close(xinit_log);
+        }
+        execl("/usr/bin/xinit", "xinit",
+              "/usr/local/lib/mobile-os-shell/mobile-os-session.sh",
+              "--", ":0", "-nolisten", "tcp", "-s", "0", "-dpms", NULL);
         char message[256];
-        snprintf(message, sizeof(message), "exec systemd failed: %s", strerror(errno));
+        snprintf(message, sizeof(message), "direct kiosk exec failed: %s", strerror(errno));
         write_raw_stage(message);
+    } else {
+        execl("/sbin/init", "init", NULL);
     }
-    console_report("tabula-init: execute systemd: %s", strerror(errno));
+    console_report("tabula-init: execute userspace: %s", strerror(errno));
     return 1;
 }
