@@ -481,6 +481,19 @@ def windowless_action(since, now):
         return None
     return "kill" if now - since >= WINDOWLESS_KILL_AFTER else "term"
 
+def unclaimed_too_long(waiting, windows, now):
+    """Returns the windows that no app has claimed for a second, each of them once.
+
+    Every window opens behind Home, where an app's is out of sight until it fills
+    the screen. One from another program, such as a password prompt, would stay there.
+    """
+    for window in set(waiting) - set(windows):
+        del waiting[window]
+    overdue = [window for window in windows
+               if (since := waiting.setdefault(window, now)) is not None and now - since >= 1]
+    waiting.update(dict.fromkeys(overdue))
+    return overdue
+
 def set_container_backgrounded(x, container, hidden, previous, children=(), suspended=None):
     if hidden != previous:
         if hidden and suspended is not None:
@@ -798,6 +811,7 @@ def main():
     hidden = args.geometry.with_suffix(".hidden")
     backgrounded = False
     suspended_windows = []
+    waiting_windows = {}
     opened = False
     close_request = None
     windowless_since = None
@@ -979,6 +993,7 @@ def main():
                                    if window in children}
                 window_pids = {window: pid for window, pid in window_pids.items()
                                if window in children}
+                unclaimed = []
                 for window, pid in window_list():
                     owner = next((process.pid for process in launchers
                                   if owns_process(pid, process.pid)), None)
@@ -997,6 +1012,12 @@ def main():
                         window_sessions[window] = owner
                         window_pids[window] = pid
                         navigation.append(window)
+                    elif window not in children:
+                        unclaimed.append(window)
+                for window in unclaimed_too_long(waiting_windows, unclaimed, time.monotonic()):
+                    # Not checked, because it may have closed in the meantime.
+                    subprocess.run(["wmctrl", "-ir", window, "-b", "remove,below"],
+                                   check=False, capture_output=True)
                 visible_navigation = [window for window in navigation if x.mapped(children[window])]
                 for window in visible_navigation:
                     name = launcher_names[window_sessions[window]]

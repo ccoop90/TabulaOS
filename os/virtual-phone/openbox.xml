@@ -8,13 +8,20 @@
   <keyboard/>
   <mouse/>
   <applications>
+    <!-- An app opens behind Home, at its own size, until Home has taken it in. -->
+    <application type="normal">
+      <decor>no</decor>
+      <layer>below</layer>
+    </application>
     <application class="mobile-os-shell">
       <decor>no</decor>
       <fullscreen>yes</fullscreen>
+      <layer>normal</layer>
     </application>
     <application name="Onboard">
       <decor>no</decor>
       <focus>no</focus>
+      <layer>above</layer>
     </application>
   </applications>
 </openbox_config>

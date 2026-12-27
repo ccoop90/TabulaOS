@@ -262,6 +262,15 @@ class NativeAppHostTests(unittest.TestCase):
             self.assertEqual(command[-1], "/tmp/file")
         self.assertRaises(ValueError, host.command_for, "unknown", Path("/tmp/file"), Path("/tmp/profile"))
 
+    def test_windows_nobody_claims_are_shown_once_after_a_second(self):
+        waiting = {}
+        self.assertEqual(host.unclaimed_too_long(waiting, ["0x1"], 10.0), [])
+        self.assertEqual(host.unclaimed_too_long(waiting, ["0x1", "0x2"], 10.9), [])
+        self.assertEqual(host.unclaimed_too_long(waiting, ["0x1", "0x2"], 11.0), ["0x1"])
+        self.assertEqual(host.unclaimed_too_long(waiting, ["0x1"], 20.0), [])
+        # An app took the second one in, so its time starts again if it comes back.
+        self.assertEqual(host.unclaimed_too_long(waiting, ["0x1", "0x2"], 21.0), [])
+
     def test_windowless_resident_apps_are_stopped_after_grace(self):
         self.assertIsNone(host.windowless_action(None, 100.0))
         self.assertIsNone(host.windowless_action(100.0, 104.9))
