@@ -26,7 +26,7 @@ chmod 0644 "$runtime/dunstrc"
 
 install -d -o mobile -g mobile /var/log/tabula-apps
 
-if [ "${TABULA_SELF_TEST:-}" = 1 ]; then
+if [ -n "${TABULA_SELF_TEST:-}" ]; then
     python3 "$library/native-self-test.py" > /var/log/tabula-self-test.log 2>&1 &
 fi
 

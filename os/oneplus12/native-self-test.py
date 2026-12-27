@@ -2,9 +2,12 @@
 """Checks TabulaOS on the phone without anyone touching it.
 
 Taps every app on Home with a simulated finger, times how long each takes to
-open and finish drawing, saves pictures, and checks the network. native-session.sh starts it, as
-root, when Android arms a run with tabula.selftest=1. The results are in
-/var/log/tabula-self-test.log and /var/log/tabula-self-test/.
+open and finish drawing and Home to come back, saves pictures, and checks the
+panel and the network. It ends the run by pressing the power button.
+
+native-session.sh starts it, as root, when Android arms a run with
+tabula.selftest=1, or with a list of apps such as tabula.selftest=email,maps.
+The results are in /var/log/tabula-self-test.log and /var/log/tabula-self-test/.
 """
 import fcntl
 import hashlib
@@ -12,7 +15,9 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import signal
+import statistics
 import struct
 import subprocess
 import sys
@@ -28,13 +33,15 @@ from gi.repository import Gdk, GdkPixbuf
 RESULTS = Path("/var/log/tabula-self-test")
 DATA = Path("/home/mobile/.local/share/mobile-os-shell")
 TOUCHSCREEN = "/dev/input/tabula-touch"
+TRACING = Path("/sys/kernel/tracing")
+PANEL_EVENTS = TRACING / "events/sde/sde_evtlog/enable"
 # How long the picture must stay the same. Drawing is far slower in the emulator.
 EMULATED = "tabula.qemu=1" in Path("/proc/cmdline").read_text()
 STILL_SECONDS = 6 if EMULATED else 1.5
 OPEN_SECONDS = 180 if EMULATED else 45
 
 EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
-BTN_TOOL_FINGER, BTN_TOUCH = 0x145, 0x14A
+KEY_POWER, BTN_TOOL_FINGER, BTN_TOUCH = 116, 0x145, 0x14A
 SLOT, X, Y, TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
 
 # Pixels on the 1440x3168 panel.
@@ -54,6 +61,11 @@ def report(message):
     print(f"[{time.monotonic():.1f}] {message}", flush=True)
 
 
+def input_events(*events):
+    events += ((EV_SYN, 0, 0),)
+    return b"".join(struct.pack("llHHi", 0, 0, *event) for event in events)
+
+
 class Finger:
     """Sends touches through the touchscreen's own device, as its driver does."""
 
@@ -67,8 +79,7 @@ class Finger:
         return struct.unpack("6i", details)[2]
 
     def send(self, *events):
-        events += ((EV_SYN, 0, 0),)
-        os.write(self.device, b"".join(struct.pack("llHHi", 0, 0, *event) for event in events))
+        os.write(self.device, input_events(*events))
 
     def place(self, x, y):
         return ((EV_ABS, X, round(x * self.scale[0])), (EV_ABS, Y, round(y * self.scale[1])))
@@ -101,6 +112,18 @@ class Finger:
         self.release()
 
 
+def press_power():
+    """Presses the power button in software; returns whether there is one."""
+    for name in Path("/sys/class/input").glob("event*/device/name"):
+        if name.read_text().strip() == "pmic_pwrkey":
+            with open(f"/dev/input/{name.parts[-3]}", "wb", buffering=0) as button:
+                button.write(input_events((EV_KEY, KEY_POWER, 1)))
+                time.sleep(0.1)
+                button.write(input_events((EV_KEY, KEY_POWER, 0)))
+            return True
+    return False
+
+
 def screen():
     root = Gdk.get_default_root_window()
     return Gdk.pixbuf_get_from_window(root, 0, 0, root.get_width(), root.get_height())
@@ -108,13 +131,18 @@ def screen():
 
 def save(name, picture=None):
     picture = picture or screen()
-    smaller = picture.scale_simple(picture.get_width() // 2, picture.get_height() // 2,
+    # Settings lists nearby networks, whose names are private: keep only its layout.
+    shrink = 24 if name == "settings" else 2
+    smaller = picture.scale_simple(picture.get_width() // shrink, picture.get_height() // shrink,
                                    GdkPixbuf.InterpType.BILINEAR)
     smaller.savev(str(RESULTS / f"{name}.png"), "png", [], [])
 
 
 def settle(limit):
-    """Waits until the screen stops changing; returns the last picture and when it changed."""
+    """Waits until the screen stops changing; returns the last picture and when it changed.
+
+    A screen that never stops, or is still empty at the end, changed at infinity.
+    """
     start = changed = time.monotonic()
     previous = None
     while time.monotonic() - start < limit:
@@ -125,9 +153,9 @@ def settle(limit):
         if fingerprint != previous:
             previous, changed = fingerprint, time.monotonic()
         elif time.monotonic() - changed > STILL_SECONDS and len(set(pixels[::997])) > 4:
-            break
+            return picture, changed
         time.sleep(0.1)
-    return picture, changed
+    return picture, float("inf")
 
 
 def usage_order():
@@ -139,19 +167,26 @@ def usage_order():
 
 
 def go_home(finger):
+    tapped = time.monotonic()
     finger.tap(*HOME_KEY)
-    settle(30)
+    _, drawn = settle(30)
+    report(f"home: back after {drawn - tapped:.1f} s")
 
 
 def open_all_apps(finger):
-    """Opens the app list, which is below the end of Home, and scrolls to its end."""
+    """Opens the app list, which is below the end of Home, and scrolls to its end.
+
+    Returns how long the list took to appear.
+    """
     finger.drag(720, 2500, 700)
     settle(30)
+    tapped = time.monotonic()
     finger.tap(*ALL_APPS)
-    settle(30)
+    _, drawn = settle(30)
     for _ in range(2):
         finger.drag(720, 2500, 700)
         settle(30)
+    return drawn - tapped
 
 
 def open_app(finger, app, tap):
@@ -175,11 +210,55 @@ def output(*command):
     return (result.stdout + result.stderr).strip()
 
 
+def check_processor():
+    speeds = []
+    for policy in sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*")):
+        speed, limit = (int((policy / name).read_text()) / 1e6
+                        for name in ("scaling_cur_freq", "cpuinfo_max_freq"))
+        speeds.append(f"{speed:.1f} of {limit:.1f} GHz")
+    report("processor: " + (", ".join(speeds) or "speed unknown"))
+
+
+def check_panel(finger):
+    """Times the pictures on their way to the panel while Home scrolls.
+
+    The panel redraws itself in 8.3 ms. A picture that takes longer is torn.
+    """
+    problem = ""
+    if not PANEL_EVENTS.exists():
+        problem = output("mount", "-t", "tracefs", "nodev", str(TRACING))
+    if not PANEL_EVENTS.exists():
+        report(f"panel: the driver's timing is not available {problem}")
+        return
+    PANEL_EVENTS.write_text("1")
+    for start, end in ((2500, 700), (700, 2500)) * 3:
+        finger.drag(720, start, end)
+        time.sleep(0.6)
+    PANEL_EVENTS.write_text("0")
+    started, sent = None, []
+    for event in (TRACING / "trace").read_text(errors="replace").splitlines():
+        moment = re.search(r" (\d+\.\d+): sde_evtlog: \S*?\|(\w+)", event)
+        if moment and moment[2] == "sde_encoder_phys_cmd_wr_ptr_irq":
+            started = float(moment[1])
+        elif moment and started and moment[2] == "_sde_encoder_phys_signal_frame_done":
+            sent.append((float(moment[1]) - started) * 1000)
+            started = None
+    if sent:
+        report(f"panel: {len(sent)} pictures while scrolling, each sent in "
+               f"{statistics.median(sent):.1f} ms, the slowest in {max(sent):.1f} ms")
+    else:
+        report("panel: the driver reported no pictures")
+
+
 def check_network():
     # Names of nearby networks are private, so only count them.
     report("network: " + output("nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device").replace("\n", ", "))
-    networks = output("nmcli", "-t", "-f", "SSID", "device", "wifi", "list", "--rescan", "yes")
-    report(f"Wi-Fi networks nearby: {len(networks.splitlines())}")
+    report("Wi-Fi state: " + output(
+        "nmcli", "-g", "GENERAL.STATE,GENERAL.REASON", "device", "show", "wlan0").replace("\n", ", "))
+    networks = output("nmcli", "-t", "-f", "ACTIVE,FREQ,SIGNAL,RATE,SECURITY",
+                      "device", "wifi", "list", "--rescan", "yes").splitlines()
+    report(f"Wi-Fi networks nearby: {len(networks)}; in use: "
+           + (", ".join(network for network in networks if network.startswith("yes")) or "none"))
     try:
         with urllib.request.urlopen("https://api.zippopotam.us/us/97216", timeout=15) as answer:
             report(f"internet: answered with {answer.status}")
@@ -197,6 +276,9 @@ def run():
     RESULTS.mkdir(parents=True, exist_ok=True)
     for old in RESULTS.glob("*"):
         old.unlink()
+    # A run that was cut off leaves these behind, and they would look like open apps.
+    for old in (DATA / "native-apps").glob("surface-*.activity"):
+        old.unlink()
     while not shell_window():
         time.sleep(0.5)
     settle(60)
@@ -204,9 +286,12 @@ def run():
     finger = Finger(root.get_width(), root.get_height())
     save("home")
     report(f"home is ready, {root.get_width()}x{root.get_height()}")
-    wanted = os.environ.get("TABULA_SELF_TEST_APPS", "").split() or APPS
-    for app in wanted:
-        open_all_apps(finger)
+    check_processor()
+    check_panel(finger)
+    settle(30)
+    wanted = os.environ.get("TABULA_SELF_TEST", "1")
+    for app in APPS if wanted == "1" else wanted.split(","):
+        report(f"app list: drawn after {open_all_apps(finger):.1f} s")
         slot = usage_order().index(app)
         tile = (TILE_COLUMNS[slot % 3], TILE_ROWS[slot // 3])
         if app == "settings":
@@ -230,6 +315,9 @@ def main():
         raise
     finally:
         os.sync()
+        if press_power():
+            time.sleep(10)
+            report("the power button did not end the run")
         subprocess.run(["pkill", "-TERM", "-x", "Xorg"], check=False)
 
 

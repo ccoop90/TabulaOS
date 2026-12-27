@@ -809,7 +809,7 @@ static bool find_input(const char *wanted, char *path, size_t size) {
 }
 
 static pid_t start_session(const char *settings) {
-    char timezone[64] = "", self_test[8] = "";
+    char timezone[64] = "", self_test[256] = "";
     find_option(settings, "tabula.tz", timezone, sizeof(timezone));
     find_option(settings, "tabula.selftest", self_test, sizeof(self_test));
     pid_t session = fork();
