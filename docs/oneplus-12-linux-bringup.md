@@ -3447,7 +3447,7 @@ is not sufficient. Firmware must be obtained and handled in accordance with
 its applicable licensing and device-support instructions; firmware blobs must
 not be committed to this repository.
 
-### Native boot status (2026-12-26)
+### Native boot status (2026-12-27)
 
 TabulaOS starts natively on the OnePlus 12 from slot A and the reserved extent
 in `super`; Android stays on slot B. Each start is armed once from Android, and
@@ -3459,27 +3459,41 @@ That came from the wrong panel driver. The panel is
 not receive kernel command-line parameters by themselves, so `native-init.c`
 passes them, including the panel name.
 
-Confirmed on the phone, runs v37 to v39:
+Confirmed on the phone, runs v37 to v41:
 
 - display, touch, on-screen keyboard, clock, battery level and charging color;
-- automatic return to Android at the time limit.
+- the boot animation (`boot-animation.c`), shown until Home is drawn;
+- all 16 apps on Home, which open their window in 0.5 to 0.9 seconds;
+- Wi-Fi with a WPA3 login, and internet access: Maps downloads its map;
+- return to Android at the time limit or with the power button.
 
-Problems seen in v39, and what the next build (v40) changes:
+Problems seen on the phone, and what fixed them:
 
 | Seen on the phone | Cause | Change |
 | --- | --- | --- |
-| Most apps did not open | Home tiles ignored any tap longer than half a second, and each frame took over a second. Slight movement also turned a tap into a scroll. | `src/main.rs`; `button.rs` and `scroll_bar.rs` in `makepad/widgets/core/src` |
-| Apps drew line by line | Xorg waited for the panel after every batch of drawing. | `xorg-oneplus12.c` sends updates from its own thread |
-| No Wi-Fi, so no weather | This phone's driver reads `wlan/WCNSS_qcom_cfg.ini`, not Qualcomm's usual path. It also asks the modem, which is not started, for the Wi-Fi address. | `wifi-address.c`, `native-hardware.sh`, `tabula-network.conf` |
+| A garbled line half way down, and torn pictures while something moves | One display pipe needs 8.8 ms to send a picture, but the panel redraws itself in 8.3 ms and overtakes it. Two pipes need 6.7 ms (measured), as in Android. | `display.c`; `xorg-oneplus12.c` also sends finished copies only |
+| Home stays black after leaving an app | Makepad ignored X11's request to redraw what the app had covered | `xlib_app.rs` in `makepad/platform/src/os/linux/x11` |
+| Home tiles stay lit | The app that opens stops their fade half way | `src/main.rs` |
+| Wi-Fi login times out | wpa_supplicant 2.10 expects the driver's login type in the other byte order | `wpa-oneplus12.c` |
+| No Wi-Fi device | This phone's driver reads `wlan/WCNSS_qcom_cfg.ini`, not Qualcomm's usual path. It also asks the modem, which is not started, for the Wi-Fi address. | `wifi-address.c`, `native-hardware.sh`, `tabula-network.conf` |
+| Most apps do not open | Home tiles ignored any tap longer than half a second, and each frame took over a second. Slight movement also turned a tap into a scroll. | `src/main.rs`; `button.rs` and `scroll_bar.rs` in `makepad/widgets/core/src` |
+| Apps draw line by line | Xorg waited for the panel after every batch of drawing | `xorg-oneplus12.c` sends pictures from its own thread |
 
-v40 also finds `super` by name, because the disks are numbered differently on
-some starts, and plays a boot animation (`boot-animation.c`) until Home is drawn.
+The kernel refuses atomic display changes to programs whose name starts with an
+X unless they ask for version 2 of that feature; `display.c` does.
 
-**v40 has not run on the phone.** It is tested in QEMU with the phone's kernel, a
-simulated panel and an emulated touchscreen. Wi-Fi cannot be tested there.
+Not confirmed on the phone yet:
 
-`native-self-test.py` taps through every app and checks the network on the
-phone itself. It runs when a start is armed with `tabula.selftest=1`.
+- An app no longer appears at its own size for a moment before it fills the
+  screen. `openbox.xml` opens it behind Home, and `native-app-host.py` brings
+  forward windows that no app claims.
+- The weather on Home. The v41 run was ended after 10 of the 16 apps.
+
+`native-self-test.py` taps through every app and checks the panel and the
+network on the phone itself. It runs when a start is armed with
+`tabula.selftest=1`, or with a list of apps such as `tabula.selftest=email,maps`.
+The emulator (QEMU with the phone's kernel, a simulated panel and touchscreen)
+has no Wi-Fi and does not show faults in the timing of the real panel.
 
 Proprietary firmware, Wi-Fi drivers and calibration files come from the phone's
 own partitions and are not in this repository. Installing them and the extra
