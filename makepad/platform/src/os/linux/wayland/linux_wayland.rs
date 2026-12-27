@@ -275,6 +275,8 @@ impl WaylandCx {
                 }
                 cx.call_event_handler(&Event::WindowGotFocus(window_id));
             }
+            // Wayland compositors keep what every window shows.
+            XlibEvent::WindowExposed(_) => {}
             XlibEvent::WindowLostFocus(window_id) => {
                 let mut cx = self.cx.borrow_mut();
                 cx.call_event_handler(&Event::WindowLostFocus(window_id));

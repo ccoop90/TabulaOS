@@ -1006,6 +1006,10 @@ impl XlibWindow {
         self.do_callback(XlibEvent::WindowGotFocus(self.window_id));
     }
 
+    pub fn send_exposed_event(&mut self) {
+        self.do_callback(XlibEvent::WindowExposed(self.window_id));
+    }
+
     pub fn send_focus_lost_event(&mut self) {
         self.do_callback(XlibEvent::WindowLostFocus(self.window_id));
     }

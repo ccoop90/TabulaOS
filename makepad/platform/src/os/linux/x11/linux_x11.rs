@@ -126,6 +126,12 @@ impl X11Cx {
                 let mut cx = self.cx.borrow_mut();
                 cx.call_event_handler(&Event::WindowLostFocus(window_id));
             }
+            XlibEvent::WindowExposed(window_id) => {
+                let mut cx = self.cx.borrow_mut();
+                if let Some(main_pass_id) = cx.windows[window_id].main_pass_id {
+                    cx.repaint_pass(main_pass_id);
+                }
+            }
             XlibEvent::WindowGeomChange(mut re) => {
                 // do this here because mac
                 let mut cx = self.cx.borrow_mut();

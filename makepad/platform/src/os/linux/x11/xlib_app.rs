@@ -1198,12 +1198,15 @@ impl XlibApp {
                     }
                 }
                 x11_sys::Expose => {
-                    /*
-                    (glx.glXMakeCurrent)(display, window, context);
-                    gl::ClearColor(1.0, 0.0, 0.0, 1.0);
-                    gl::Clear(gl::COLOR_BUFFER_BIT);
-                    (glx.glXSwapBuffers)(display, window);
-                    */
+                    // The server does not remember what was under a window that
+                    // went away; it leaves the place black until it is redrawn.
+                    let event = event.xexpose;
+                    if event.count == 0 {
+                        if let Some(window_ptr) = self.window_map.get(&event.window) {
+                            let window = &mut (**window_ptr);
+                            window.send_exposed_event();
+                        }
+                    }
                 }
                 x11_sys::VisibilityNotify => {
                     let event = event.xvisibility;

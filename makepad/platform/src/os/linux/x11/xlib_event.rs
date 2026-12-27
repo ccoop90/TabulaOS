@@ -13,6 +13,8 @@ use crate::{
 pub enum XlibEvent {
     WindowGotFocus(WindowId),
     WindowLostFocus(WindowId),
+    /// Something that covered part of the window is gone.
+    WindowExposed(WindowId),
     WindowGeomChange(WindowGeomChangeEvent),
     WindowClosed(WindowClosedEvent),
     PopupDismissed(PopupDismissedEvent),
