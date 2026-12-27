@@ -136,8 +136,7 @@ install -D -m 0644 "$SCRIPT_DIR/tabula-display-diag.service" \
     /etc/systemd/system/tabula-display-diag.service
 install -D -m 0644 "$SCRIPT_DIR/Xwrapper.config" \
     /etc/X11/Xwrapper.config
-install -D -m 0644 "$SCRIPT_DIR/20-tabula-msm.conf" \
-    /etc/X11/xorg.conf.d/20-tabula-msm.conf
+sh "$SCRIPT_DIR/install-native.sh" ""
 
 systemctl enable dbus.service
 if [ -f /usr/lib/systemd/system/iwd.service ] || [ -f /lib/systemd/system/iwd.service ]; then

@@ -47,7 +47,7 @@ xset -dpms
 openbox --config-file /usr/local/lib/mobile-os-shell/openbox.xml &
 wm_pid=$!
 if command -v dunst >/dev/null 2>&1; then
-    dunst -conf /usr/local/lib/mobile-os-shell/dunstrc &
+    dunst -conf "${MOBILE_OS_DUNST_CONFIG:-/usr/local/lib/mobile-os-shell/dunstrc}" &
     notification_pid=$!
 else
     echo "error: dunst is missing; application notifications are unavailable" >&2

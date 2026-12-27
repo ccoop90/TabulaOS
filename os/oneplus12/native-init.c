@@ -1,26 +1,74 @@
+/*
+ * PID 1 for the native OnePlus 12 boot.
+ *
+ * Android arms a single run and switches to this slot. This program starts
+ * storage, the display and the TabulaOS desktop, supervises it, and restarts the
+ * phone. A start that was not armed restarts at once, so the bootloader uses up
+ * this slot's attempts and returns to Android without anyone pressing keys.
+ */
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input.h>
 #include <linux/loop.h>
+#include <net/if.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <sys/syscall.h>
-#include <sys/utsname.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ARRAY_SIZE(items) (sizeof(items) / sizeof((items)[0]))
-#define RAW_LOG_OFFSET (32137216ULL * 512ULL)
-#define RAW_KMSG_OFFSET (RAW_LOG_OFFSET + 100ULL * 4096ULL)
+#define STORAGE_NAME "super"
+#define ROOT_OFFSET (15360000ULL * 512ULL)
+#define ROOT_SIZE (8ULL * 1024ULL * 1024ULL * 1024ULL)
+#define RUNTIME "/usr/local/lib/mobile-os-shell"
+#define DEFAULT_SESSION_SECONDS 300
 
-static const char *modules[] = {
+/*
+ * Diagnostic records are 4 KiB blocks directly after the root filesystem, so
+ * Android can read them even if that filesystem never mounted.
+ */
+#define RECORD_SIZE 4096
+#define RECORD_BASE (32137216ULL * 512ULL)
+#define KERNEL_LOG_SIZE (60 * RECORD_SIZE)
+enum record {
+    RECORD_RUN_ONCE = 1,
+    RECORD_MODULES = 2,
+    RECORD_RETURNS = 3,
+    RECORD_STORAGE = 10,
+    RECORD_DISPLAY_DRIVER = 13,
+    RECORD_SPLASH = 17,
+    RECORD_ROOT = 20,
+    RECORD_SWITCH_ROOT = 30,
+    RECORD_SESSION = 35,
+    RECORD_SESSION_END = 40,
+    RECORD_TOUCHES = 41,
+    RECORD_FINISHED = 45,
+    RECORD_KERNEL_LOG = 180,
+};
+
+struct module {
+    char name[128];
+    bool loaded;
+};
+
+static const char *const storage_modules[] = {
     "qcom-cpufreq-hw.ko",
     "sched-walt.ko",
     "debug-regulator.ko",
@@ -59,6 +107,15 @@ static const char *modules[] = {
     "ufs_qcom.ko",
 };
 
+static struct module modules[512];
+static size_t module_count;
+static char *dependencies;
+static char command_line[8192];
+static char storage[280];
+static bool root_ready;
+static volatile double *deadline;
+static int sysrq = -1;
+
 static void console_report(const char *format, ...) {
     va_list args;
     va_start(args, format);
@@ -67,79 +124,169 @@ static void console_report(const char *format, ...) {
     va_end(args);
 }
 
-static void dump_file_to_raw(const char *path, off_t offset, size_t limit) {
-    int input = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    int output = open("/dev/sda13", O_WRONLY | O_CLOEXEC);
-    if (input < 0 || output < 0) {
-        if (input >= 0) {
-            close(input);
-        }
-        if (output >= 0) {
-            close(output);
-        }
+static double uptime(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec + now.tv_nsec / 1e9;
+}
+
+static bool write_raw(int number, const void *data, size_t size) {
+    int fd = open(storage, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    bool stored = pwrite(fd, data, size, RECORD_BASE + number * RECORD_SIZE)
+                      == (ssize_t)size
+                  && fsync(fd) == 0;
+    close(fd);
+    return stored;
+}
+
+static void append_text(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        dprintf(fd, "%s\n", text);
+        close(fd);
+    }
+}
+
+static void record(int number, const char *format, ...) {
+    static const char header[] = "TABULA-NATIVE-DIAGNOSTIC\n";
+    char block[RECORD_SIZE] = {0};
+    int used = snprintf(block, sizeof(block), "%s[%.1f] ", header, uptime());
+    va_list args;
+    va_start(args, format);
+    vsnprintf(block + used, sizeof(block) - used, format, args);
+    va_end(args);
+    const char *message = block + strlen(header);
+    console_report("tabula-init: %s", message);
+    write_raw(number, block, sizeof(block));
+    if (root_ready) {
+        append_text("/var/log/tabula-native-boot.log", message);
+    }
+}
+
+static void save_kernel_log(void) {
+    static char log[256 * 1024];
+    int length = syscall(SYS_syslog, 3, log, (int)sizeof(log));
+    if (length <= 0) {
         return;
     }
-    char buffer[4096];
-    size_t written = 0;
-    while (written < limit) {
-        ssize_t length = read(input, buffer, sizeof(buffer));
-        if (length == 0 || (length < 0 && errno == EAGAIN)) {
-            break;
+    int start = length > KERNEL_LOG_SIZE ? length - KERNEL_LOG_SIZE : 0;
+    write_raw(RECORD_KERNEL_LOG, log + start, length - start);
+}
+
+/*
+ * Copies the whole kernel log to disk. Without its helper processor the charger
+ * driver repeats the same errors several times a second, which would push
+ * everything else out of the kernel's own buffer.
+ */
+static void follow_kernel_log(void) {
+    if (fork() != 0) {
+        return;
+    }
+    static char line[8192];
+    int input = open("/dev/kmsg", O_RDONLY | O_CLOEXEC);
+    FILE *output = fopen("/var/log/tabula-kernel.log", "we");
+    if (input < 0 || output == NULL) {
+        _exit(1);
+    }
+    for (;;) {
+        ssize_t length = read(input, line, sizeof(line) - 1);
+        if (length <= 0) {
+            if (length < 0 && (errno == EPIPE || errno == EINTR)) {
+                continue;
+            }
+            _exit(0);
         }
-        if (length < 0) {
+        line[length] = 0;
+        unsigned long long microseconds = 0;
+        char *text = strchr(line, ';');
+        if (text == NULL || strstr(text, "OPLUS_CHG[VIRTUAL_BUCK]") != NULL
+            || strstr(text, "OPLUS_CHG[MMS_GAUGE]") != NULL) {
             continue;
         }
-        size_t amount = (size_t)length;
-        if (amount > limit - written) {
-            amount = limit - written;
-        }
-        ssize_t stored = pwrite(output, buffer, amount, offset + written);
-        if (stored <= 0) {
-            break;
-        }
-        written += (size_t)stored;
+        sscanf(line, "%*u,%*u,%llu", &microseconds);
+        text[strcspn(text, "\n")] = 0;
+        fprintf(output, "[%5llu.%06llu] %s\n", microseconds / 1000000,
+                microseconds % 1000000, text + 1);
+        fflush(output);
     }
-    fsync(output);
-    close(input);
-    close(output);
 }
 
-static void dump_kernel_tail_to_raw(off_t offset, size_t limit) {
-    char *buffer = malloc(limit);
-    int output = open("/dev/sda13", O_WRONLY | O_CLOEXEC);
-    if (buffer == NULL || output < 0) {
-        free(buffer);
-        if (output >= 0) {
-            close(output);
+static void allow_seconds(double seconds) {
+    if (deadline != NULL) {
+        *deadline = uptime() + seconds;
+    }
+}
+
+/*
+ * Restarts the phone if a step never returns. Without this, a hung driver call
+ * leaves a black screen that only a forced power-off can clear.
+ */
+static void start_guard(double seconds) {
+    if (deadline == NULL) {
+        void *shared = mmap(NULL, sizeof(*deadline), PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (shared == MAP_FAILED) {
+            return;
         }
+        deadline = shared;
+        sysrq = open("/proc/sysrq-trigger", O_WRONLY | O_CLOEXEC);
+    }
+    allow_seconds(seconds);
+    if (fork() != 0) {
         return;
     }
-    int length = syscall(SYS_syslog, 3, buffer, (int)limit);
-    if (length > 0) {
-        if (pwrite(output, buffer, (size_t)length, offset) != length) {
-            console_report("tabula-init: short kernel log write");
-        }
-        fsync(output);
+    while (uptime() < *deadline) {
+        usleep(200000);
     }
-    close(output);
-    free(buffer);
+    if (fork() == 0) {
+        sync();
+        reboot(RB_AUTOBOOT);
+        _exit(1);
+    }
+    sleep(12);
+    if (write(sysrq, "b", 1) != 1) {
+        reboot(RB_AUTOBOOT);
+    }
+    for (;;) {
+        pause();
+    }
 }
 
-static int wait_for_drm_device(int attempts) {
-    for (int attempt = 0; attempt < attempts; attempt++) {
-        if (access("/dev/dri/card0", F_OK) == 0) {
-            return 0;
+static void stop_processes(int signal, double seconds) {
+    double end = uptime() + seconds;
+    pid_t pid;
+    kill(-1, signal);
+    while ((pid = waitpid(-1, NULL, WNOHANG)) >= 0 && uptime() < end) {
+        if (pid == 0) {
+            usleep(20000);
         }
-        if (attempt == 5) {
-            dump_kernel_tail_to_raw(
-                RAW_LOG_OFFSET + 180ULL * 4096ULL, 240 * 1024);
-        }
-        sleep(1);
     }
-    return -1;
 }
 
-static void write_raw_stage(const char *message);
+__attribute__((noreturn)) static void restart_now(void) {
+    stop_processes(SIGTERM, 2);
+    stop_processes(SIGKILL, 1);
+    start_guard(15);
+    sync();
+    mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL);
+    sync();
+    reboot(RB_AUTOBOOT);
+    for (;;) {
+        pause();
+    }
+}
+
+__attribute__((noreturn)) static void finish(const char *reason) {
+    allow_seconds(40);
+    record(RECORD_FINISHED, "restarting: %s", reason);
+    if (!root_ready) {
+        save_kernel_log();
+    }
+    restart_now();
+}
 
 static int mkdir_if_missing(const char *path) {
     return mkdir(path, 0755) == 0 || errno == EEXIST ? 0 : -1;
@@ -157,217 +304,360 @@ static void write_text(const char *path, const char *text) {
     close(fd);
 }
 
-static void abort_optional_display_firmware(void) {
-    if (fork() != 0) {
-        return;
-    }
-    static const char *paths[] = {
-        "/sys/class/firmware/dsi_prop/loading",
-        "/sys/class/firmware/dsi_prop_sec/loading",
-    };
-    bool aborted[ARRAY_SIZE(paths)] = {false};
-    for (int attempt = 0; attempt < 1200; attempt++) {
-        for (size_t index = 0; index < ARRAY_SIZE(paths); index++) {
-            if (!aborted[index] && access(paths[index], F_OK) == 0) {
-                write_text(paths[index], "-1\n");
-                aborted[index] = true;
-            }
+static size_t read_text(const char *path, char *text, size_t size) {
+    size_t used = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t length;
+        while (used + 1 < size
+               && (length = read(fd, text + used, size - used - 1)) > 0) {
+            used += (size_t)length;
         }
-        if (aborted[0] && aborted[1]) {
-            _exit(0);
-        }
-        usleep(10000);
+        close(fd);
     }
-    _exit(0);
+    text[used] = 0;
+    return used;
 }
 
-static int mount_tree(const char *source, const char *target, const char *type) {
-    if (mount(source, target, type, 0, NULL) == 0 || errno == EBUSY) {
+static void read_line(const char *path, char *text, size_t size) {
+    read_text(path, text, size);
+    text[strcspn(text, "\n")] = 0;
+}
+
+static int mount_tree(const char *source, const char *target, const char *type,
+                      const char *options) {
+    if (mount(source, target, type, 0, options) == 0 || errno == EBUSY) {
         return 0;
     }
     console_report("tabula-init: mount %s on %s: %s", type, target, strerror(errno));
     return -1;
 }
 
-static void write_stage(const char *root, const char *message) {
-    char path[128];
-    snprintf(path, sizeof(path), "%s/var/log/tabula-native-boot.log", root);
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        return;
-    }
-    dprintf(fd, "%s\n", message);
-    close(fd);
-}
-
-static void write_raw_stage(const char *message) {
-    int fd = open("/dev/sda13", O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        return;
-    }
-    char record[4096] = "TABULA-NATIVE-DIAGNOSTIC\n";
-    size_t prefix = strlen(record);
-    if (prefix < sizeof(record)) {
-        snprintf(record + prefix, sizeof(record) - prefix, "%s\n", message);
-    }
-    const char *suffix = "stage";
-    if (strcmp(message, "module loading started") == 0) {
-        suffix = "00-module-start";
-    } else if (strstr(message, "UFS ready") != NULL) {
-        suffix = "10-ufs-ready";
-    } else if (strstr(message, "attaching") != NULL) {
-        suffix = "11-loop-setup";
-    } else if (strstr(message, "loop ready") != NULL) {
-        suffix = "12-loop-ready";
-    } else if (strstr(message, "DRM device ready") != NULL) {
-        suffix = "13-drm-ready";
-    } else if (strstr(message, "ext4 root mounted") != NULL) {
-        suffix = "20-root-mounted";
-    } else if (strstr(message, "switch") != NULL) {
-        suffix = "30-switch-root";
-    } else if (strstr(message, "pid1") != NULL) {
-        suffix = "40-pid1";
-    } else if (strstr(message, "exec") != NULL) {
-        suffix = "35-exec";
-    } else if (strstr(message, "timed out waiting for DRM") != NULL) {
-        suffix = "14-drm-timeout";
-    } else if (strstr(message, "DRM open probe") != NULL) {
-        suffix = "15-drm-open";
-    } else if (strstr(message, "brightness status") != NULL) {
-        suffix = "16-brightness";
-    } else if (strstr(message, "modetest status") != NULL) {
-        suffix = "17-modetest";
-    }
-    if (pwrite(fd, record, sizeof(record),
-               RAW_LOG_OFFSET + (off_t)atoi(suffix) * 4096) != (ssize_t)sizeof(record)) {
-        console_report("tabula-init: write raw diagnostic: %s", strerror(errno));
-    }
-    fsync(fd);
-    close(fd);
-}
-
-static int command_line_has(const char *needle) {
-    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return 0;
-    }
-    char command[4096];
-    ssize_t length = read(fd, command, sizeof(command) - 1);
-    close(fd);
-    if (length <= 0) {
-        return 0;
-    }
-    command[length] = 0;
-    return strstr(command, needle) != NULL;
-}
-
-static int load_module(const char *name) {
-    char path[256];
-    if (strlen(name) > sizeof(path) - sizeof("/lib/modules/")) {
-        console_report("tabula-init: module name is too long: %s", name);
-        return -1;
-    }
-    snprintf(path, sizeof(path), "/lib/modules/%s", name);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        console_report("tabula-init: missing module %s: %s", name, strerror(errno));
-        return -1;
-    }
-    if (syscall(SYS_finit_module, fd, "", 0) != 0) {
-        int error = errno;
-        close(fd);
-        if (error == EEXIST) {
-            return 0;
+static bool wait_for(const char *path, int seconds) {
+    double end = uptime() + seconds;
+    while (access(path, F_OK) != 0) {
+        if (uptime() > end) {
+            return false;
         }
-        console_report("tabula-init: load module %s: %s", name, strerror(error));
-        return 1;
+        usleep(50000);
     }
-    close(fd);
-    return 0;
+    return true;
 }
 
-static int load_modules(void) {
-    char names[512][128];
-    unsigned char loaded[512] = {0};
-    size_t count = 0;
+/* The disks are numbered in a different order on some starts, so go by name. */
+static bool find_storage(int seconds) {
+    double end = uptime() + seconds;
+    do {
+        DIR *blocks = opendir("/sys/class/block");
+        struct dirent *block;
+        while (blocks != NULL && (block = readdir(blocks)) != NULL) {
+            char path[300], details[512];
+            snprintf(path, sizeof(path), "/sys/class/block/%s/uevent", block->d_name);
+            read_text(path, details, sizeof(details));
+            if (strstr(details, "\nPARTNAME=" STORAGE_NAME "\n") != NULL) {
+                snprintf(storage, sizeof(storage), "/dev/%s", block->d_name);
+                break;
+            }
+        }
+        if (blocks != NULL) {
+            closedir(blocks);
+        }
+        if (storage[0] != 0 && access(storage, F_OK) == 0) {
+            return true;
+        }
+        usleep(50000);
+    } while (uptime() < end);
+    return false;
+}
+
+/* Finds "key=value" in space-separated text. */
+static bool find_option(const char *text, const char *key, char *value, size_t size) {
+    size_t key_length = strlen(key);
+    while (*text != 0) {
+        size_t length = strcspn(text, " \t\r\n");
+        if (length > key_length && text[key_length] == '='
+            && strncmp(text, key, key_length) == 0) {
+            snprintf(value, size, "%.*s", (int)(length - key_length - 1),
+                     text + key_length + 1);
+            return true;
+        }
+        text += length;
+        text += strspn(text, " \t\r\n");
+    }
+    return false;
+}
+
+/* The kernel treats '-' and '_' in module names as the same character. */
+static bool same_module(const char *left, const char *right, size_t length) {
+    for (size_t index = 0; index < length; index++) {
+        char a = left[index] == '-' ? '_' : left[index];
+        char b = right[index] == '-' ? '_' : right[index];
+        if (a != b || a == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Collects "module.option=value" entries from the kernel command line. The
+ * kernel only applies those to built-in code; for loadable modules it is up to
+ * userspace. The bootloader passes the display and touch panel this way.
+ */
+static void module_options(const char *name, const char *command, char *options,
+                           size_t size) {
+    size_t name_length = strlen(name);
+    size_t used = 0;
+    if (name_length > 3 && strcmp(name + name_length - 3, ".ko") == 0) {
+        name_length -= 3;
+    }
+    options[0] = 0;
+    while (*command != 0) {
+        bool quoted = false;
+        size_t length = 0;
+        while (command[length] != 0
+               && (quoted || !isspace((unsigned char)command[length]))) {
+            quoted ^= command[length] == '"';
+            length++;
+        }
+        const char *option = command + name_length + 1;
+        if (length > name_length + 1 && command[name_length] == '.'
+            && same_module(command, name, name_length)
+            && memchr(option, '=', length - name_length - 1) != NULL) {
+            size_t option_length = length - name_length - 1;
+            if (used + option_length + 2 <= size) {
+                if (used > 0) {
+                    options[used++] = ' ';
+                }
+                memcpy(options + used, option, option_length);
+                used += option_length;
+                options[used] = 0;
+            }
+        }
+        command += length;
+        while (isspace((unsigned char)*command)) {
+            command++;
+        }
+    }
+}
+
+static struct module *find_module(const char *name, size_t length) {
+    for (size_t index = 0; index < module_count; index++) {
+        if (strlen(modules[index].name) == length
+            && same_module(modules[index].name, name, length)) {
+            return &modules[index];
+        }
+    }
+    return NULL;
+}
+
+static void add_module(const char *name) {
+    if (module_count < ARRAY_SIZE(modules)
+        && strlen(name) + 4 <= sizeof(modules[0].name)) {
+        snprintf(modules[module_count++].name, sizeof(modules[0].name), "%s%s",
+                 name, strstr(name, ".ko") == NULL ? ".ko" : "");
+    }
+}
+
+static void list_modules(void) {
+    static char dependency_text[512 * 1024];
+    read_text("/lib/modules/modules.dep", dependency_text, sizeof(dependency_text));
+    dependencies = dependency_text;
     FILE *list = fopen("/lib/modules/modules.load.recovery", "r");
     if (list == NULL) {
         list = fopen("/lib/modules/modules.load", "r");
     }
-    if (list != NULL) {
-        char line[124];
-        while (count < ARRAY_SIZE(names)
-            && fgets(line, sizeof(line), list) != NULL) {
-            line[strcspn(line, "\r\n")] = 0;
-            if (line[0] == 0 || line[0] == '#') {
-                continue;
-            }
-            if (strlen(line) > sizeof(names[0]) - 4) {
-                console_report("tabula-init: module list entry is too long");
-                fclose(list);
-                return -1;
-            }
-            if (strstr(line, ".ko") == NULL) {
-                snprintf(names[count], sizeof(names[count]), "%s.ko", line);
-            } else {
-                snprintf(names[count], sizeof(names[count]), "%s", line);
-            }
-            count++;
+    char line[256];
+    while (list != NULL && fgets(line, sizeof(line), list) != NULL) {
+        line[strcspn(line, "\r\n")] = 0;
+        const char *slash = strrchr(line, '/');
+        if (line[0] != 0 && line[0] != '#') {
+            add_module(slash == NULL ? line : slash + 1);
         }
+    }
+    if (list != NULL) {
         fclose(list);
     }
-    if (count == 0) {
-        for (size_t i = 0; i < ARRAY_SIZE(modules); i++) {
-            snprintf(names[count++], sizeof(names[0]), "%s", modules[i]);
-        }
-        console_report("tabula-init: vendor module list missing; using embedded fallback");
-    } else {
-        console_report("tabula-init: loading %zu vendor recovery modules", count);
-    }
-    if (count < ARRAY_SIZE(names)
-        && access("/lib/modules/tabula-display-compat.ko", F_OK) == 0) {
-        snprintf(names[count], sizeof(names[0]), "tabula-display-compat.ko");
-        count++;
-    }
-    size_t remaining = count;
-    while (remaining > 0) {
-        size_t progress = 0;
-        for (size_t i = 0; i < count; i++) {
-            if (loaded[i]) {
-                continue;
-            }
-            int result = load_module(names[i]);
-            if (result < 0) {
-                return -1;
-            }
-            if (result == 0) {
-                loaded[i] = 1;
-                remaining--;
-                progress++;
-            }
-        }
-        if (progress == 0) {
-            console_report("tabula-init: module dependencies remain unresolved");
-            for (size_t i = 0; i < count; i++) {
-                if (!loaded[i]) {
-                    console_report("tabula-init: unresolved module: %s", names[i]);
-                }
-            }
-            return 1;
+    if (module_count == 0) {
+        for (size_t index = 0; index < ARRAY_SIZE(storage_modules); index++) {
+            add_module(storage_modules[index]);
         }
     }
-    return 0;
 }
 
-static int wait_for(const char *path, int attempts) {
-    for (int attempt = 0; attempt < attempts; attempt++) {
-        if (access(path, F_OK) == 0) {
-            return 0;
-        }
-        sleep(1);
+static void load_module(struct module *module) {
+    char path[256];
+    char options[1024];
+    if (module->loaded) {
+        return;
     }
-    console_report("tabula-init: timed out waiting for %s", path);
-    return -1;
+    snprintf(path, sizeof(path), "/lib/modules/%s", module->name);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    module_options(module->name, command_line, options, sizeof(options));
+    module->loaded = syscall(SYS_finit_module, fd, options, 0) == 0
+                     || errno == EEXIST;
+    close(fd);
+}
+
+/* Finds the text after "module.ko:" in modules.dep. */
+static bool find_dependencies(const char *name, const char **start, const char **end) {
+    size_t length = strlen(name);
+    for (const char *line = dependencies; line != NULL && *line != 0;) {
+        const char *stop = strchrnul(line, '\n');
+        const char *colon = memchr(line, ':', stop - line);
+        if (colon != NULL && (size_t)(colon - line) >= length
+            && (colon - length == line || colon[-(ptrdiff_t)length - 1] == '/')
+            && same_module(colon - length, name, length)) {
+            *start = colon + 1;
+            *end = stop;
+            return true;
+        }
+        line = *stop == 0 ? stop : stop + 1;
+    }
+    return false;
+}
+
+/* modules.dep lists everything a module needs, deepest dependency last. */
+static void load_with_dependencies(struct module *module,
+                                   void (*load)(struct module *)) {
+    const char *start, *end;
+    if (find_dependencies(module->name, &start, &end)) {
+        while (end > start) {
+            const char *name = end;
+            while (name > start && name[-1] != ' ' && name[-1] != '/') {
+                name--;
+            }
+            struct module *needed = find_module(name, end - name);
+            if (needed != NULL) {
+                load(needed);
+            }
+            end = name;
+            while (end > start && end[-1] != ' ') {
+                end--;
+            }
+            while (end > start && end[-1] == ' ') {
+                end--;
+            }
+        }
+    }
+    load(module);
+}
+
+/*
+ * Drivers that follow the panel's state look for the panel once, when they
+ * load. The touch controller is one of them, so they have to wait for it.
+ */
+static bool needs_display(const struct module *module) {
+    static const char notifier[] = "panel_event_notifier.ko";
+    const char *start, *end;
+    return find_dependencies(module->name, &start, &end)
+           && memmem(start, end - start, notifier, strlen(notifier)) != NULL;
+}
+
+static size_t load_modules(bool display_ready) {
+    size_t previous = SIZE_MAX;
+    for (;;) {
+        size_t waiting = 0;
+        for (size_t index = 0; index < module_count; index++) {
+            struct module *module = &modules[index];
+            if (module->loaded || (!display_ready && needs_display(module))) {
+                continue;
+            }
+            load_with_dependencies(module, load_module);
+            waiting += !module->loaded;
+        }
+        if (waiting == 0 || waiting == previous) {
+            return waiting;
+        }
+        previous = waiting;
+    }
+}
+
+static bool take_run_once(char *settings, size_t size) {
+    static const char armed[] = "TABULA-RUN-ONCE ";
+    char block[RECORD_SIZE + 1] = {0};
+    int fd = open(storage, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    ssize_t length = pread(fd, block, RECORD_SIZE,
+                           RECORD_BASE + RECORD_RUN_ONCE * RECORD_SIZE);
+    int returns = 0;
+    char count[32] = {0};
+    if (pread(fd, count, sizeof(count) - 1,
+              RECORD_BASE + RECORD_RETURNS * RECORD_SIZE) > 0) {
+        returns = atoi(count);
+    }
+    close(fd);
+    if (length == RECORD_SIZE && strncmp(block, armed, strlen(armed)) == 0) {
+        static const char used[RECORD_SIZE] = "TABULA-USED\n";
+        snprintf(settings, size, "%s", block + strlen(armed));
+        return write_raw(RECORD_RUN_ONCE, used, sizeof(used));
+    }
+    char next[RECORD_SIZE] = {0};
+    snprintf(next, sizeof(next), "%d\n", returns + 1);
+    write_raw(RECORD_RETURNS, next, sizeof(next));
+    return false;
+}
+
+static int show_splash(void) {
+    static char output[3000];
+    int status = -1;
+    pid_t splash = fork();
+    if (splash == 0) {
+        int log = open("/splash.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        dup2(log, STDOUT_FILENO);
+        dup2(log, STDERR_FILENO);
+        execl("/sbin/tabula-splash", "tabula-splash", "35", NULL);
+        _exit(127);
+    }
+    if (splash > 0) {
+        waitpid(splash, &status, 0);
+    }
+    read_text("/splash.log", output, sizeof(output));
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    record(RECORD_SPLASH, "splash exit %d\n%s", code, output);
+    return code;
+}
+
+static void start_display(void) {
+    char panel[512], touch[512], unresolved[2048] = "";
+    allow_seconds(60);
+    struct module *driver = find_module("msm_drm.ko", strlen("msm_drm.ko"));
+    struct module substitute = {.name = "tabula-display-compat.ko"};
+    if (driver != NULL) {
+        load_with_dependencies(driver, load_module);
+        if (!driver->loaded) {
+            load_module(&substitute);
+            load_with_dependencies(driver, load_module);
+        }
+    }
+    if (!wait_for("/dev/dri/card0", 20)) {
+        finish("the display driver did not start");
+    }
+    int splash = show_splash();
+    if (splash == 3) {
+        finish("the display driver selected the wrong panel");
+    }
+    size_t waiting = load_modules(true);
+    for (size_t index = 0; index < module_count; index++) {
+        size_t used = strlen(unresolved);
+        if (!modules[index].loaded && used + 130 < sizeof(unresolved)) {
+            snprintf(unresolved + used, sizeof(unresolved) - used, " %.127s",
+                     modules[index].name);
+        }
+    }
+    record(RECORD_MODULES, "%zu of %zu modules not loaded, substitute used: %d:%s",
+           waiting, module_count, substitute.loaded, unresolved);
+    read_line("/sys/module/msm_drm/parameters/dsi_display0", panel, sizeof(panel));
+    read_line("/sys/module/oplus_bsp_tp_custom/parameters/dsi_display0", touch,
+              sizeof(touch));
+    record(RECORD_DISPLAY_DRIVER, "display and touch drivers loaded\npanel: %s\ntouch: %s",
+           panel, touch);
+    save_kernel_log();
 }
 
 static int configure_loop(const char *backing, const char **loop_path) {
@@ -384,7 +674,8 @@ static int configure_loop(const char *backing, const char **loop_path) {
     }
     static char path[32];
     snprintf(path, sizeof(path), "/dev/loop%d", number);
-    if (access(path, F_OK) != 0 && mknod(path, S_IFBLK | 0600, makedev(7, number)) != 0) {
+    if (access(path, F_OK) != 0
+        && mknod(path, S_IFBLK | 0600, makedev(7, number)) != 0) {
         console_report("tabula-init: create %s: %s", path, strerror(errno));
         return -1;
     }
@@ -400,8 +691,8 @@ static int configure_loop(const char *backing, const char **loop_path) {
     }
     struct loop_info64 info;
     memset(&info, 0, sizeof(info));
-    info.lo_offset = 15360000ULL * 512ULL;
-    info.lo_sizelimit = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    info.lo_offset = ROOT_OFFSET;
+    info.lo_sizelimit = ROOT_SIZE;
     snprintf((char *)info.lo_file_name, sizeof(info.lo_file_name), "tabulaos-super-tail");
     if (ioctl(loop, LOOP_SET_STATUS64, &info) != 0) {
         console_report("tabula-init: configure loop: %s", strerror(errno));
@@ -415,7 +706,7 @@ static int configure_loop(const char *backing, const char **loop_path) {
 
 static int prepare_console(void) {
     mkdir_if_missing("/dev");
-    if (mount_tree("devtmpfs", "/dev", "devtmpfs") != 0) {
+    if (mount_tree("devtmpfs", "/dev", "devtmpfs", NULL) != 0) {
         return -1;
     }
     int console = open("/dev/console", O_RDWR | O_CLOEXEC);
@@ -431,7 +722,174 @@ static int prepare_console(void) {
     return 0;
 }
 
+static int switch_root(const char *root_device) {
+    if (mount(root_device, "/newroot", "ext4", 0, "errors=remount-ro") != 0) {
+        console_report("tabula-init: mount root: %s", strerror(errno));
+        return -1;
+    }
+    record(RECORD_ROOT, "root filesystem mounted from %s", root_device);
+    static const char *const trees[] = {"/dev", "/proc", "/sys"};
+    for (size_t index = 0; index < ARRAY_SIZE(trees); index++) {
+        char target[64];
+        snprintf(target, sizeof(target), "/newroot%s", trees[index]);
+        mkdir_if_missing(target);
+        if (mount(trees[index], target, NULL, MS_MOVE, NULL) != 0) {
+            console_report("tabula-init: move %s: %s", trees[index], strerror(errno));
+            return -1;
+        }
+    }
+    if (chdir("/newroot") != 0 || mount(".", "/", NULL, MS_MOVE, NULL) != 0
+        || chroot(".") != 0 || chdir("/") != 0) {
+        console_report("tabula-init: switch root: %s", strerror(errno));
+        return -1;
+    }
+    root_ready = true;
+    record(RECORD_SWITCH_ROOT, "switched to the TabulaOS root filesystem");
+    return 0;
+}
+
+/* The parts of a normal boot that the desktop needs from an init system. */
+static void prepare_userspace(void) {
+    static const char *const directories[] = {
+        "/dev/pts", "/dev/shm", "/run/user", "/run/user/1000", "/tmp/.X11-unix"};
+    mount_tree("tmpfs", "/run", "tmpfs", "mode=0755");
+    mount_tree("tmpfs", "/tmp", "tmpfs", "mode=1777");
+    for (size_t index = 0; index < ARRAY_SIZE(directories); index++) {
+        mkdir_if_missing(directories[index]);
+    }
+    mount_tree("devpts", "/dev/pts", "devpts", "ptmxmode=0666,mode=0620,gid=5");
+    mount_tree("tmpfs", "/dev/shm", "tmpfs", "mode=1777");
+    if (chmod("/tmp/.X11-unix", 01777) != 0 || chmod("/run/user/1000", 0700) != 0
+        || chown("/run/user/1000", 1000, 1000) != 0) {
+        console_report("tabula-init: runtime directories: %s", strerror(errno));
+    }
+    if (symlink("/proc/self/fd", "/dev/fd") != 0 && errno != EEXIST) {
+        console_report("tabula-init: /dev/fd: %s", strerror(errno));
+    }
+    if (access("/dev/dri/card0", F_OK) == 0
+        && (chown("/dev/dri/card0", 0, 44) != 0 || chmod("/dev/dri/card0", 0660) != 0)) {
+        console_report("tabula-init: display permissions: %s", strerror(errno));
+    }
+    struct ifreq loopback = {.ifr_name = "lo"};
+    int network = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (network >= 0) {
+        if (ioctl(network, SIOCGIFFLAGS, &loopback) == 0) {
+            loopback.ifr_flags |= IFF_UP;
+            ioctl(network, SIOCSIFFLAGS, &loopback);
+        }
+        close(network);
+    }
+}
+
+/* The clock chip counts from zero, so Android supplies the difference. */
+static void set_clock(const char *settings) {
+    char offset[32], elapsed[32];
+    if (!find_option(settings, "tabula.clock_offset", offset, sizeof(offset))) {
+        return;
+    }
+    read_line("/sys/class/rtc/rtc0/since_epoch", elapsed, sizeof(elapsed));
+    struct timespec now = {.tv_sec = atoll(offset) + atoll(elapsed)};
+    if (elapsed[0] != 0) {
+        clock_settime(CLOCK_REALTIME, &now);
+    }
+}
+
+static bool find_input(const char *wanted, char *path, size_t size) {
+    for (int number = 0; number < 64; number++) {
+        char attribute[96], name[128];
+        snprintf(attribute, sizeof(attribute), "/sys/class/input/event%d/device/name",
+                 number);
+        read_line(attribute, name, sizeof(name));
+        if (strcmp(name, wanted) == 0) {
+            snprintf(path, size, "/dev/input/event%d", number);
+            return true;
+        }
+    }
+    return false;
+}
+
+static pid_t start_session(const char *settings) {
+    char timezone[64] = "", self_test[8] = "";
+    find_option(settings, "tabula.tz", timezone, sizeof(timezone));
+    find_option(settings, "tabula.selftest", self_test, sizeof(self_test));
+    pid_t session = fork();
+    if (session != 0) {
+        return session;
+    }
+    setsid();
+    int input = open("/dev/null", O_RDONLY);
+    int log = open("/var/log/direct-xinit.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    dup2(input, STDIN_FILENO);
+    dup2(log, STDOUT_FILENO);
+    dup2(log, STDERR_FILENO);
+    clearenv();
+    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    setenv("HOME", "/root", 1);
+    setenv("LANG", "C.UTF-8", 1);
+    setenv("TABULA_TZ", timezone, 1);
+    setenv("TABULA_SELF_TEST", self_test, 1);
+    execl("/usr/bin/xinit", "xinit", RUNTIME "/native-session.sh", "--",
+          RUNTIME "/native-xserver.sh", ":0", "-nolisten", "tcp", "-s", "0", "-dpms",
+          "-nocursor", NULL);
+    dprintf(STDERR_FILENO, "xinit: %s\n", strerror(errno));
+    _exit(127);
+}
+
+/* Starts hardware the desktop can live without, after the desktop itself. */
+static void start_hardware(void) {
+    if (fork() != 0) {
+        return;
+    }
+    setsid();
+    int log = open("/var/log/native-hardware.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    dup2(log, STDOUT_FILENO);
+    dup2(log, STDERR_FILENO);
+    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    execl(RUNTIME "/native-hardware.sh", "native-hardware.sh", NULL);
+    _exit(127);
+}
+
+static const char *supervise(pid_t session, double seconds, unsigned int *touches) {
+    char path[64];
+    int power = -1;
+    int touch = open("/dev/input/tabula-touch", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    allow_seconds(seconds + 30);
+    double end = uptime() + seconds;
+    for (int tick = 0; uptime() < end; tick++) {
+        int status;
+        pid_t pid;
+        while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+            if (pid == session) {
+                record(RECORD_SESSION_END, "session ended with status %d", status);
+                return "the desktop stopped";
+            }
+        }
+        if (power < 0 && tick % 10 == 0
+            && find_input("pmic_pwrkey", path, sizeof(path))) {
+            power = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        }
+        struct input_event event;
+        while (power >= 0 && read(power, &event, sizeof(event)) == sizeof(event)) {
+            if (event.type == EV_KEY && event.code == KEY_POWER && event.value == 1) {
+                record(RECORD_SESSION_END, "power button pressed");
+                return "the power button was pressed";
+            }
+        }
+        while (touch >= 0 && read(touch, &event, sizeof(event)) == sizeof(event)) {
+            *touches += event.type == EV_KEY && event.code == BTN_TOUCH && event.value == 1;
+        }
+        if (tick % 50 == 49) {
+            sync();
+        }
+        usleep(100000);
+    }
+    record(RECORD_SESSION_END, "session still running at the time limit");
+    return "the time limit was reached";
+}
+
 int main(void) {
+    static char settings[sizeof(command_line)];
+    const char *root_device = NULL;
     if (getpid() != 1) {
         fputs("tabula-init must run as PID 1\n", stderr);
         return 1;
@@ -439,193 +897,73 @@ int main(void) {
     mkdir_if_missing("/proc");
     mkdir_if_missing("/sys");
     mkdir_if_missing("/newroot");
-    if (prepare_console() != 0
-        || mount_tree("proc", "/proc", "proc") != 0
-        || mount_tree("sysfs", "/sys", "sysfs") != 0) {
+    if (prepare_console() != 0 || mount_tree("proc", "/proc", "proc", NULL) != 0
+        || mount_tree("sysfs", "/sys", "sysfs", NULL) != 0) {
+        reboot(RB_AUTOBOOT);
         return 1;
     }
-    console_report("tabula-init: early native boot on %s", "OnePlus 12");
-    int qemu = command_line_has("tabula.qemu=1");
-    const char *root_device = "/dev/vda";
-    if (!qemu) {
-        write_text("/sys/class/firmware/timeout", "1\n");
-        abort_optional_display_firmware();
-        write_raw_stage("module loading started");
-        load_modules();
-        if (wait_for("/dev/sda13", 30) != 0) {
-            return 1;
-        }
-        if (wait_for_drm_device(20) != 0) {
-            write_raw_stage("timed out waiting for DRM device");
-            dump_file_to_raw("/proc/modules", RAW_KMSG_OFFSET, 16 * 4096);
-            dump_kernel_tail_to_raw(
-                RAW_KMSG_OFFSET + 16 * 4096, 240 * 1024);
-            return 1;
-        }
-        write_raw_stage("DRM device ready");
-        dump_kernel_tail_to_raw(
-            RAW_LOG_OFFSET + 180ULL * 4096ULL, 240 * 1024);
-        write_raw_stage("UFS ready; attaching reserved TabulaOS root");
-        if (configure_loop("/dev/sda13", &root_device) != 0) {
-            write_raw_stage("loop setup failed");
-            return 1;
-        }
-        write_raw_stage("loop ready; mounting ext4 root");
+    start_guard(75);
+    read_text("/proc/cmdline", command_line, sizeof(command_line));
+    bool qemu = strstr(command_line, "tabula.qemu=1") != NULL;
+    write_text("/sys/class/firmware/timeout", "1\n");
+    if (!qemu || access("/lib/modules/modules.load.recovery", F_OK) == 0) {
+        list_modules();
+    }
+    /* Otherwise a kernel crash waits in dump mode instead of restarting. */
+    struct module *dump = find_module("qcom-dload-mode.ko", strlen("qcom-dload-mode.ko"));
+    if (dump != NULL) {
+        load_with_dependencies(dump, load_module);
+        write_text("/sys/module/qcom_dload_mode/parameters/download_mode", "0\n");
+    }
+    load_modules(false);
+    if (qemu) {
+        memcpy(settings, command_line, sizeof(settings));
+        root_device = wait_for("/dev/nvme0n1", 10) ? "/dev/nvme0n1" : "/dev/vda";
     } else {
-        for (int attempt = 0; attempt < 30; attempt++) {
-            if (access("/dev/vda", F_OK) == 0) {
-                root_device = "/dev/vda";
-                break;
-            }
-            if (access("/dev/nvme0n1", F_OK) == 0) {
-                root_device = "/dev/nvme0n1";
-                break;
-            }
-            sleep(1);
+        if (!find_storage(30)) {
+            finish("storage did not appear");
         }
-        if (access(root_device, F_OK) != 0
-            && access("/dev/nvme0n1", F_OK) != 0) {
-            console_report("tabula-init: timed out waiting for a QEMU block device");
-            return 1;
+        if (!take_run_once(settings, sizeof(settings))) {
+            restart_now();
         }
+        set_clock(settings);
+        record(RECORD_STORAGE, "storage ready at %s, run armed with: %s", storage, settings);
     }
-    console_report("tabula-init: mounting %s as the TabulaOS root", root_device);
-    if (mount(root_device, "/newroot", "ext4", 0, "errors=panic") != 0) {
-        console_report("tabula-init: mount root: %s", strerror(errno));
-        if (!qemu) {
-            write_raw_stage("ext4 mount failed");
-        }
-        return 1;
+    if (module_count > 0) {
+        start_display();
     }
-    if (!qemu) {
-        write_raw_stage("ext4 root mounted");
+    allow_seconds(40);
+    if (!qemu && configure_loop(storage, &root_device) != 0) {
+        finish("the root filesystem could not be attached");
     }
-    mkdir_if_missing("/newroot/var");
-    mkdir_if_missing("/newroot/var/log");
-    write_stage("/newroot", "native root mounted; moving virtual filesystems");
-    const char *trees[] = {"/dev", "/proc", "/sys"};
-    for (size_t index = 0; index < ARRAY_SIZE(trees); index++) {
-        const char *tree = trees[index];
-        char target[64];
-        snprintf(target, sizeof(target), "/newroot%s", tree);
-        mkdir_if_missing(target);
-        if (mount(tree, target, NULL, MS_MOVE, NULL) != 0) {
-            console_report("tabula-init: move %s: %s", tree, strerror(errno));
-            return 1;
-        }
+    char touch[64];
+    double end = uptime() + (module_count > 0 ? 3 : 0);
+    while (!find_input("touchpanel", touch, sizeof(touch)) && uptime() < end) {
+        usleep(100000);
     }
-    if (chdir("/newroot") != 0
-        || mount(".", "/", NULL, MS_MOVE, NULL) != 0
-        || chroot(".") != 0
-        || chdir("/") != 0) {
-        console_report("tabula-init: switch root: %s", strerror(errno));
-        return 1;
+    if (find_input("touchpanel", touch, sizeof(touch))
+        && symlink(touch, "/dev/input/tabula-touch") != 0) {
+        console_report("tabula-init: touchscreen link: %s", strerror(errno));
     }
-    if (!qemu) {
-        write_raw_stage("switch root complete; executing systemd");
+    if (switch_root(root_device) != 0) {
+        finish("the root filesystem could not be mounted");
     }
-    write_stage("", "switch root complete; executing systemd");
-    if (!qemu) {
-        mkdir_if_missing("/run");
-        mkdir_if_missing("/run/user");
-        mkdir_if_missing("/run/user/1000");
-        if (chown("/run/user/1000", 1000, 1000) != 0
-            || chmod("/run/user/1000", 0700) != 0) {
-            console_report("tabula-init: runtime directory: %s", strerror(errno));
-            return 1;
-        }
-        if (chown("/dev/dri/card0", 0, 44) != 0
-            || chmod("/dev/dri/card0", 0666) != 0) {
-            console_report("tabula-init: DRM permissions: %s", strerror(errno));
-            return 1;
-        }
-        int drm = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-        if (drm < 0) {
-            console_report("tabula-init: DRM open probe: %s", strerror(errno));
-            write_raw_stage("DRM open probe failed");
-            return 1;
-        }
-        close(drm);
-        write_raw_stage("DRM open probe passed");
-        if (access("/dev/dri/renderD128", F_OK) == 0
-            && (chown("/dev/dri/renderD128", 0, 994) != 0
-                || chmod("/dev/dri/renderD128", 0660) != 0)) {
-            console_report("tabula-init: render permissions: %s", strerror(errno));
-            return 1;
-        }
-        mkdir_if_missing("/tmp/.X11-unix");
-        if (chmod("/tmp/.X11-unix", 01777) != 0) {
-            console_report("tabula-init: X11 socket directory: %s", strerror(errno));
-            return 1;
-        }
-        setenv("HOME", "/home/mobile", 1);
-        setenv("USER", "mobile", 1);
-        setenv("LOGNAME", "mobile", 1);
-        setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
-        setenv("XDG_SESSION_TYPE", "x11", 1);
-        setenv("MOBILE_OS_RENDERER", "auto", 1);
-        setenv("MOBILE_OS_NATIVE_APP_HOST",
-               "/usr/local/lib/mobile-os-shell/runtime/native-app-host.py", 1);
-        pid_t modetest = fork();
-        if (modetest == 0) {
-            int log = open("/var/log/modetest.log",
-                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (log >= 0) {
-                dup2(log, STDOUT_FILENO);
-                dup2(log, STDERR_FILENO);
-                close(log);
-            }
-            execl("/usr/bin/modetest", "modetest", "-c", NULL);
-            _exit(127);
-        }
-        if (modetest > 0) {
-            int status;
-            waitpid(modetest, &status, 0);
-            char message[256];
-            snprintf(message, sizeof(message), "modetest status: %d", status);
-            write_raw_stage(message);
-        }
-        pid_t brightness = fork();
-        if (brightness == 0) {
-            int log = open("/var/log/modetest.log",
-                           O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-            if (log >= 0) {
-                dup2(log, STDOUT_FILENO);
-                dup2(log, STDERR_FILENO);
-                close(log);
-            }
-            execl("/usr/bin/modetest", "modetest", "-w", "69:brightness:65535", NULL);
-            _exit(127);
-        }
-        if (brightness > 0) {
-            int status;
-            waitpid(brightness, &status, 0);
-            char message[256];
-            snprintf(message, sizeof(message), "brightness status: %d", status);
-            write_raw_stage(message);
-        }
-        if (access("/usr/bin/xinit", X_OK) != 0
-            || access("/usr/local/lib/mobile-os-shell/mobile-os-session.sh", X_OK) != 0) {
-            write_raw_stage("direct kiosk prerequisite missing");
-            return 1;
-        }
-        write_raw_stage("exec direct kiosk");
-        int xinit_log = open("/var/log/direct-xinit.log",
-                             O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-        if (xinit_log >= 0) {
-            dup2(xinit_log, STDOUT_FILENO);
-            dup2(xinit_log, STDERR_FILENO);
-            close(xinit_log);
-        }
-        execl("/usr/bin/xinit", "xinit",
-              "/usr/local/lib/mobile-os-shell/mobile-os-session.sh",
-              "--", ":0", "-nolisten", "tcp", "-s", "0", "-dpms", NULL);
-        char message[256];
-        snprintf(message, sizeof(message), "direct kiosk exec failed: %s", strerror(errno));
-        write_raw_stage(message);
-    } else {
-        execl("/sbin/init", "init", NULL);
+    prepare_userspace();
+    follow_kernel_log();
+    char value[32];
+    double seconds = DEFAULT_SESSION_SECONDS;
+    if (find_option(settings, "tabula.seconds", value, sizeof(value)) && atoi(value) > 0) {
+        seconds = atoi(value);
     }
-    console_report("tabula-init: execute userspace: %s", strerror(errno));
-    return 1;
+    pid_t session = start_session(settings);
+    record(RECORD_SESSION, "desktop started for up to %.0f seconds, touchscreen %s",
+           seconds, access("/dev/input/tabula-touch", F_OK) == 0 ? "found" : "missing");
+    if (session <= 0) {
+        finish("the desktop could not be started");
+    }
+    start_hardware();
+    unsigned int touches = 0;
+    const char *reason = supervise(session, seconds, &touches);
+    record(RECORD_TOUCHES, "touches seen: %u", touches);
+    finish(reason);
 }

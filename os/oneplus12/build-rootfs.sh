@@ -137,8 +137,7 @@ install -D -m 0644 "$SCRIPT_DIR/tabula-display-diag.service" \
     "$ROOTFS_DIR/etc/systemd/system/tabula-display-diag.service"
 install -D -m 0644 "$SCRIPT_DIR/Xwrapper.config" \
     "$ROOTFS_DIR/etc/X11/Xwrapper.config"
-install -D -m 0644 "$SCRIPT_DIR/20-tabula-msm.conf" \
-    "$ROOTFS_DIR/etc/X11/xorg.conf.d/20-tabula-msm.conf"
+sh "$SCRIPT_DIR/install-native.sh" "$ROOTFS_DIR"
 
 if [ ! -x "$ROOTFS_DIR/lib/ld-linux-aarch64.so.1" ]; then
     echo "error: rootfs lacks the AArch64 dynamic loader" >&2

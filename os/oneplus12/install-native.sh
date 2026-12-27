@@ -1,0 +1,37 @@
+#!/bin/sh
+# Installs the files that only the native OnePlus 12 boot uses.
+set -eu
+umask 022
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=${1?usage: install-native.sh ROOT (empty for the running system)}
+LIBRARY="$ROOT/usr/local/lib/mobile-os-shell"
+
+if [ "$(uname -m)" = aarch64 ]; then
+    CC=${CC:-cc}
+else
+    CC=${CC:-aarch64-linux-gnu-gcc}
+fi
+if ! command -v "$CC" >/dev/null 2>&1; then
+    echo "error: an ARM64 C compiler is required: $CC" >&2
+    exit 1
+fi
+
+install -D -m 0644 "$SCRIPT_DIR/20-tabula-msm.conf" \
+    "$ROOT/etc/X11/xorg.conf.d/20-tabula-msm.conf"
+install -D -m 0644 "$SCRIPT_DIR/tabula-network.conf" \
+    "$ROOT/etc/NetworkManager/conf.d/90-tabula.conf"
+# Keep the name the Wi-Fi driver gives its device.
+mkdir -p "$ROOT/etc/udev/rules.d"
+ln -sf /dev/null "$ROOT/etc/udev/rules.d/80-net-setup-link.rules"
+install -D -m 0755 "$SCRIPT_DIR/native-session.sh" "$LIBRARY/native-session.sh"
+install -D -m 0755 "$SCRIPT_DIR/native-xserver.sh" "$LIBRARY/native-xserver.sh"
+install -D -m 0755 "$SCRIPT_DIR/native-hardware.sh" "$LIBRARY/native-hardware.sh"
+install -D -m 0755 "$SCRIPT_DIR/native-self-test.py" "$LIBRARY/native-self-test.py"
+"$CC" -s -O2 -Wall -Wextra -o "$LIBRARY/wifi-address" "$SCRIPT_DIR/wifi-address.c"
+"$CC" -shared -fPIC -s -O2 -Wall -Wextra -Wa,-I"$SCRIPT_DIR" \
+    -o "$LIBRARY/xorg-oneplus12.so" \
+    "$SCRIPT_DIR/xorg-oneplus12.c" "$SCRIPT_DIR/boot-animation.c" -ldl -lpthread -lm
+"$CC" -shared -fPIC -s -O2 -Wall -Wextra -o "$LIBRARY/llvm-oneplus12.so" \
+    "$SCRIPT_DIR/llvm-oneplus12.c" -ldl
+chmod 0644 "$LIBRARY/xorg-oneplus12.so" "$LIBRARY/llvm-oneplus12.so"
