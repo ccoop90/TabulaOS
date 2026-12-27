@@ -533,6 +533,29 @@ unsafe extern "C" fn x11_error_handler(
     0
 }
 
+/// The edge of a window under the pointer, as a window manager resize and its cursor.
+fn edge_at(pos: Vec2d, size: Vec2d) -> Option<(c_long, MouseCursor)> {
+    if pos.x >= 0.0 && pos.x < 10.0 && pos.y >= 0.0 && pos.y < 10.0 {
+        Some((_NET_WM_MOVERESIZE_SIZE_TOPLEFT, MouseCursor::NwResize))
+    } else if pos.x >= 0.0 && pos.x < 10.0 && pos.y >= size.y - 10.0 {
+        Some((_NET_WM_MOVERESIZE_SIZE_BOTTOMLEFT, MouseCursor::SwResize))
+    } else if pos.x >= 0.0 && pos.x < 5.0 {
+        Some((_NET_WM_MOVERESIZE_SIZE_LEFT, MouseCursor::WResize))
+    } else if pos.x >= size.x - 10.0 && pos.y >= 0.0 && pos.y < 10.0 {
+        Some((_NET_WM_MOVERESIZE_SIZE_TOPRIGHT, MouseCursor::NeResize))
+    } else if pos.x >= size.x - 10.0 && pos.y >= size.y - 10.0 {
+        Some((_NET_WM_MOVERESIZE_SIZE_BOTTOMRIGHT, MouseCursor::SeResize))
+    } else if pos.x >= size.x - 5.0 {
+        Some((_NET_WM_MOVERESIZE_SIZE_RIGHT, MouseCursor::EResize))
+    } else if pos.y <= 5.0 {
+        Some((_NET_WM_MOVERESIZE_SIZE_TOP, MouseCursor::NResize))
+    } else if pos.y > size.y - 5.0 {
+        Some((_NET_WM_MOVERESIZE_SIZE_BOTTOM, MouseCursor::SResize))
+    } else {
+        None
+    }
+}
+
 impl XlibApp {
     pub fn new(event_callback: Box<dyn FnMut(&mut XlibApp, XlibEvent) -> EventFlow>) -> XlibApp {
         unsafe {
@@ -840,31 +863,16 @@ impl XlibApp {
                         // otherwise lets check if we are hover the window edge to resize the window
                         //println!("{} {}", window.last_window_geom.inner_size.x, pos.x);
                         window.send_mouse_move(pos, KeyModifiers::default());
-                        let window_size = window.last_window_geom.inner_size;
-                        if pos.x >= 0.0 && pos.x < 10.0 && pos.y >= 0.0 && pos.y < 10.0 {
-                            window.last_nc_mode = Some(_NET_WM_MOVERESIZE_SIZE_TOPLEFT);
-                            self.set_internal_mouse_cursor(MouseCursor::NwResize);
-                        } else if pos.x >= 0.0 && pos.x < 10.0 && pos.y >= window_size.y - 10.0 {
-                            window.last_nc_mode = Some(_NET_WM_MOVERESIZE_SIZE_BOTTOMLEFT);
-                            self.set_internal_mouse_cursor(MouseCursor::SwResize);
-                        } else if pos.x >= 0.0 && pos.x < 5.0 {
-                            window.last_nc_mode = Some(_NET_WM_MOVERESIZE_SIZE_LEFT);
-                            self.set_internal_mouse_cursor(MouseCursor::WResize);
-                        } else if pos.x >= window_size.x - 10.0 && pos.y >= 0.0 && pos.y < 10.0 {
-                            window.last_nc_mode = Some(_NET_WM_MOVERESIZE_SIZE_TOPRIGHT);
-                            self.set_internal_mouse_cursor(MouseCursor::NeResize);
-                        } else if pos.x >= window_size.x - 10.0 && pos.y >= window_size.y - 10.0 {
-                            window.last_nc_mode = Some(_NET_WM_MOVERESIZE_SIZE_BOTTOMRIGHT);
-                            self.set_internal_mouse_cursor(MouseCursor::SeResize);
-                        } else if pos.x >= window_size.x - 5.0 {
-                            window.last_nc_mode = Some(_NET_WM_MOVERESIZE_SIZE_RIGHT);
-                            self.set_internal_mouse_cursor(MouseCursor::EResize);
-                        } else if pos.y <= 5.0 {
-                            window.last_nc_mode = Some(_NET_WM_MOVERESIZE_SIZE_TOP);
-                            self.set_internal_mouse_cursor(MouseCursor::NResize);
-                        } else if pos.y > window_size.y - 5.0 {
-                            window.last_nc_mode = Some(_NET_WM_MOVERESIZE_SIZE_BOTTOM);
-                            self.set_internal_mouse_cursor(MouseCursor::SResize);
+                        // A window that fills the screen has no edges to drag, and on a phone
+                        // the presses there are swipes.
+                        let edge = if window.last_window_geom.is_fullscreen {
+                            None
+                        } else {
+                            edge_at(pos, window.last_window_geom.inner_size)
+                        };
+                        if let Some((mode, cursor)) = edge {
+                            window.last_nc_mode = Some(mode);
+                            self.set_internal_mouse_cursor(cursor);
                         } else {
                             match response.get() {
                                 WindowDragQueryResponse::Caption => {

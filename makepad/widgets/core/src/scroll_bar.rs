@@ -6,7 +6,7 @@ use crate::scroll_motion::{
     drag_origin, estimate_release_velocity, press_settles_finger_scroll, push_sample, rubber_band_bounce,
     touch_drag_slop, touch_fling_limits,
     soften_bounce_velocity, stretch_displayed, stretch_raw, Fling, FrameClock, ScrollSample,
-    CATCH_PRESS_WINDOW, COAST_STREAM_TIMEOUT, FLING_BOOST_MAX_DWELL, FLING_DECEL_RATE_PER_MS,
+    ANDROID_TOUCH_SLOP, CATCH_PRESS_WINDOW, COAST_STREAM_TIMEOUT, FLING_BOOST_MAX_DWELL, FLING_DECEL_RATE_PER_MS,
     FLING_MIN_TOTAL_DELTA, MOMENTUM_CUT_TOUCH_WINDOW, PER_FRAME_TO_PER_SECOND,
     RUBBER_BAND_STRETCH_STIFFNESS, RUBBER_BAND_TOUCH_RANGE,
 };
@@ -1067,10 +1067,19 @@ impl ScrollBar {
                             ScrollAxis::Horizontal => (travel.x.abs(), travel.y.abs()),
                             ScrollAxis::Vertical => (travel.y.abs(), travel.x.abs()),
                         };
-                        // Touch only: a mouse drag scrolls from its first move,
-                        // as it always has.
-                        let slop = touch_drag_slop(TAP_COUNT_DISTANCE, e.device.is_touch());
-                        if e.device.is_touch() && (along < slop || along < across) {
+                        // A mouse drag on bare content scrolls from its first
+                        // move, as it always has. One that may start on a child
+                        // is a touchscreen presented as a mouse: below the slop
+                        // it is still a tap, and claiming it would take the
+                        // press away from the child.
+                        let slop = if self.mouse_drag_children {
+                            ANDROID_TOUCH_SLOP
+                        } else {
+                            touch_drag_slop(TAP_COUNT_DISTANCE, e.device.is_touch())
+                        };
+                        if (e.device.is_touch() || self.mouse_drag_children)
+                            && (along < slop || along < across)
+                        {
                             push_sample(samples, new_abs, e.time);
                             return;
                         }
@@ -1790,6 +1799,31 @@ mod pointer_capture_tests {
         send(&mut cx, &root, release(dvec2(on_inner.x, on_inner.y - 60.0)));
         cx.fingers.first_mouse_button = None;
         assert_eq!(scroll_y(&page), 60.0);
+    }
+
+    /// A touchscreen that X11 presents as a mouse: a tap is never perfectly
+    /// still, and must reach the button instead of becoming a scroll.
+    #[test]
+    fn an_opted_in_page_leaves_a_slightly_moving_tap_to_the_button() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (root, page, _grab) = start_with_mouse_children(&mut cx, true);
+        let inner = root.widget(&cx, ids!(inner));
+        let on_inner = middle(&cx, &inner);
+        let moved = dvec2(on_inner.x + 2.0, on_inner.y + 5.0);
+        hold(&mut cx, &root, on_inner);
+        send(&mut cx, &root, mouse_move(moved));
+        let actions =
+            cx.capture_actions(|cx| root.handle_event(cx, &release(moved), &mut Scope::empty()));
+        cx.fingers.first_mouse_button = None;
+        let clicked = actions
+            .iter()
+            .filter_map(|action| action.as_widget_action())
+            .any(|action| {
+                action.widget_uid == inner.widget_uid()
+                    && matches!(action.cast::<ButtonAction>(), ButtonAction::Clicked(_))
+            });
+        assert!(clicked, "the tap reached the button");
+        assert_eq!(scroll_y(&page), 0.0, "and scrolled nothing");
     }
 
     /// Only the mouse locks. A finger held on a control does not stop a drag

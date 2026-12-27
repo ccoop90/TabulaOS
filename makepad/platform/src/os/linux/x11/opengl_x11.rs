@@ -502,4 +502,24 @@ impl OpenglWindow {
             false
         }
     }
+
+    /// Lets EGL notice that the X11 window changed size.
+    ///
+    /// Mesa's software renderer updates a surface's size only when it is queried. On servers
+    /// or kernels without shared memory it clips every frame to that size, so a window that
+    /// grew would otherwise never show anything below its original height.
+    pub fn refresh_surface_size(&self, opengl_cx: &OpenglCx) {
+        let Some(query_surface) = opengl_cx.libegl.eglQuerySurface else {
+            return;
+        };
+        let mut height = 0;
+        unsafe {
+            query_surface(
+                opengl_cx.egl_display,
+                self.egl_surface,
+                egl_sys::EGL_HEIGHT as _,
+                &mut height,
+            );
+        }
+    }
 }

@@ -451,7 +451,7 @@ impl X11Cx {
                         opengl_windows.iter_mut().find(|w| w.window_id == window_id)
                     {
                         //let dpi_factor = window.window_geom.dpi_factor;
-                        window.resize_buffers();
+                        let resized = window.resize_buffers();
 
                         let egl_surface = window.egl_surface;
 
@@ -460,6 +460,9 @@ impl X11Cx {
                         let pix_height =
                             window.window_geom.inner_size.y * window.window_geom.dpi_factor;
                         let mut cx = self.cx.borrow_mut();
+                        if resized {
+                            window.refresh_surface_size(cx.os.opengl_cx.as_ref().unwrap());
+                        }
                         cx.draw_pass_to_window(*draw_pass_id, egl_surface, pix_width, pix_height);
                     }
                 }

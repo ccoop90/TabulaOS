@@ -1661,6 +1661,18 @@ impl Button {
         }
     }
 
+    /// Looks through everything this button did: one batch of actions holds both the
+    /// press and the click of a tap that was over before the next frame.
+    fn find_action<T>(
+        &self,
+        actions: &Actions,
+        wanted: impl Fn(ButtonAction) -> Option<T>,
+    ) -> Option<T> {
+        actions
+            .filter_widget_actions(self.widget_uid())
+            .find_map(|action| wanted(action.cast()))
+    }
+
     /// Returns `true` if this button was clicked.
     ///
     /// See [`ButtonAction`] for more details.
@@ -1680,11 +1692,10 @@ impl Button {
     /// Note that this does not mean the button has been released yet.
     /// See [`ButtonAction`] for more details.
     pub fn long_pressed(&self, actions: &Actions) -> bool {
-        if let Some(item) = actions.find_widget_action(self.widget_uid()) {
-            matches!(item.cast(), ButtonAction::LongPressed)
-        } else {
-            false
-        }
+        self.find_action(actions, |action| {
+            matches!(action, ButtonAction::LongPressed).then_some(())
+        })
+        .is_some()
     }
 
     /// Returns `true` if this button was released, which is *not* considered to be clicked.
@@ -1698,24 +1709,20 @@ impl Button {
     ///
     /// See [`ButtonAction`] for more details.
     pub fn clicked_modifiers(&self, actions: &Actions) -> Option<KeyModifiers> {
-        if let Some(item) = actions.find_widget_action(self.widget_uid()) {
-            if let ButtonAction::Clicked(m) = item.cast() {
-                return Some(m);
-            }
-        }
-        None
+        self.find_action(actions, |action| match action {
+            ButtonAction::Clicked(modifiers) => Some(modifiers),
+            _ => None,
+        })
     }
 
     /// Returns `Some` (with active keyboard modifiers) if this button was pressed down.
     ///
     /// See [`ButtonAction`] for more details.
     pub fn pressed_modifiers(&self, actions: &Actions) -> Option<KeyModifiers> {
-        if let Some(item) = actions.find_widget_action(self.widget_uid()) {
-            if let ButtonAction::Pressed(m) = item.cast() {
-                return Some(m);
-            }
-        }
-        None
+        self.find_action(actions, |action| match action {
+            ButtonAction::Pressed(modifiers) => Some(modifiers),
+            _ => None,
+        })
     }
 
     /// Returns `Some` (with active keyboard modifiers) if this button was released,
@@ -1723,12 +1730,10 @@ impl Button {
     ///
     /// See [`ButtonAction`] for more details.
     pub fn released_modifiers(&self, actions: &Actions) -> Option<KeyModifiers> {
-        if let Some(item) = actions.find_widget_action(self.widget_uid()) {
-            if let ButtonAction::Released(m) = item.cast() {
-                return Some(m);
-            }
-        }
-        None
+        self.find_action(actions, |action| match action {
+            ButtonAction::Released(modifiers) => Some(modifiers),
+            _ => None,
+        })
     }
 }
 
@@ -1895,6 +1900,28 @@ mod open_tests {
                 assert!(!button.open());
                 assert!(button.animator_in_state(cx, ids!(open.off)));
                 assert!(button.animator.is_track_animating(live_id!(open)), "played");
+            });
+        });
+    }
+
+    /// A quick tap on a slow frame puts the press and the click in one batch,
+    /// and the press comes first.
+    #[test]
+    fn a_tap_that_ends_within_one_batch_is_still_a_click() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, {use mod.widgets.* Button{}});
+            let button = Button::script_from_value(vm, value);
+            vm.with_cx_mut(|cx| {
+                let uid = button.widget_uid();
+                let actions = cx.capture_actions(|cx| {
+                    cx.widget_action(uid, ButtonAction::Pressed(KeyModifiers::default()));
+                    cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()));
+                });
+                assert!(button.clicked(&actions), "the click is seen");
+                assert!(button.pressed(&actions), "and so is the press");
+                assert!(!button.released(&actions), "but no release off the button");
             });
         });
     }

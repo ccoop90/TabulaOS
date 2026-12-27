@@ -933,6 +933,17 @@ impl XlibWindow {
     }
 
     pub fn get_dpi_factor(&self) -> f64 {
+        // `Xft.dpi` is shared by every X11 program, and other toolkits only scale their text
+        // by it. This sets the scale for Makepad alone.
+        static FACTOR: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+        if let Some(factor) = FACTOR.get_or_init(|| {
+            std::env::var("MAKEPAD_DPI_FACTOR")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .filter(|factor| (0.5..=8.0).contains(factor))
+        }) {
+            return *factor;
+        }
         unsafe {
             //return 2.0;
             let display = get_xlib_app_global().display;
