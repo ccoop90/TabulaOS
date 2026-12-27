@@ -164,7 +164,8 @@ static void find_pipes(int display, uint32_t crtc) {
     uint32_t planes[MAX_ITEMS], count;
     uint32_t screen = list_pipes(display, crtc, planes, &count);
     shown.count = 0;
-    for (uint32_t index = 0; index < count && shown.count < 2; index++) {
+    int limit = TABULA_SPLIT_DISPLAY ? 2 : 1;
+    for (uint32_t index = 0; index < count && shown.count < limit; index++) {
         uint32_t formats[MAX_FORMATS];
         struct drm_mode_get_plane plane = {.plane_id = planes[index],
                                            .format_type_ptr = (uintptr_t)formats,

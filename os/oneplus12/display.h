@@ -11,8 +11,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The display goes on reading a picture for this long after a call that sends it. */
-#define TRANSFER_SECONDS 0.0075
+/* The OnePlus panel can lose half the loader and then go black even when
+ * both pipes report success. Use the full-width path for normal boots. */
+#ifndef TABULA_SPLIT_DISPLAY
+#define TABULA_SPLIT_DISPLAY 0
+#endif
+#define TRANSFER_SECONDS (TABULA_SPLIT_DISPLAY ? 0.0075 : 0.0095)
 
 struct area {
     int left, top, right, bottom;
@@ -38,7 +42,7 @@ void framebuffer_free(int display, struct framebuffer *framebuffer);
 int framebuffer_send(int display, uint32_t id, struct area area);
 
 /*
- * Shows a picture, through two of the display's pipes where it can.
+ * Shows a picture, optionally testing two of the display's pipes.
  *
  * A pipe handles one pixel per clock tick, at most 514 million a second, so one
  * needs 8.9 ms for the whole screen. The panel redraws itself in 8.3 ms. It used

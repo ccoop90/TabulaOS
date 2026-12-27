@@ -1,10 +1,9 @@
 /*
  * PID 1 for the native OnePlus 12 boot.
  *
- * Android arms a single run and switches to this slot. This program starts
- * storage, the display and the TabulaOS desktop, supervises it, and restarts the
- * phone. A start that was not armed restarts at once, so the bootloader uses up
- * this slot's attempts and returns to Android without anyone pressing keys.
+ * Android selects a timed trial or persistent boot. Only the latter confirms
+ * the slot after Home appears. Unarmed trials still exhaust the bootloader's
+ * attempts and return to Android.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -13,6 +12,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <linux/loop.h>
+#include <linux/reboot.h>
 #include <net/if.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -39,6 +39,7 @@
 #define ROOT_SIZE (8ULL * 1024ULL * 1024ULL * 1024ULL)
 #define RUNTIME "/usr/local/lib/mobile-os-shell"
 #define DEFAULT_SESSION_SECONDS 300
+#define BRIGHTNESS "/sys/class/backlight/panel0-backlight/brightness"
 
 /*
  * Diagnostic records are 4 KiB blocks directly after the root filesystem, so
@@ -48,7 +49,7 @@
 #define RECORD_BASE (32137216ULL * 512ULL)
 #define KERNEL_LOG_SIZE (60 * RECORD_SIZE)
 enum record {
-    RECORD_RUN_ONCE = 1,
+    RECORD_BOOT = 1,
     RECORD_MODULES = 2,
     RECORD_RETURNS = 3,
     RECORD_STORAGE = 10,
@@ -113,6 +114,8 @@ static char *dependencies;
 static char command_line[8192];
 static char storage[280];
 static bool root_ready;
+static bool primary;
+static bool to_bootloader;
 static volatile double *deadline;
 static int sysrq = -1;
 
@@ -211,6 +214,9 @@ static void follow_kernel_log(void) {
         fprintf(output, "[%5llu.%06llu] %s\n", microseconds / 1000000,
                 microseconds % 1000000, text + 1);
         fflush(output);
+        if (primary && ftell(output) >= 8 * 1024 * 1024) {
+            _exit(0);
+        }
     }
 }
 
@@ -273,6 +279,11 @@ __attribute__((noreturn)) static void restart_now(void) {
     sync();
     mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL);
     sync();
+    if (to_bootloader) {
+        syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                LINUX_REBOOT_CMD_RESTART2, "bootloader");
+        console_report("tabula-init: reboot to bootloader: %s", strerror(errno));
+    }
     reboot(RB_AUTOBOOT);
     for (;;) {
         pause();
@@ -292,16 +303,18 @@ static int mkdir_if_missing(const char *path) {
     return mkdir(path, 0755) == 0 || errno == EEXIST ? 0 : -1;
 }
 
-static void write_text(const char *path, const char *text) {
+static bool write_text(const char *path, const char *text) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) {
         console_report("tabula-init: open %s: %s", path, strerror(errno));
-        return;
+        return false;
     }
-    if (write(fd, text, strlen(text)) != (ssize_t)strlen(text)) {
+    bool written = write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+    if (!written) {
         console_report("tabula-init: write %s: %s", path, strerror(errno));
     }
     close(fd);
+    return written;
 }
 
 static size_t read_text(const char *path, char *text, size_t size) {
@@ -576,30 +589,46 @@ static size_t load_modules(bool display_ready) {
     }
 }
 
-static bool take_run_once(char *settings, size_t size) {
+static bool save_returns(unsigned int returns) {
+    char block[RECORD_SIZE] = {0};
+    snprintf(block, sizeof(block), "%u\n", returns);
+    return write_raw(RECORD_RETURNS, block, sizeof(block));
+}
+
+static bool read_boot_request(char *settings, size_t size) {
     static const char armed[] = "TABULA-RUN-ONCE ";
+    static const char persistent[] = "TABULA-PRIMARY ";
     char block[RECORD_SIZE + 1] = {0};
     int fd = open(storage, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return false;
     }
     ssize_t length = pread(fd, block, RECORD_SIZE,
-                           RECORD_BASE + RECORD_RUN_ONCE * RECORD_SIZE);
-    int returns = 0;
+                           RECORD_BASE + RECORD_BOOT * RECORD_SIZE);
     char count[32] = {0};
-    if (pread(fd, count, sizeof(count) - 1,
-              RECORD_BASE + RECORD_RETURNS * RECORD_SIZE) > 0) {
-        returns = atoi(count);
-    }
+    ssize_t got = pread(fd, count, sizeof(count) - 1,
+                        RECORD_BASE + RECORD_RETURNS * RECORD_SIZE);
     close(fd);
+    unsigned long returns = strtoul(count, NULL, 10);
     if (length == RECORD_SIZE && strncmp(block, armed, strlen(armed)) == 0) {
         static const char used[RECORD_SIZE] = "TABULA-USED\n";
         snprintf(settings, size, "%s", block + strlen(armed));
-        return write_raw(RECORD_RUN_ONCE, used, sizeof(used));
+        return write_raw(RECORD_BOOT, used, sizeof(used));
     }
-    char next[RECORD_SIZE] = {0};
-    snprintf(next, sizeof(next), "%d\n", returns + 1);
-    write_raw(RECORD_RETURNS, next, sizeof(next));
+    if (length == RECORD_SIZE && strncmp(block, persistent, strlen(persistent)) == 0) {
+        /* A confirmed slot no longer has a bootloader retry limit. */
+        if (got != sizeof(count) - 1 || returns >= 3 || !save_returns(returns + 1)) {
+            to_bootloader = true;
+            if (returns >= 3 && !save_returns(0)) {
+                console_report("tabula-init: could not reset retry counter");
+            }
+            finish("persistent boot retry limit or counter I/O failure");
+        }
+        primary = true;
+        snprintf(settings, size, "%s", block + strlen(persistent));
+        return true;
+    }
+    save_returns(returns + 1);
     return false;
 }
 
@@ -828,6 +857,7 @@ static pid_t start_session(const char *settings) {
     setenv("LANG", "C.UTF-8", 1);
     setenv("TABULA_TZ", timezone, 1);
     setenv("TABULA_SELF_TEST", self_test, 1);
+    setenv("TABULA_PRIMARY", primary ? "1" : "0", 1);
     execl("/usr/bin/xinit", "xinit", RUNTIME "/native-session.sh", "--",
           RUNTIME "/native-xserver.sh", ":0", "-nolisten", "tcp", "-s", "0", "-dpms",
           "-nocursor", NULL);
@@ -849,13 +879,40 @@ static void start_hardware(void) {
     _exit(127);
 }
 
+static void toggle_screen(int touch) {
+    static char brightness[32];
+    if (brightness[0]) {
+        if (write_text(BRIGHTNESS, brightness)) {
+            brightness[0] = 0;
+            if (touch >= 0 && ioctl(touch, EVIOCGRAB, 0) != 0) {
+                console_report("tabula-init: release touchscreen: %s", strerror(errno));
+            }
+        }
+        return;
+    }
+    read_line(BRIGHTNESS, brightness, sizeof(brightness));
+    if (atoi(brightness) <= 0 || touch < 0 || ioctl(touch, EVIOCGRAB, 1) != 0) {
+        brightness[0] = 0;
+        console_report("tabula-init: cannot save brightness or grab touchscreen");
+        return;
+    }
+    if (!write_text(BRIGHTNESS, "0\n")) {
+        brightness[0] = 0;
+        if (ioctl(touch, EVIOCGRAB, 0) != 0) {
+            console_report("tabula-init: release touchscreen: %s", strerror(errno));
+        }
+    }
+}
+
 static const char *supervise(pid_t session, double seconds, unsigned int *touches) {
     char path[64];
     int power = -1;
     int touch = open("/dev/input/tabula-touch", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    allow_seconds(seconds + 30);
+    double pressed = -1;
+    bool confirmed = false;
+    allow_seconds(primary ? 30 : seconds + 30);
     double end = uptime() + seconds;
-    for (int tick = 0; uptime() < end; tick++) {
+    for (unsigned int tick = 0; primary || uptime() < end; tick++) {
         int status;
         pid_t pid;
         while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
@@ -868,12 +925,39 @@ static const char *supervise(pid_t session, double seconds, unsigned int *touche
             && find_input("pmic_pwrkey", path, sizeof(path))) {
             power = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         }
+        if (primary && tick % 10 == 0) {
+            allow_seconds(30);
+            if (!confirmed && power >= 0 && touch >= 0
+                && access("/run/tabula-boot-ok", F_OK) == 0) {
+                if (!save_returns(0)) {
+                    return "could not clear the boot retry counter";
+                }
+                confirmed = true;
+                record(RECORD_SESSION, "Home ready, slot A confirmed");
+            }
+            if (!confirmed && tick >= 900) {
+                return "persistent startup not confirmed";
+            }
+        }
         struct input_event event;
         while (power >= 0 && read(power, &event, sizeof(event)) == sizeof(event)) {
-            if (event.type == EV_KEY && event.code == KEY_POWER && event.value == 1) {
+            if (event.type != EV_KEY || event.code != KEY_POWER) {
+                continue;
+            }
+            if (!primary && event.value == 1) {
                 record(RECORD_SESSION_END, "power button pressed");
                 return "the power button was pressed";
             }
+            if (event.value == 1) {
+                pressed = uptime();
+            } else if (event.value == 0 && pressed >= 0) {
+                toggle_screen(touch);
+                pressed = -1;
+            }
+        }
+        if (pressed >= 0 && uptime() - pressed >= 4) {
+            to_bootloader = true;
+            return "power held for bootloader";
         }
         while (touch >= 0 && read(touch, &event, sizeof(event)) == sizeof(event)) {
             *touches += event.type == EV_KEY && event.code == BTN_TOUCH && event.value == 1;
@@ -923,7 +1007,7 @@ int main(void) {
         if (!find_storage(30)) {
             finish("storage did not appear");
         }
-        if (!take_run_once(settings, sizeof(settings))) {
+        if (!read_boot_request(settings, sizeof(settings))) {
             restart_now();
         }
         set_clock(settings);
@@ -956,8 +1040,12 @@ int main(void) {
         seconds = atoi(value);
     }
     pid_t session = start_session(settings);
-    record(RECORD_SESSION, "desktop started for up to %.0f seconds, touchscreen %s",
-           seconds, access("/dev/input/tabula-touch", F_OK) == 0 ? "found" : "missing");
+    if (primary) {
+        record(RECORD_SESSION, "starting persistent desktop");
+    } else {
+        record(RECORD_SESSION, "desktop started for up to %.0f seconds, touchscreen %s",
+               seconds, access("/dev/input/tabula-touch", F_OK) == 0 ? "found" : "missing");
+    }
     if (session <= 0) {
         finish("the desktop could not be started");
     }

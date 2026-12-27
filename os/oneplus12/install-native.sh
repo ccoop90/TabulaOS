@@ -28,6 +28,9 @@ install -D -m 0755 "$SCRIPT_DIR/native-session.sh" "$LIBRARY/native-session.sh"
 install -D -m 0755 "$SCRIPT_DIR/native-xserver.sh" "$LIBRARY/native-xserver.sh"
 install -D -m 0755 "$SCRIPT_DIR/native-hardware.sh" "$LIBRARY/native-hardware.sh"
 install -D -m 0755 "$SCRIPT_DIR/native-self-test.py" "$LIBRARY/native-self-test.py"
+if [ -n "${QBOOTCTL:-}" ]; then
+    install -D -m 0755 "$QBOOTCTL" "$ROOT/usr/local/sbin/qbootctl"
+fi
 "$CC" -s -O2 -Wall -Wextra -o "$LIBRARY/wifi-address" "$SCRIPT_DIR/wifi-address.c"
 "$CC" -shared -fPIC -s -O2 -Wall -Wextra -Wa,-I"$SCRIPT_DIR" \
     -o "$LIBRARY/xorg-oneplus12.so" \

@@ -15,7 +15,37 @@ partition() {
             return
         fi
     done
+    return 1
 }
+
+if [ "${1:-}" = confirm-boot ]; then
+    set -e
+    grep -qx 'androidboot\.slot_suffix = "_a"' /proc/bootconfig
+    test -c /dev/input/tabula-touch
+    grep -qx pmic_pwrkey /sys/class/input/event*/device/name
+    # qbootctl updates every A/B pair it can see. Expose only the boot pair
+    # on this devtmpfs, not the firmware partitions on other UFS disks.
+    labels=/dev/disk/by-partlabel
+    mkdir -p /dev/disk
+    mkdir "$labels"
+    for name in boot_a boot_b; do
+        device=$(partition "$name")
+        test -b "$device"
+        ln -s "$device" "$labels/$name"
+    done
+    test "$(qbootctl -a)" = 'Active slot: _a'
+    test "$(qbootctl -b a)" = 'SLOT _a: is marked bootable'
+    case "$(qbootctl -n a)" in
+        'SLOT _a: is marked successful') ;;
+        'SLOT _a: is not marked successful')
+            qbootctl -m a
+            test "$(qbootctl -n a)" = 'SLOT _a: is marked successful'
+            ;;
+        *) exit 1 ;;
+    esac
+    touch /run/tabula-boot-ok
+    exit 0
+fi
 
 # The two slots can hold different firmware. Use the one that belongs to the
 # security software this slot was started with.

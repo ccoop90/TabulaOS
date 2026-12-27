@@ -3450,8 +3450,40 @@ not be committed to this repository.
 ### Native boot status (2026-12-27)
 
 TabulaOS starts natively on the OnePlus 12 from slot A and the reserved extent
-in `super`; Android stays on slot B. Each start is armed once from Android, and
-the phone returns to Android by itself when the run ends.
+in `super`. **Slot A is the default as of v43.** The bootloader reported
+`current-slot: a`, both slots successful and neither unbootable. LineageOS
+remains on B. No Android startup or host connection is needed for normal boots.
+
+- Press Power briefly to blank the panel and block touches; press again to
+  restore the previous brightness. This is not suspend or a security lock.
+- Hold Power for four seconds to restart into the bootloader. With only this
+  phone attached, `fastboot reboot` keeps Tabula as the default. To switch back
+  to LineageOS, use `fastboot set_active b` then `fastboot reboot`. To restore
+  Tabula, select `a` instead. Do not relock the bootloader.
+- Verify the slot with `fastboot getvar current-slot` and
+  `fastboot getvar slot-successful:a` in the **bootloader** (`is-userspace: no`).
+  On this phone FastbootD reported the opposite success flags.
+
+`native-init.c` accepts `TABULA-PRIMARY ` in the same 4 KiB request record as
+`TABULA-RUN-ONCE `, followed by the clock offset and time zone options. Start
+with the returns counter at zero. Primary requests persist, ignore the trial
+time limit and keep the watchdog running. After three consecutive unconfirmed
+starts the next attempt requests the bootloader instead of looping. One-shot
+requests are still consumed and do not mark a trial successful.
+
+For primary boots, supply `QBOOTCTL=/path/to/arm64/qbootctl` to
+`install-native.sh` (tested with [qbootctl 0.2.2](https://gitlab.com/sdm845-mainline/qbootctl)
+built statically). After the Home window appears, `native-session.sh` checks
+it again after three seconds. `native-hardware.sh confirm-boot` checks slot A
+and the input devices, exposes only the boot partition pair to qbootctl, marks
+A successful if needed and verifies the result. This checks X11 visibility,
+not the physical panel. Check the screen on the phone as well.
+
+On two v42 starts, both display pipes reported success but only half the
+loader appeared and the screen went black. v43 uses one full-width pipe in
+both the loader and Xorg, retaining the completed-frame copies. Home and
+Power off/on were confirmed on the phone. `TABULA_SPLIT_DISPLAY=1` is now a
+compile-time experiment only; thin lines may still occur on the single pipe.
 
 **Correction:** the 2026-12-25 notes said the panel offers 1080x2400 modes.
 That came from the wrong panel driver. The panel is

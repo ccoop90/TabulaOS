@@ -30,6 +30,16 @@ if [ -n "${TABULA_SELF_TEST:-}" ]; then
     python3 "$library/native-self-test.py" > /var/log/tabula-self-test.log 2>&1 &
 fi
 
+if [ "${TABULA_PRIMARY:-0}" = 1 ]; then
+    (
+        timeout 60 xdotool search --sync --onlyvisible --class '^mobile-os-shell$' >/dev/null &&
+            sleep 3 &&
+            xdotool search --onlyvisible --class '^mobile-os-shell$' >/dev/null &&
+            "$library/native-hardware.sh" confirm-boot ||
+            echo "error: could not confirm the native boot" >&2
+    ) &
+fi
+
 # Every toolkit has its own setting for the display scale. GSK_RENDERER avoids
 # Mesa's software renderer, which leaves part of a resized window undrawn here.
 cd /home/mobile
