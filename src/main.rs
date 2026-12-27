@@ -156,7 +156,11 @@ script_mod! {
         }
     }
 
+    // On a touchscreen a tile is only lit while a finger is on it. Any longer, and the
+    // app that covers it would stop the fade half way and leave it lit for good.
     let UtilityTile = Button{
+        grab_key_focus: false
+        reset_hover_on_click: true
         width: Fill
         height: 68
         margin: 0
@@ -184,6 +188,8 @@ script_mod! {
     }
 
     let SlateTile = Button{
+        grab_key_focus: false
+        reset_hover_on_click: true
         width: Fill
         height: Fill
         padding: Inset{left: 14 right: 14 top: 14 bottom: 14}
@@ -272,6 +278,7 @@ script_mod! {
     }
 
     let PhoneActionButton = UtilityTile{
+        grab_key_focus: true // takes the keyboard away from the page's text fields
         width: Fill
         height: 48
         padding: Inset{left: 6 right: 6 top: 4 bottom: 8}
@@ -335,6 +342,7 @@ script_mod! {
     }
 
     let CalendarOpenButton = Button{
+        reset_hover_on_click: true
         width: Fill
         height: 48
         padding: 0
@@ -561,6 +569,7 @@ script_mod! {
                                     }
                                 }
                                 weather_widget := Button{
+                                    reset_hover_on_click: true
                                     width: Fill
                                     height: Fill
                                     text: "Weather\nLoading..."
@@ -1377,7 +1386,7 @@ impl App {
             self.ui.label(cx, ids!(native_app_title)).set_text(cx, name);
             self.ui.label(cx, ids!(native_app_status)).set_text(
                 cx,
-                &format!("Opening {name}… First launch can be slow in the virtual phone."),
+                &format!("Opening {name}…"),
             );
             Ok(format!("Opening {name}…"))
         }
@@ -1408,6 +1417,8 @@ impl App {
                         cx,
                         "Links and attachments open here. Back returns to the previous app.",
                     );
+                    // Home still says that the app is opening.
+                    self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
                 }
                 if self.pending_app_usage.is_some_and(|(_, name)| name == title) {
                     if let Some((id, _)) = self.pending_app_usage.take() {
