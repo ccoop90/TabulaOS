@@ -131,6 +131,15 @@ def report_handoff_exit(process, name, output, checked, notify):
 
 APP_WINDOW_TIMEOUT = 180
 
+def app_output(kind):
+    # A stuck app never reports its messages, so devices can keep them in files.
+    directory = os.environ.get("MOBILE_OS_APP_LOG_DIR")
+    if not directory:
+        return tempfile.TemporaryFile(mode="w+b")
+    path = Path(directory) / f"{kind}.log"
+    path.unlink(missing_ok=True)
+    return open(path, "a+b")
+
 def expire_handoffs(pending, now, notify):
     for pid, (deadline, name, _) in list(pending.items()):
         if now >= deadline:
@@ -892,7 +901,7 @@ def main():
     x.watch_pointer()
     context = GLib.MainContext.default()
     try:
-        with tempfile.TemporaryFile(mode="w+b") as output:
+        with app_output(args.kind) as output:
             environment = os.environ.copy()
             environment.update(GTK_MODULES="gail:atk-bridge", QT_ACCESSIBILITY="1")
             host_dir = Path(__file__).resolve().parent

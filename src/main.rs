@@ -186,7 +186,6 @@ script_mod! {
     let SlateTile = Button{
         width: Fill
         height: Fill
-        enable_long_press: true
         padding: Inset{left: 14 right: 14 top: 14 bottom: 14}
         align: Align{x: 0.0 y: 0.0}
         draw_text +: {
@@ -1047,6 +1046,8 @@ pub struct App {
     #[rust]
     weather_ticks: u32,
     #[rust]
+    weather_offline: bool,
+    #[rust]
     event_minute: Option<(i32, u32, u32, u32, u32)>,
     #[rust]
     calendar_day: Option<(i32, u32, u32)>,
@@ -1130,6 +1131,11 @@ fn home_slate_size(width: f64) -> f64 {
     ((width - 40.0) / 2.0).max(0.0)
 }
 
+/// Weather is checked every half hour, or often enough to notice a new network.
+fn weather_due(seconds: u32, offline: bool) -> bool {
+    seconds >= if offline { 30 } else { 1800 }
+}
+
 fn format_slate_weather(text: &str) -> String {
     format!("WEATHER\n{}", text.strip_prefix("Weather\n").unwrap_or(text))
 }
@@ -1202,6 +1208,10 @@ impl App {
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: true});
         scroll.set_scroll_pos(cx, dvec2(0.0, 0.0));
+        // The page that was here before can be far longer than Home.
+        self.ui
+            .widget(cx, ids!(apps_scroll))
+            .set_scroll_pos(cx, Vec2d::default());
         self.ui.label(cx, ids!(navigation_title)).set_text(cx, "Home");
         self.ui.redraw(cx);
     }
@@ -1618,11 +1628,9 @@ impl App {
     fn refresh_weather(&mut self, cx: &mut Cx) {
         self.weather_ticks = 0;
         let zip = self.weather_zip.clone();
-        self.set_weather_status(
-            cx,
-            Some(&format!("Weather\n{zip}...")),
-            &format!("Looking up ZIP {zip}..."),
-        );
+        // While offline the tile keeps saying so until something answers.
+        let tile = (!self.weather_offline).then(|| format!("Weather\n{zip}..."));
+        self.set_weather_status(cx, tile.as_deref(), &format!("Looking up ZIP {zip}..."));
         let request = HttpRequest::new(
             format!("https://api.zippopotam.us/us/{zip}"),
             HttpMethod::GET,
@@ -1673,6 +1681,7 @@ impl App {
                     let body = compact_json(&response.body_string().unwrap_or_default());
                     let ok = response.status_code == 200;
                     if *request_id == live_id!(weather_geocode) {
+                        self.weather_offline = false;
                         let lat = json_value(&body, "latitude").filter(|_| ok);
                         let lon = json_value(&body, "longitude").filter(|_| ok);
                         let (Some(lat), Some(lon)) = (lat, lon) else {
@@ -1802,7 +1811,10 @@ impl App {
                         || *request_id == live_id!(weather_forecast)
                         || *request_id == live_id!(weather_locate)) =>
                 {
-                    log!("mobile-os-shell: weather request failed: {error:?}");
+                    if !self.weather_offline {
+                        log!("mobile-os-shell: weather request failed: {error:?}");
+                    }
+                    self.weather_offline = true;
                     self.set_weather_status(
                         cx,
                         Some("Weather\nOffline"),
@@ -2567,7 +2579,7 @@ impl AppMain for App {
         {
             self.update_clock(cx);
             self.battery_ticks += 1;
-            if self.battery_ticks >= 10 {
+            if self.battery_ticks >= 2 {
                 self.battery_ticks = 0;
                 self.update_battery_bar(cx);
             }
@@ -2585,7 +2597,7 @@ impl AppMain for App {
             self.poll_native_apps(cx);
             self.poll_hardware_settings(cx);
             self.weather_ticks += 1;
-            if self.weather_ticks >= 1800 {
+            if weather_due(self.weather_ticks, self.weather_offline) {
                 self.refresh_weather(cx);
             }
         }
@@ -3236,7 +3248,7 @@ mod tests {
         battery_percentage_setting, format_clock_time, format_home_clock, format_slate_weather,
         home_slate_size,
         ical_event_as_legacy_text, json_value, parse_local_event, shell_colors_dark,
-        upcoming_local_events, valid_alarm_time, valid_zip, weather_icon_from_nws,
+        upcoming_local_events, valid_alarm_time, valid_zip, weather_due, weather_icon_from_nws,
         AppUsage, LocalEvent, Vec4, HOME_APPS,
     };
     use makepad_civil_time::LocalDateTime;
@@ -3276,6 +3288,14 @@ mod tests {
         assert_eq!(format_home_clock(0, 5), "12:05");
         assert_eq!(format_home_clock(12, 30), "12:30");
         assert_eq!(format_home_clock(23, 9), "11:09");
+    }
+
+    #[test]
+    fn weather_is_checked_sooner_while_offline() {
+        assert!(!weather_due(30, false));
+        assert!(weather_due(1800, false));
+        assert!(!weather_due(29, true));
+        assert!(weather_due(30, true));
     }
 
     #[test]
