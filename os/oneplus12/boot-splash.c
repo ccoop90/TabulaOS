@@ -15,6 +15,7 @@
 #include <drm/drm_mode.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -145,21 +146,22 @@ static int find_output(int fd, struct output *output) {
     return EXIT_WRONG_PANEL;
 }
 
-static int light_panel(int fd, const struct output *output, bool on) {
+static int light_panel(int fd, const struct output *output) {
     uint32_t connector = output->connector;
-    struct drm_mode_crtc crtc = {.crtc_id = output->crtc};
-    if (on) {
-        crtc.fb_id = output->picture.id;
-        crtc.mode = output->mode;
-        crtc.mode_valid = 1;
-        crtc.set_connectors_ptr = (uintptr_t)&connector;
-        crtc.count_connectors = 1;
-    }
+    struct drm_mode_crtc crtc = {
+        .crtc_id = output->crtc, .fb_id = output->picture.id, .mode = output->mode,
+        .mode_valid = 1, .set_connectors_ptr = (uintptr_t)&connector, .count_connectors = 1};
     double started = now();
-    int result = drm_call(fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
-    printf("panel %s: %s, %.0f ms\n", on ? "on" : "off",
-           result == 0 ? "ok" : strerror(errno), (now() - started) * 1000);
+    int result = display_show(fd, &crtc);
+    printf("panel on: %s, %.0f ms, %d pipes\n", result == 0 ? "ok" : strerror(errno),
+           (now() - started) * 1000, display_pipes());
     return result;
+}
+
+static void darken_panel(int fd, const struct output *output) {
+    struct drm_mode_crtc crtc = {.crtc_id = output->crtc};
+    int result = drm_call(fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
+    printf("panel off: %s\n", result == 0 ? "ok" : strerror(errno));
 }
 
 static void measure_updates(int fd, const struct output *output, int count) {
@@ -192,11 +194,13 @@ static void play(int fd, const struct output *output, struct animation *animatio
     while (!handover->wanted) {
         struct area changed;
         double seconds = now() - started;
+        double rest = 0;
         if (animation_draw(animation, seconds, 0, &changed)) {
             framebuffer_send(fd, output->picture.id, changed);
+            rest = TRANSFER_SECONDS;
         }
         handover->seconds = seconds;
-        double rest = seconds + 1.0 / PANEL_REFRESH - (now() - started);
+        rest = fmax(rest, seconds + 1.0 / PANEL_REFRESH - (now() - started));
         if (rest > 0) {
             usleep((useconds_t)(rest * 1e6));
         }
@@ -234,16 +238,16 @@ int main(int argc, char **argv) {
      * In the state the bootloader leaves the panel, each update takes 100 ms.
      * Switching it off and on once gives it the driver's own state.
      */
-    if (light_panel(fd, &output, true) != 0) {
+    if (light_panel(fd, &output) != 0) {
         return EXIT_MODESET;
     }
     set_brightness(percent);
     measure_updates(fd, &output, 2);
-    light_panel(fd, &output, false);
+    darken_panel(fd, &output);
     usleep(200000);
     bool ready = animation_start(&animation, output.picture.pixels,
                                  output.picture.stride, width, height);
-    if (light_panel(fd, &output, true) != 0) {
+    if (light_panel(fd, &output) != 0) {
         return EXIT_MODESET;
     }
     set_brightness(percent);

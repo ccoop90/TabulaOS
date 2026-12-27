@@ -7,9 +7,10 @@
 #ifndef BOOT_ANIMATION_H
 #define BOOT_ANIMATION_H
 
+#include "display.h"
+
 #include <stdatomic.h>
 #include <stdbool.h>
-#include <stddef.h>
 #include <stdint.h>
 
 #define HANDOVER "/dev/tabula-loader"
@@ -20,29 +21,6 @@ struct handover {
     atomic_int taken;       /* Xorg is showing its own picture */
     _Atomic double seconds; /* how far the animation got */
 };
-
-struct area {
-    int left, top, right, bottom;
-};
-
-struct framebuffer {
-    uint32_t id, handle;
-    int stride;
-    size_t size;
-    uint32_t *pixels;
-};
-
-/* Makes a black picture the display can show. */
-bool framebuffer_create(int display, int width, int height,
-                        struct framebuffer *framebuffer);
-
-/* Gives access to the pixels of a picture made by this process. */
-uint32_t *framebuffer_map(int display, uint32_t handle, size_t size);
-
-void framebuffer_free(int display, struct framebuffer *framebuffer);
-
-/* The panel keeps its own copy, so it has to be sent whatever changed. */
-int framebuffer_send(int display, uint32_t id, struct area area);
 
 struct animation {
     uint32_t *screen;

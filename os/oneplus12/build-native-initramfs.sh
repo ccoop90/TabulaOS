@@ -15,7 +15,8 @@ mkdir -p "$OUT/root/dev" "$OUT/root/proc" "$OUT/root/sys" "$OUT/root/newroot" \
     "$OUT/root/sbin"
 "${CROSS_COMPILE:-aarch64-linux-gnu-}gcc" -static -s -O2 -Wall -Wextra \
     -Wa,-I"$ROOT_DIR/os/oneplus12" -o "$OUT/root/sbin/tabula-splash" \
-    "$ROOT_DIR/os/oneplus12/boot-splash.c" "$ROOT_DIR/os/oneplus12/boot-animation.c" -lm
+    "$ROOT_DIR/os/oneplus12/boot-splash.c" "$ROOT_DIR/os/oneplus12/boot-animation.c" \
+    "$ROOT_DIR/os/oneplus12/display.c" -lm
 # The panel's Iris display chip loads its firmware when the panel first starts.
 # Those files are proprietary: copy them from the phone's own /odm/firmware.
 if [ -n "${FIRMWARE_DIR:-}" ]; then

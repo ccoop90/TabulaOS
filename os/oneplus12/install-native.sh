@@ -31,7 +31,8 @@ install -D -m 0755 "$SCRIPT_DIR/native-self-test.py" "$LIBRARY/native-self-test.
 "$CC" -s -O2 -Wall -Wextra -o "$LIBRARY/wifi-address" "$SCRIPT_DIR/wifi-address.c"
 "$CC" -shared -fPIC -s -O2 -Wall -Wextra -Wa,-I"$SCRIPT_DIR" \
     -o "$LIBRARY/xorg-oneplus12.so" \
-    "$SCRIPT_DIR/xorg-oneplus12.c" "$SCRIPT_DIR/boot-animation.c" -ldl -lpthread -lm
+    "$SCRIPT_DIR/xorg-oneplus12.c" "$SCRIPT_DIR/boot-animation.c" \
+    "$SCRIPT_DIR/display.c" -ldl -lpthread -lm
 for name in llvm-oneplus12 wpa-oneplus12; do
     "$CC" -shared -fPIC -s -O2 -Wall -Wextra -o "$LIBRARY/$name.so" "$SCRIPT_DIR/$name.c" -ldl
 done

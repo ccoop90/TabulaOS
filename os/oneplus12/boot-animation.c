@@ -1,14 +1,9 @@
 #include "boot-animation.h"
 
-#include <drm/drm.h>
-#include <drm/drm_mode.h>
-#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
 
 enum { COLUMNS = 27, ROWS = 11, LETTERS = 6, FIRST_COLUMN = 2, FIRST_ROW = 4 };
 
@@ -62,68 +57,6 @@ __asm__(".pushsection .rodata\n"
         ".global boot_label\n"
         "boot_label: .incbin \"boot-label.pgm\"\n"
         ".popsection\n");
-
-static int request(int display, unsigned long kind, void *details) {
-    int result;
-    do {
-        result = ioctl(display, kind, details);
-    } while (result != 0 && (errno == EINTR || errno == EAGAIN));
-    return result;
-}
-
-uint32_t *framebuffer_map(int display, uint32_t handle, size_t size) {
-    struct drm_mode_map_dumb map = {.handle = handle};
-    if (request(display, DRM_IOCTL_MODE_MAP_DUMB, &map) != 0) {
-        return NULL;
-    }
-    void *pixels = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, display,
-                        (off_t)map.offset);
-    return pixels == MAP_FAILED ? NULL : pixels;
-}
-
-bool framebuffer_create(int display, int width, int height,
-                        struct framebuffer *framebuffer) {
-    struct drm_mode_create_dumb create = {.width = width, .height = height, .bpp = 32};
-    *framebuffer = (struct framebuffer){0};
-    if (request(display, DRM_IOCTL_MODE_CREATE_DUMB, &create) != 0) {
-        return false;
-    }
-    framebuffer->handle = create.handle;
-    framebuffer->stride = create.pitch / sizeof(uint32_t);
-    framebuffer->size = create.size;
-    struct drm_mode_fb_cmd add = {.width = width, .height = height,
-                                  .pitch = create.pitch, .bpp = 32, .depth = 24,
-                                  .handle = create.handle};
-    framebuffer->pixels = framebuffer_map(display, create.handle, create.size);
-    if (framebuffer->pixels == NULL
-        || request(display, DRM_IOCTL_MODE_ADDFB, &add) != 0) {
-        framebuffer_free(display, framebuffer);
-        return false;
-    }
-    framebuffer->id = add.fb_id;
-    return true;
-}
-
-void framebuffer_free(int display, struct framebuffer *framebuffer) {
-    struct drm_mode_destroy_dumb destroy = {.handle = framebuffer->handle};
-    if (framebuffer->id != 0) {
-        request(display, DRM_IOCTL_MODE_RMFB, &framebuffer->id);
-    }
-    if (framebuffer->pixels != NULL) {
-        munmap(framebuffer->pixels, framebuffer->size);
-    }
-    if (framebuffer->handle != 0) {
-        request(display, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
-    }
-    *framebuffer = (struct framebuffer){0};
-}
-
-int framebuffer_send(int display, uint32_t id, struct area area) {
-    struct drm_clip_rect clip = {area.left, area.top, area.right, area.bottom};
-    struct drm_mode_fb_dirty_cmd dirty = {
-        .fb_id = id, .num_clips = 1, .clips_ptr = (uintptr_t)&clip};
-    return request(display, DRM_IOCTL_MODE_DIRTYFB, &dirty);
-}
 
 /* Splits each letter into blocks of up to four cells, from the bottom up. */
 static void build_pieces(void) {

@@ -7,11 +7,13 @@
  * and it also writes initial values back to private properties such as
  * RETIRE_FENCE. Reporting only standard DRM properties avoids both.
  *
- * Speed: the panel keeps its own copy of the picture, so every change has to be
+ * Updates: the panel keeps its own copy of the picture, so every change has to be
  * sent to it, and the kernel call that does so waits up to one refresh. Xorg
  * makes that call after each batch of drawing requests, which slows programs
- * that draw in small pieces to a crawl. Send updates from a separate thread and
- * merge the ones that arrive while another is on its way.
+ * that draw in small pieces to a crawl. It would also draw on the picture while
+ * it is being sent, which tears whatever moves. So Xorg's picture is never shown.
+ * After each batch, what changed is copied to one that is not in use, and a
+ * separate thread sends the latest copy as often as the panel takes one.
  *
  * Starting up: the boot animation keeps playing on a picture of its own while
  * Xorg and the desktop draw on theirs. The panel switches to the desktop once
@@ -35,6 +37,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -120,22 +123,104 @@ struct clip {
     uint16_t x1, y1, x2, y2;
 };
 
+#define PICTURES 3 /* one on the panel, one on its way and one to copy to */
+#define BAND 32    /* rows whose changes are kept track of together */
+#define MAX_BANDS 128
+#define MAX_CONNECTORS 4
+
 static struct {
     pthread_mutex_t lock;
-    pthread_cond_t requested;
-    int (*send)(int, uint32_t, struct clip *, uint32_t);
-    bool pending;
-    int fd;
-    uint32_t framebuffer;
-    struct clip area;
-} update = {.lock = PTHREAD_MUTEX_INITIALIZER, .requested = PTHREAD_COND_INITIALIZER};
+    pthread_cond_t changed;
+    int display;
+    /* The picture Xorg draws on, and where it wants it. */
+    uint32_t framebuffer, handle;
+    int width, height, stride;
+    const uint32_t *pixels;
+    struct drm_mode_crtc request;
+    uint32_t connectors[MAX_CONNECTORS];
+    /* Copies of it, and the columns of each band that are out of date there. */
+    struct framebuffer picture[PICTURES];
+    struct span {
+        int left, right;
+    } stale[PICTURES][MAX_BANDS];
+    int next, sending, shown;
+    bool visible, waiting;
+} desktop = {
+    .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
+    .sending = -1, .shown = -1,
+};
+
+/* Held while something is being put on the panel; taken before the other lock. */
+static pthread_mutex_t panel = PTHREAD_MUTEX_INITIALIZER;
+
+static int other_picture(int one, int other) {
+    int picture = 0;
+    while (picture == one || picture == other) {
+        picture++;
+    }
+    return picture;
+}
+
+static void mark_changed(int left, int top, int right, int bottom) {
+    right = right < desktop.width ? right : desktop.width;
+    bottom = bottom < desktop.height ? bottom : desktop.height;
+    if (left >= right) {
+        return;
+    }
+    for (int picture = 0; picture < PICTURES; picture++) {
+        for (int band = top / BAND; band * BAND < bottom; band++) {
+            struct span *span = &desktop.stale[picture][band];
+            bool clean = span->right == 0;
+            span->left = clean || left < span->left ? left : span->left;
+            span->right = right > span->right ? right : span->right;
+        }
+    }
+}
+
+/* Brings the free copy up to date and has it sent. */
+static void publish(void) {
+    struct framebuffer *copy = &desktop.picture[desktop.next];
+    for (int band = 0; band * BAND < desktop.height; band++) {
+        struct span *span = &desktop.stale[desktop.next][band];
+        if (span->right == 0) {
+            continue;
+        }
+        for (int row = band * BAND; row < (band + 1) * BAND && row < desktop.height; row++) {
+            memcpy(copy->pixels + (size_t)row * copy->stride + span->left,
+                   desktop.pixels + (size_t)row * desktop.stride + span->left,
+                   (size_t)(span->right - span->left) * sizeof(uint32_t));
+        }
+        *span = (struct span){0};
+    }
+    desktop.waiting = true;
+    pthread_cond_signal(&desktop.changed);
+}
+
+static void *send_pictures(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&desktop.lock);
+    for (;;) {
+        while (!desktop.waiting) {
+            pthread_cond_wait(&desktop.changed, &desktop.lock);
+        }
+        desktop.sending = desktop.next;
+        desktop.next = other_picture(desktop.sending, desktop.shown);
+        desktop.waiting = false;
+        pthread_mutex_unlock(&desktop.lock);
+        /* Once this returns, the panel no longer needs the one before. */
+        pthread_mutex_lock(&panel);
+        display_swap(desktop.display, desktop.picture[desktop.sending].id);
+        pthread_mutex_lock(&desktop.lock);
+        pthread_mutex_unlock(&panel);
+        desktop.shown = desktop.sending;
+        desktop.sending = -1;
+    }
+    return NULL;
+}
 
 #define FRAME_SECONDS (1.0 / 60)
 #define LEAVE_SECONDS 0.375
 #define LOADER_LIMIT 60 /* seconds; whatever is there by then is shown */
-
-typedef int set_crtc(int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, int,
-                     struct drm_mode_modeinfo *);
 
 static struct handover *handover;
 static struct {
@@ -143,12 +228,6 @@ static struct {
     struct animation animation;
     struct framebuffer picture;
     double drawn; /* when the desktop last changed */
-    /* What Xorg wants on the panel, and the pixels of that picture. */
-    set_crtc *set;
-    int fd, width, height, stride, connector_count;
-    uint32_t crtc, framebuffer, handle, x, y, connectors[4];
-    struct drm_mode_modeinfo mode;
-    const uint32_t *desktop;
 } loader;
 
 /* The startup program has the display until asked. This runs before Xorg opens it. */
@@ -172,8 +251,8 @@ __attribute__((constructor)) static void take_display(void) {
 /* Home ends in a row of buttons, so it is complete once they are there. */
 static bool home_is_up(void) {
     for (int above = 60; above <= 100; above += 8) {
-        const uint32_t *row = loader.desktop + (size_t)(loader.height - above) * loader.stride;
-        for (int x = 1; x < loader.width; x++) {
+        const uint32_t *row = desktop.pixels + (size_t)(desktop.height - above) * desktop.stride;
+        for (int x = 1; x < desktop.width; x++) {
             if ((row[x] ^ row[0]) & 0xffffff) {
                 return now() - loader.drawn > 0.25;
             }
@@ -188,7 +267,7 @@ static void *play_loader(void *unused) {
     double started = now(), previous = started, speed = 1, end = 0;
     bool leaving = false, fading = false;
     for (;;) {
-        double time = now();
+        double time = now(), rest = 0;
         seconds += (time - previous) * speed;
         previous = time;
         if (!leaving && (home_is_up() || time - started > LOADER_LIMIT)) {
@@ -204,41 +283,91 @@ static void *play_loader(void *unused) {
         struct area changed;
         double fade = fading ? 1 - (end - seconds) / LEAVE_SECONDS : 0;
         if (animation_draw(&loader.animation, seconds, fade, &changed)) {
-            framebuffer_send(loader.fd, loader.picture.id, changed);
+            framebuffer_send(desktop.display, loader.picture.id, changed);
+            rest = TRANSFER_SECONDS;
         }
-        double rest = FRAME_SECONDS - (now() - time);
+        rest = fmax(rest, FRAME_SECONDS - (now() - time));
         if (rest > 0) {
             usleep((useconds_t)(rest * 1e6));
         }
     }
-    pthread_mutex_lock(&update.lock);
-    loader.set(loader.fd, loader.crtc, loader.framebuffer, loader.x, loader.y,
-               loader.connectors, loader.connector_count, &loader.mode);
+    pthread_mutex_lock(&desktop.lock);
     loader.showing = false;
-    pthread_mutex_unlock(&update.lock);
-    munmap((void *)loader.desktop, (size_t)loader.stride * loader.height * 4);
+    mark_changed(0, 0, desktop.width, desktop.height);
+    publish();
+    while (desktop.shown < 0) {
+        pthread_mutex_unlock(&desktop.lock);
+        usleep(5000);
+        pthread_mutex_lock(&desktop.lock);
+    }
+    pthread_mutex_unlock(&desktop.lock);
     animation_end(&loader.animation);
-    framebuffer_free(loader.fd, &loader.picture);
+    framebuffer_free(desktop.display, &loader.picture);
     return NULL;
 }
 
-static bool prepare_loader(void) {
+static bool show_loader(void) {
     struct area changed;
-    if (loader.handle == 0 || loader.mode.hdisplay != loader.width
-        || loader.mode.vdisplay != loader.height
-        || !framebuffer_create(loader.fd, loader.width, loader.height, &loader.picture)) {
+    if (!framebuffer_create(desktop.display, desktop.width, desktop.height, &loader.picture)) {
         return false;
     }
-    loader.desktop = framebuffer_map(loader.fd, loader.handle,
-                                     (size_t)loader.stride * loader.height * 4);
-    if (loader.desktop == NULL
-        || !animation_start(&loader.animation, loader.picture.pixels,
-                            loader.picture.stride, loader.width, loader.height)) {
-        framebuffer_free(loader.fd, &loader.picture);
+    if (animation_start(&loader.animation, loader.picture.pixels, loader.picture.stride,
+                        desktop.width, desktop.height)) {
+        animation_draw(&loader.animation, handover->seconds, 0, &changed);
+        desktop.request.fb_id = loader.picture.id;
+        loader.drawn = now();
+        loader.showing = display_show(desktop.display, &desktop.request) == 0;
+        if (loader.showing && start_thread(play_loader)) {
+            return true;
+        }
+        loader.showing = false;
+        animation_end(&loader.animation);
+    }
+    framebuffer_free(desktop.display, &loader.picture);
+    return false;
+}
+
+static int show_desktop(void) {
+    mark_changed(0, 0, desktop.width, desktop.height);
+    publish();
+    desktop.request.fb_id = desktop.picture[desktop.next].id;
+    int result = display_show(desktop.display, &desktop.request);
+    if (result == 0) {
+        desktop.shown = desktop.next;
+        desktop.next = other_picture(desktop.shown, desktop.sending);
+        /* An older copy may still be on its way. Follow it with this one. */
+        mark_changed(0, 0, desktop.width, desktop.height);
+        publish();
+    }
+    return result;
+}
+
+/* Without copies, Xorg's own picture is shown and sent directly. */
+static bool prepare_copies(int fd, const struct drm_mode_modeinfo *mode) {
+    static bool started;
+    if (desktop.pixels != NULL) {
+        return true;
+    }
+    if (desktop.handle == 0 || mode->hdisplay != desktop.width
+        || mode->vdisplay != desktop.height || desktop.height > BAND * MAX_BANDS) {
         return false;
     }
-    animation_draw(&loader.animation, handover->seconds, 0, &changed);
-    loader.drawn = now();
+    int made = 0;
+    while (made < PICTURES
+           && framebuffer_create(fd, desktop.width, desktop.height, &desktop.picture[made])) {
+        made++;
+    }
+    const uint32_t *pixels = made < PICTURES ? NULL
+        : framebuffer_map(fd, desktop.handle, (size_t)desktop.stride * desktop.height * 4);
+    started = started || (pixels != NULL && start_thread(send_pictures));
+    if (pixels == NULL || !started) {
+        while (made > 0) {
+            framebuffer_free(fd, &desktop.picture[--made]);
+        }
+        return false;
+    }
+    desktop.display = fd;
+    desktop.pixels = pixels;
     return true;
 }
 
@@ -251,109 +380,76 @@ int drmModeAddFB(int fd, uint32_t width, uint32_t height, uint8_t depth, uint8_t
     }
     int result = add == NULL ? -1
                              : add(fd, width, height, depth, bits, pitch, handle, framebuffer);
-    if (result == 0 && !loader.showing) {
-        loader.framebuffer = *framebuffer;
-        loader.handle = handle;
-        loader.width = (int)width;
-        loader.height = (int)height;
-        loader.stride = (int)pitch / 4;
+    if (result == 0 && desktop.pixels == NULL) {
+        desktop.framebuffer = *framebuffer;
+        desktop.handle = handle;
+        desktop.width = (int)width;
+        desktop.height = (int)height;
+        desktop.stride = (int)pitch / 4;
     }
     return result;
 }
 
 int drmModeSetCrtc(int fd, uint32_t crtc, uint32_t framebuffer, uint32_t x, uint32_t y,
                    uint32_t *connectors, int count, struct drm_mode_modeinfo *mode) {
-    if (loader.set == NULL) {
-        loader.set = dlsym(RTLD_NEXT, "drmModeSetCrtc");
+    static int (*set)(int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, int,
+                      struct drm_mode_modeinfo *);
+    if (set == NULL) {
+        set = dlsym(RTLD_NEXT, "drmModeSetCrtc");
     }
-    if (loader.set == NULL) {
-        return -1;
-    }
-    if (handover == NULL || handover->taken || framebuffer != loader.framebuffer
-        || mode == NULL || count > (int)(sizeof(loader.connectors) / sizeof(loader.connectors[0]))) {
-        pthread_mutex_lock(&update.lock);
-        /* While the animation plays, only remember what Xorg wants. */
-        bool hidden = loader.showing && crtc == loader.crtc && mode != NULL;
-        int result = hidden ? 0 : loader.set(fd, crtc, framebuffer, x, y, connectors, count, mode);
-        pthread_mutex_unlock(&update.lock);
-        return result;
-    }
-    loader.fd = fd;
-    loader.crtc = crtc;
-    loader.x = x;
-    loader.y = y;
-    loader.connector_count = count;
-    memcpy(loader.connectors, connectors, count * sizeof(connectors[0]));
-    loader.mode = *mode;
+    pthread_mutex_lock(&panel);
+    pthread_mutex_lock(&desktop.lock);
+    bool ours = desktop.request.crtc_id == 0 || crtc == desktop.request.crtc_id;
     int result = -1;
-    if (prepare_loader()) {
-        result = loader.set(fd, crtc, loader.picture.id, 0, 0, connectors, count, mode);
-        loader.showing = result == 0;
-        if (loader.showing && !start_thread(play_loader)) {
-            loader.showing = false;
+    if (!ours || mode == NULL || count > MAX_CONNECTORS) {
+        desktop.visible = desktop.visible && !ours;
+        result = set == NULL ? -1 : set(fd, crtc, framebuffer, x, y, connectors, count, mode);
+    } else {
+        memcpy(desktop.connectors, connectors, (size_t)count * sizeof(connectors[0]));
+        desktop.request = (struct drm_mode_crtc){
+            .crtc_id = crtc, .fb_id = framebuffer, .x = x, .y = y, .mode = *mode,
+            .mode_valid = 1, .set_connectors_ptr = (uintptr_t)desktop.connectors,
+            .count_connectors = (uint32_t)count};
+        desktop.visible = framebuffer == desktop.framebuffer && prepare_copies(fd, mode);
+        bool first = handover != NULL && !handover->taken;
+        if (!desktop.visible) {
+            result = display_show(fd, &desktop.request);
+        } else if (loader.showing || (first && show_loader())) {
+            result = 0; /* the desktop follows when the animation ends */
+        } else {
+            result = show_desktop();
+        }
+        if (first) {
+            fprintf(stderr, "panel: %s, %d pipes\n", result == 0 ? "ok" : "refused",
+                    display_pipes());
+            handover->taken = 1;
         }
     }
-    if (!loader.showing) {
-        result = loader.set(fd, crtc, framebuffer, x, y, connectors, count, mode);
-    }
-    handover->taken = 1;
+    pthread_mutex_unlock(&desktop.lock);
+    pthread_mutex_unlock(&panel);
     return result;
 }
 
-static void *send_updates(void *unused) {
-    (void)unused;
-    for (;;) {
-        pthread_mutex_lock(&update.lock);
-        while (!update.pending) {
-            pthread_cond_wait(&update.requested, &update.lock);
-        }
-        int fd = update.fd;
-        uint32_t framebuffer = update.framebuffer;
-        struct clip area = update.area;
-        update.pending = false;
-        pthread_mutex_unlock(&update.lock);
-        update.send(fd, framebuffer, &area, 1);
-    }
-    return NULL;
-}
-
 int drmModeDirtyFB(int fd, uint32_t framebuffer, struct clip *areas, uint32_t count) {
-    static bool started;
-    pthread_mutex_lock(&update.lock);
-    bool hidden = loader.showing;
-    if (hidden) {
-        loader.drawn = now();
+    static int (*send)(int, uint32_t, struct clip *, uint32_t);
+    pthread_mutex_lock(&desktop.lock);
+    bool copied = desktop.pixels != NULL && framebuffer == desktop.framebuffer;
+    if (copied) {
+        for (uint32_t index = 0; index < count; index++) {
+            mark_changed(areas[index].x1, areas[index].y1, areas[index].x2, areas[index].y2);
+        }
+        if (loader.showing) {
+            loader.drawn = now();
+        } else if (desktop.visible) {
+            publish();
+        }
     }
-    pthread_mutex_unlock(&update.lock);
-    if (hidden) {
+    pthread_mutex_unlock(&desktop.lock);
+    if (copied) {
         return 0;
     }
-    if (!started) {
-        update.send = dlsym(RTLD_NEXT, "drmModeDirtyFB");
-        if (update.send == NULL) {
-            return -1;
-        }
-        /* Xorg stops asking for updates if the driver does not need them. */
-        int result = update.send(fd, framebuffer, areas, count);
-        started = result == 0 && start_thread(send_updates);
-        return result;
+    if (send == NULL) {
+        send = dlsym(RTLD_NEXT, "drmModeDirtyFB");
     }
-    pthread_mutex_lock(&update.lock);
-    for (uint32_t index = 0; index < count; index++) {
-        if (!update.pending && index == 0) {
-            update.area = areas[0];
-            continue;
-        }
-        struct clip *merged = &update.area;
-        merged->x1 = areas[index].x1 < merged->x1 ? areas[index].x1 : merged->x1;
-        merged->y1 = areas[index].y1 < merged->y1 ? areas[index].y1 : merged->y1;
-        merged->x2 = areas[index].x2 > merged->x2 ? areas[index].x2 : merged->x2;
-        merged->y2 = areas[index].y2 > merged->y2 ? areas[index].y2 : merged->y2;
-    }
-    update.fd = fd;
-    update.framebuffer = framebuffer;
-    update.pending = true;
-    pthread_cond_signal(&update.requested);
-    pthread_mutex_unlock(&update.lock);
-    return 0;
+    return send == NULL ? -1 : send(fd, framebuffer, areas, count);
 }
