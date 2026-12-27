@@ -3447,25 +3447,43 @@ is not sufficient. Firmware must be obtained and handled in accordance with
 its applicable licensing and device-support instructions; firmware blobs must
 not be committed to this repository.
 
-### Native display handoff status (2026-12-25)
+### Native boot status (2026-12-26)
 
-The inactive-slot native candidate now boots the pinned SELinux-disabled ARM64
-kernel, mounts the reserved `TABULAOS` extent, loads the complete first-stage
-vendor module list, and successfully opens `/dev/dri/card0`. Optional Android
-`dsi_prop` firmware requests are rejected so the driver falls back to the
-physical DT panel data. A physical `libdrm` probe reports connector 69
-(`DSI-1`) with 1080x2400 modes and backlight property 88; its initial value is 0.
+TabulaOS starts natively on the OnePlus 12 from slot A and the reserved extent
+in `super`; Android stays on slot B. Each start is armed once from Android, and
+the phone returns to Android by itself when the run ends.
 
-The v36 bundle is prepared but was not flashed. It:
+**Correction:** the 2026-12-25 notes said the panel offers 1080x2400 modes.
+That came from the wrong panel driver. The panel is
+`mdss_dsi_panel_AA545_P_3_A0005_dsc_cmd`, 1440x3168 in command mode. Modules do
+not receive kernel command-line parameters by themselves, so `native-init.c`
+passes them, including the panel name.
 
-- limits Xorg to `DSI-1`, avoiding the two synthetic 5K `Virtual-*` outputs;
-- selects `1080x2400x60vid` instead of the 144 Hz preferred mode;
-- sets the DSI connector brightness property to its maximum before Xorg;
-- keeps the Linux boot on the inactive slot and retains Android B as fallback.
+Confirmed on the phone, runs v37 to v39:
 
-v36 artifacts are stored outside the repository in
-`/home/archxerxes/tabulaos-oneplus12-build/out/waffle-native-install-v36`.
-No v36 handset boot result is claimed.
+- display, touch, on-screen keyboard, clock, battery level and charging color;
+- automatic return to Android at the time limit.
+
+Problems seen in v39, and what the next build (v40) changes:
+
+| Seen on the phone | Cause | Change |
+| --- | --- | --- |
+| Most apps did not open | Home tiles ignored any tap longer than half a second, and each frame took over a second. Slight movement also turned a tap into a scroll. | `src/main.rs`; `button.rs` and `scroll_bar.rs` in `makepad/widgets/core/src` |
+| Apps drew line by line | Xorg waited for the panel after every batch of drawing. | `xorg-oneplus12.c` sends updates from its own thread |
+| No Wi-Fi, so no weather | This phone's driver reads `wlan/WCNSS_qcom_cfg.ini`, not Qualcomm's usual path. It also asks the modem, which is not started, for the Wi-Fi address. | `wifi-address.c`, `native-hardware.sh`, `tabula-network.conf` |
+
+v40 also finds `super` by name, because the disks are numbered differently on
+some starts, and plays a boot animation (`boot-animation.c`) until Home is drawn.
+
+**v40 has not run on the phone.** It is tested in QEMU with the phone's kernel, a
+simulated panel and an emulated touchscreen. Wi-Fi cannot be tested there.
+
+`native-self-test.py` taps through every app and checks the network on the
+phone itself. It runs when a start is armed with `tabula.selftest=1`.
+
+Proprietary firmware, Wi-Fi drivers and calibration files come from the phone's
+own partitions and are not in this repository. Installing them and the extra
+packages is still a manual step.
 
 ## Device safety
 
