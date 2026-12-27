@@ -84,9 +84,16 @@ start_network() {
     udevadm trigger --action=add --subsystem-match=net
     udevadm settle --timeout=10
     mkdir -p /run/wpa_supplicant
-    wpa_supplicant -B -u -s -O "DIR=/run/wpa_supplicant GROUP=netdev"
-    NetworkManager
-    sleep 5
+    # There is no system log yet. These name the networks, so only root may read them.
+    install -m 0600 /dev/null /var/log/wpa_supplicant.log
+    install -m 0600 /dev/null /var/log/network-manager.log
+    LD_PRELOAD=/usr/local/lib/mobile-os-shell/wpa-oneplus12.so \
+        wpa_supplicant -B -u -f /var/log/wpa_supplicant.log -O "DIR=/run/wpa_supplicant GROUP=netdev"
+    NetworkManager --debug >> /var/log/network-manager.log 2>&1 &
+    for attempt in $(seq 1 40); do
+        [ "$(nmcli -t -f STATE general 2>/dev/null)" = connected ] && break
+        sleep 1
+    done
     say "network manager: $(nmcli -t -f STATE general 2>&1); Wi-Fi $(nmcli -t -f DEVICE,STATE device 2>/dev/null | grep '^wl' || echo missing)"
 }
 

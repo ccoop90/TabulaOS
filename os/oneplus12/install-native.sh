@@ -32,6 +32,7 @@ install -D -m 0755 "$SCRIPT_DIR/native-self-test.py" "$LIBRARY/native-self-test.
 "$CC" -shared -fPIC -s -O2 -Wall -Wextra -Wa,-I"$SCRIPT_DIR" \
     -o "$LIBRARY/xorg-oneplus12.so" \
     "$SCRIPT_DIR/xorg-oneplus12.c" "$SCRIPT_DIR/boot-animation.c" -ldl -lpthread -lm
-"$CC" -shared -fPIC -s -O2 -Wall -Wextra -o "$LIBRARY/llvm-oneplus12.so" \
-    "$SCRIPT_DIR/llvm-oneplus12.c" -ldl
-chmod 0644 "$LIBRARY/xorg-oneplus12.so" "$LIBRARY/llvm-oneplus12.so"
+for name in llvm-oneplus12 wpa-oneplus12; do
+    "$CC" -shared -fPIC -s -O2 -Wall -Wextra -o "$LIBRARY/$name.so" "$SCRIPT_DIR/$name.c" -ldl
+done
+chmod 0644 "$LIBRARY"/*-oneplus12.so
