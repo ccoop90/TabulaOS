@@ -23,5 +23,10 @@
       <focus>no</focus>
       <layer>above</layer>
     </application>
+    <application name="native-keyring-prompt.py">
+      <decor>no</decor>
+      <focus>yes</focus>
+      <layer>above</layer>
+    </application>
   </applications>
 </openbox_config>

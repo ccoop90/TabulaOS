@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<keyboard id="Tabula" format="3.2">
+    <include file="key_defs.xml"/>
+    <panel filename="Editing.svg">
+        <key id="HOME" label="Start"/>
+        <key id="LEFT" group="arrows" action="delayed-stroke"/>
+        <key id="RGHT" group="arrows" action="delayed-stroke"/>
+        <key id="END"/>
+        <key id="RTSH" label="Select" sticky_behavior="latch"/>
+        <key id="DELE" label="Del" image="" action="delayed-stroke"/>
+    </panel>
+</keyboard>

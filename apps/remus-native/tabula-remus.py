@@ -27,7 +27,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Secret", "1")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf, GLib, Gtk, Secret
+from gi.repository import GdkPixbuf, GLib, Gtk, Pango, Secret
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from voice_call import CallFailure, VoiceCall
@@ -303,6 +303,16 @@ class IdentityStore:
 
     def _load_state(self):
         value = Secret.password_lookup_sync(self.schema, self.attributes, None)
+        if value is None:
+            # A locked GNOME collection can hide even the existence of its items.
+            service = Secret.Service.get_sync(Secret.ServiceFlags.NONE, None)
+            collection = Secret.Collection.for_alias_sync(
+                service, Secret.COLLECTION_DEFAULT, Secret.CollectionFlags.NONE, None)
+            if collection is not None and collection.get_locked():
+                count, _ = service.unlock_sync([collection], None)
+                if not count:
+                    raise OSError("Keyring locked. Unlock it to access your identity.")
+                value = Secret.password_lookup_sync(self.schema, self.attributes, None)
         if value is None:
             return None
         if len(value.encode("utf-8")) > MAX_STATE_BYTES:
@@ -862,7 +872,7 @@ class RemusWindow(Gtk.Window):
         self.voice_call = None
         self.active_call_id = None
         self.outgoing_call = False
-        self.active_view = "chat"
+        self.active_view = "contacts"
         self.contact_names = {}
         self.destroying = False
         self.set_default_size(420, 720)
@@ -874,44 +884,83 @@ class RemusWindow(Gtk.Window):
             except GLib.Error as error:
                 print(f"Could not load Remus icon: {error}", file=sys.stderr)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=8)
+        self.set_name("remus")
+        style = Gtk.CssProvider()
+        style.load_from_data(b"""
+            #remus, #remus viewport, #remus textview text {
+                background-color: #101114; color: #eceae4;
+            }
+            #remus button, #remus entry {
+                background-image: none; background-color: #17191e; color: #eceae4;
+                text-shadow: none; box-shadow: none; border: 1px solid #2e323b;
+                min-height: 44px; padding: 0 8px;
+            }
+            #remus entry:focus { border-color: #d49a42; }
+            #remus button:hover { background-color: #2e323b; }
+            #remus button.primary { background-color: #d49a42; color: #101114; font-weight: bold; }
+            #remus button:disabled { background-color: #17191e; color: #5a606d; }
+            #remus .secondary, #remus button.settings { color: #a3a8b3; font-size: 12px; }
+            #remus .title { font-weight: bold; }
+            #remus button.settings, #remus button.tab {
+                background-color: transparent; border: none; border-radius: 0;
+                border-bottom: 3px solid transparent;
+            }
+            #remus button.tab { font-size: 23px; font-weight: bold; color: #a3a8b3; }
+            #remus button.selected { color: #eceae4; border-bottom-color: #d49a42; }
+        """)
+        Gtk.StyleContext.add_provider_for_screen(
+            self.get_screen(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.connect("destroy", lambda window: Gtk.StyleContext.remove_provider_for_screen(
+            window.get_screen(), style))
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
         self.add(root)
         header = Gtk.Box(spacing=8)
         title = Gtk.Label(label="REMUS", xalign=0, hexpand=True)
         title.get_style_context().add_class("title")
+        title.get_style_context().add_class("secondary")
         header.pack_start(title, True, True, 0)
+        self.settings_button = Gtk.Button(label="Settings")
+        self.settings_button.get_style_context().add_class("settings")
+        header.pack_end(self.settings_button, False, False, 0)
         root.pack_start(header, False, False, 0)
+        self.status = Gtk.Label(label="Loading identity…", xalign=0, wrap=True)
+        self.status.get_style_context().add_class("secondary")
+        root.pack_start(self.status, False, False, 0)
         notice = Gtk.Label(
             label=("Experimental text and seven-day contact feed. Verify identity codes in person. "
                    "Queued items are sent while connected. The relay can see connection metadata and contact "
                    "identities. Calls require an active connection and background delivery is unavailable. "
                    "Do not use for sensitive messages."),
             xalign=0, wrap=True)
-        root.pack_start(notice, False, False, 0)
+        tabs = Gtk.ScrolledWindow()
+        tabs.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
         views = Gtk.Box(spacing=4)
-        root.pack_start(views, False, False, 0)
-        self.contacts_button = Gtk.Button(label="PEOPLE")
-        self.chat_button = Gtk.Button(label="CHAT")
-        self.calls_button = Gtk.Button(label="CALL")
-        self.feed_button = Gtk.Button(label="SOCIAL")
-        self.settings_button = Gtk.Button(label="SET")
-        self.contacts_button.connect("clicked", self.show_view, "contacts")
-        self.chat_button.connect("clicked", self.show_view, "chat")
-        self.calls_button.connect("clicked", self.show_view, "calls")
-        self.feed_button.connect("clicked", self.show_view, "feed")
-        self.settings_button.connect("clicked", self.show_view, "settings")
-        for button in (self.chat_button, self.calls_button, self.contacts_button,
-                       self.feed_button, self.settings_button):
-            views.pack_start(button, True, True, 0)
-
-        self.view_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
-                                    transition_duration=180, vexpand=True)
+        tabs.add(views)
+        root.pack_start(tabs, False, False, 0)
+        self.contacts_button = Gtk.Button(label="contacts")
+        self.chat_button = Gtk.Button(label="messages")
+        self.calls_button = Gtk.Button(label="calls")
+        self.feed_button = Gtk.Button(label="social")
+        self.tabs = {"chat": self.chat_button, "calls": self.calls_button,
+                     "contacts": self.contacts_button, "feed": self.feed_button,
+                     "settings": self.settings_button}
+        for view, button in self.tabs.items():
+            button.connect("clicked", self.show_view, view)
+            if view != "settings":
+                button.get_style_context().add_class("tab")
+                views.pack_start(button, False, False, 0)
+        self.selected_contact = Gtk.Label(label="No contact selected", xalign=0,
+                                          ellipsize=Pango.EllipsizeMode.END)
+        self.selected_contact.get_style_context().add_class("secondary")
+        root.pack_start(self.selected_contact, False, False, 0)
+        self.view_stack = Gtk.Stack(vexpand=True)
         root.pack_start(self.view_stack, True, True, 0)
         self.contacts_panel = self._page(self.view_stack, "contacts")
         self.chat_panel = self._page(self.view_stack, "chat")
         self.calls_panel = self._page(self.view_stack, "calls")
         self.feed_panel = self._page(self.view_stack, "feed")
         self.settings_panel = self._page(self.view_stack, "settings")
+        self.settings_panel.pack_start(notice, False, False, 0)
 
         self.contacts_panel.pack_start(Gtk.Label(label="Your identity code", xalign=0),
                                        False, False, 0)
@@ -928,8 +977,12 @@ class RemusWindow(Gtk.Window):
         self.create_button = Gtk.Button(label="CREATE IDENTITY")
         self.create_button.connect("clicked", self.create_identity)
         self.contacts_panel.pack_start(self.create_button, False, False, 0)
+        self.retry_button = Gtk.Button(label="Retry identity lookup", no_show_all=True)
+        self.retry_button.connect("clicked", lambda _button: self.refresh_identity())
+        self.contacts_panel.pack_start(self.retry_button, False, False, 0)
         saved = Gtk.Box(spacing=8)
         self.saved_contacts = Gtk.ComboBoxText(hexpand=True)
+        self.saved_contacts.get_cells()[0].set_property("ellipsize", Pango.EllipsizeMode.END)
         self.saved_contacts.connect("changed", self.select_contact)
         self.remove_button = Gtk.Button(label="REMOVE")
         self.remove_button.connect("clicked", self.remove_contact)
@@ -981,14 +1034,12 @@ class RemusWindow(Gtk.Window):
         self.turn_address = Gtk.Entry(
             text="146.190.70.31", placeholder_text="TURN IPv4 address")
         self.settings_panel.pack_start(self.turn_address, False, False, 0)
-        self.status = Gtk.Label(label="Loading identity…", xalign=0, wrap=True)
-        root.pack_start(self.status, False, False, 0)
         scroll = Gtk.ScrolledWindow(vexpand=True)
         self.messages = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
         scroll.add(self.messages)
         self.chat_panel.pack_start(scroll, True, True, 0)
         composer = Gtk.Box(spacing=8)
-        self.message = Gtk.Entry(placeholder_text="Message", hexpand=True, sensitive=False)
+        self.message = Gtk.Entry(placeholder_text="Message", hexpand=True, sensitive=False, width_chars=6)
         self.send_button = Gtk.Button(label="SEND", sensitive=False)
         self.queue_button = Gtk.Button(label="QUEUE", sensitive=False)
         self.message.connect("activate", self.send_message)
@@ -1010,9 +1061,13 @@ class RemusWindow(Gtk.Window):
         post_composer.pack_start(self.post_entry, True, True, 0)
         post_composer.pack_start(self.post_button, False, False, 0)
         self.feed_panel.pack_start(post_composer, False, False, 0)
-        self.refresh_identity()
+        for button in (self.create_button, self.retry_button, self.save_button,
+                       self.send_button, self.call_button, self.post_button):
+            button.get_style_context().add_class("primary")
+        self.create_button.set_no_show_all(True)
         self.set_session_controls(False)
-        self.view_stack.set_visible_child_name("contacts")
+        self.show_view(self.contacts_button, "contacts")
+        self.refresh_identity()
 
     @staticmethod
     def _page(stack, name):
@@ -1023,16 +1078,22 @@ class RemusWindow(Gtk.Window):
         stack.add_named(page_scroll, name)
         return page
 
-    def refresh_identity(self):
+    def refresh_identity(self, create=False):
+        self.status.set_text("Saving identity…" if create else "Loading identity…")
+        self.retry_button.hide()
+        self.create_button.hide()
+        self.view_stack.set_sensitive(False)
+        threading.Thread(target=self.load_identity, args=(create,), daemon=True).start()
+
+    def load_identity(self, create):
         try:
+            if create:
+                self.store.create()
             private = self.store.load()
-            self.can_create = private is None
-            self.create_button.set_sensitive(self.can_create)
-            self.copy_identity_button.set_sensitive(private is not None)
-            self.share_identity_button.set_sensitive(private is not None)
             if private is None:
-                self.identity.set_text("")
-                self.status.set_text("No identity found. Create one to begin.")
+                if create:
+                    raise OSError("Could not reload the saved identity.")
+                GLib.idle_add(self.identity_loaded, "", [], None)
                 return
             result = subprocess.run(
                 [self.transport], input=json.dumps({"action": "identity", "private_key": private}) + "\n",
@@ -1040,13 +1101,28 @@ class RemusWindow(Gtk.Window):
             event = json.loads(result.stdout.splitlines()[0]) if result.stdout else {}
             if result.returncode != 0 or event.get("event") != "identity":
                 raise ValueError(event.get("message", "The native transport could not load the identity."))
-            self.identity.set_text(event["public_key"])
-            self.refresh_contacts()
-            self.status.set_text("Verify this code with your contact before connecting.")
+            GLib.idle_add(self.identity_loaded, event["public_key"], self.store.contacts(), None)
         except (GLib.Error, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
-            self.can_create = False
-            self.create_button.set_sensitive(False)
-            self.status.set_text("Identity unavailable: " + str(error))
+            prefix = "Could not create identity: " if create else "Identity unavailable: "
+            GLib.idle_add(self.identity_loaded, "", [], prefix + str(error))
+
+    def identity_loaded(self, public_key, contacts, error):
+        if self.destroying:
+            return
+        self.view_stack.set_sensitive(True)
+        self.identity.set_text(public_key)
+        self.can_create = not error and not public_key
+        self.create_button.set_visible(self.can_create)
+        self.retry_button.set_visible(bool(error))
+        self.populate_contacts(contacts, "")
+        if error:
+            self.status.set_text(error)
+        elif public_key:
+            self.status.set_text("Verify identity codes in person before connecting.")
+            if self.active_view == "feed":
+                self.refresh_feed()
+        else:
+            self.status.set_text("No identity found. Create one to begin.")
 
     def create_identity(self, _button):
         dialog = Gtk.MessageDialog(
@@ -1055,16 +1131,13 @@ class RemusWindow(Gtk.Window):
         dialog.format_secondary_text(
             "Keep your system keyring available. If an old identity is missing, creating a new one "
             "will not restore your previous contacts.")
-        response = dialog.run()
+        dialog.connect("response", self.confirm_create)
+        dialog.show_all()
+
+    def confirm_create(self, dialog, response):
         dialog.destroy()
-        if response != Gtk.ResponseType.OK:
-            return
-        try:
-            self.store.create()
-        except (GLib.Error, OSError, ValueError) as error:
-            self.status.set_text("Could not create identity: " + str(error))
-            return
-        self.refresh_identity()
+        if response == Gtk.ResponseType.OK:
+            self.refresh_identity(create=True)
 
     def copy_identity(self, _button):
         key = self.identity.get_text()
@@ -1101,7 +1174,9 @@ class RemusWindow(Gtk.Window):
             self.status.set_text("Could not share public key: " + str(error))
 
     def refresh_contacts(self, selected=""):
-        contacts = self.store.contacts()
+        self.populate_contacts(self.store.contacts(), selected)
+
+    def populate_contacts(self, contacts, selected):
         self.contact_names = {contact["key"]: contact["name"] for contact in contacts}
         self.saved_contacts.remove_all()
         self.saved_contacts.append("", "Choose a saved contact")
@@ -1112,8 +1187,14 @@ class RemusWindow(Gtk.Window):
 
     def show_view(self, _button, view):
         self.active_view = view
+        for name, button in self.tabs.items():
+            context = button.get_style_context()
+            if name == view:
+                context.add_class("selected")
+            else:
+                context.remove_class("selected")
         self.view_stack.set_visible_child_name(view)
-        if view == "feed":
+        if view == "feed" and self.view_stack.get_sensitive():
             self.refresh_feed()
 
     def refresh_feed(self):
@@ -1229,6 +1310,7 @@ class RemusWindow(Gtk.Window):
         if self.destroying:
             return
         key = selector.get_active_id()
+        self.selected_contact.set_text(self.contact_names.get(key, "No contact selected"))
         if key and key in self.contact_names:
             self.contact_name.set_text(self.contact_names[key])
             self.peer.set_text(key)
@@ -1731,15 +1813,16 @@ class RemusWindow(Gtk.Window):
             pass
 
     def set_session_controls(self, active):
-        self.listen_button.set_sensitive(not active)
-        self.connect_button.set_sensitive(not active)
-        self.relay_button.set_sensitive(not active)
+        available = not active and bool(self.identity.get_text())
+        self.listen_button.set_sensitive(available)
+        self.connect_button.set_sensitive(available)
+        self.relay_button.set_sensitive(available)
         self.create_button.set_sensitive(not active and self.can_create)
         self.disconnect_button.set_sensitive(active)
-        self.saved_contacts.set_sensitive(not active)
+        self.saved_contacts.set_sensitive(available and bool(self.contact_names))
         self.contact_name.set_sensitive(not active)
-        self.save_button.set_sensitive(not active)
-        self.remove_button.set_sensitive(not active)
+        self.save_button.set_sensitive(available)
+        self.remove_button.set_sensitive(available and bool(self.saved_contacts.get_active_id()))
         self.peer.set_sensitive(not active)
         self.address.set_sensitive(not active)
         self.call_button.set_sensitive(self.connected and self.voice_call is None)

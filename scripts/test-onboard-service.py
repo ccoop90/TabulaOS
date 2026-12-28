@@ -21,10 +21,11 @@ class DBusError(Exception):
 
 
 class KeyboardServiceTests(unittest.TestCase):
-    def lookup(self, names, owners, properties):
+    def lookup(self, names, owners, properties, registered=None):
         bus = Mock()
         bus.list_names.side_effect = names
-        bus.get_object.side_effect = lambda name, path: name
+        bus.get_name_owner.return_value = registered
+        bus.get_object.side_effect = lambda name, path, **kwargs: name
         registry = Mock()
         registry.GetConnectionUnixProcessID.side_effect = lambda name: owners[name]
         keyboard = Mock()
@@ -61,6 +62,18 @@ class KeyboardServiceTests(unittest.TestCase):
             {":1.1": 7, ":1.2": 42, ":1.3": 42},
             {":1.2": DBusError("org.freedesktop.DBus.Error.UnknownMethod"), ":1.3": False},
         ), ":1.3")
+
+    def test_registered_owner_precedes_unresponsive_gtk_connection(self):
+        self.assertEqual(self.lookup(
+            [[":1.2", ":1.3"]], {":1.2": 42, ":1.3": 42},
+            {":1.2": AssertionError("Unexpected GTK query"), ":1.3": False},
+            registered=":1.3"), ":1.3")
+
+    def test_unresponsive_connection_does_not_hide_second_instance(self):
+        self.assertEqual(self.lookup(
+            [[":1.1", ":1.2", ":1.3"]], {":1.1": 7, ":1.2": 42, ":1.3": 42},
+            {":1.2": DBusError("org.freedesktop.DBus.Error.NoReply"), ":1.3": True},
+            registered=":1.1"), ":1.3")
 
     def test_retries_until_the_keyboard_connection_is_registered(self):
         self.assertEqual(self.lookup(

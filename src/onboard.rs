@@ -36,13 +36,16 @@ pub fn settings_keyfile(theme: &Path) -> String {
          \n\
          [org/onboard/keyboard]\n\
          input-event-source='GTK'\n\
-         touch-feedback-enabled=true\n\
+         touch-feedback-enabled=false\n\
+         long-press-delay=1.2\n\
+         default-key-action='delayed-stroke'\n\
+         key-synth='XTest'\n\
          \n\
          [org/onboard/typing-assistance]\n\
-         auto-capitalization=true\n\
+         auto-capitalization=false\n\
          \n\
          [org/onboard/typing-assistance/word-suggestions]\n\
-         enabled=true\n\
+         enabled=false\n\
          \n\
          [org/gnome/desktop/interface]\n\
          toolkit-accessibility=true\n",
@@ -114,11 +117,24 @@ mod host {
             }
             let source = theme_source();
             let themes = profile.join("data/onboard/themes");
+            let layouts = profile.join("data/onboard/layouts");
             let settings = profile.join("config/glib-2.0/settings");
-            for directory in [&themes, &settings] {
+            for directory in [&themes, &layouts, &settings] {
                 std::fs::create_dir_all(directory)
                     .map_err(|error| format!("Cannot create {}: {error}", directory.display()))?;
             }
+            // Phone includes this row from the private profile, but resolves
+            // its SVG relative to the system layout unless given an absolute path.
+            let svg = layouts.join("Editing.svg");
+            std::fs::write(&svg, include_str!("../os/keyboard/Editing.svg"))
+                .map_err(|error| format!("Cannot install keyboard editing row: {error}"))?;
+            let path = svg.canonicalize()
+                .map_err(|error| format!("Cannot locate keyboard editing row: {error}"))?;
+            let escaped = path.to_string_lossy().replace('&', "&amp;")
+                .replace('<', "&lt;").replace('"', "&quot;");
+            let row = include_str!("../os/keyboard/Editing.xml").replace("Editing.svg", &escaped);
+            std::fs::write(layouts.join("word_suggestions.xml"), row)
+                .map_err(|error| format!("Cannot configure keyboard editing row: {error}"))?;
             for extension in ["theme", "colors"] {
                 let name = format!("{THEME_NAME}.{extension}");
                 std::fs::copy(source.join(&name), themes.join(&name))
@@ -129,7 +145,12 @@ mod host {
                 .map_err(|error| format!("Cannot write keyboard settings: {error}"))?;
             let log = std::fs::File::create(profile.join("onboard.log"))
                 .map_err(|error| format!("Cannot create keyboard log: {error}"))?;
-            let mut child = Command::new("onboard")
+            // Onboard loses finger releases during fast typing without this.
+            let launcher = profile.join("onboard-launcher.py");
+            std::fs::write(&launcher, include_str!("../os/keyboard/onboard-launcher.py"))
+                .map_err(|error| format!("Cannot install keyboard launcher: {error}"))?;
+            let mut child = Command::new("/usr/bin/python3")
+                .arg(&launcher)
                 .args(["--allow-multiple-instances", "--layout", "Phone", "--theme"])
                 .arg(&theme)
                 .env("GSETTINGS_BACKEND", "keyfile")
@@ -395,16 +416,23 @@ registry = dbus.Interface(bus.get_object("org.freedesktop.DBus", "/org/freedeskt
 pid = int(sys.argv[1])
 deadline = time.monotonic() + 15
 while True:
-    for name in bus.list_names():
-        if not name.startswith(":"):
-            continue
+    names = [name for name in bus.list_names() if name.startswith(":")]
+    # Other GTK connections can belong to the same PID but never answer
+    # introspection requests. Try the registered keyboard service first.
+    try:
+        owner = bus.get_name_owner("org.onboard.Onboard")
+        names.sort(key=lambda name: name != owner)
+    except dbus.exceptions.DBusException as error:
+        if error.get_dbus_name() != "org.freedesktop.DBus.Error.NameHasNoOwner":
+            raise
+    for name in names:
         try:
             if registry.GetConnectionUnixProcessID(name) != pid:
                 continue
-            # GTK can open several connections for the same keyboard process.
-            properties = dbus.Interface(bus.get_object(name, "/org/onboard/Onboard/Keyboard"),
+            properties = dbus.Interface(bus.get_object(name, "/org/onboard/Onboard/Keyboard",
+                                                       introspect=False),
                                         "org.freedesktop.DBus.Properties")
-            properties.Get("org.onboard.Onboard.Keyboard", "Visible", timeout=5)
+            properties.Get("org.onboard.Onboard.Keyboard", "Visible", timeout=1)
         except dbus.exceptions.DBusException as error:
             if error.get_dbus_name() in (
                 "org.freedesktop.DBus.Error.NameHasNoOwner",
@@ -412,6 +440,7 @@ while True:
                 "org.freedesktop.DBus.Error.UnknownObject",
                 "org.freedesktop.DBus.Error.UnknownInterface",
                 "org.freedesktop.DBus.Error.UnknownMethod",
+                "org.freedesktop.DBus.Error.NoReply",
             ):
                 continue
             raise
@@ -478,7 +507,7 @@ mod onboard_tests {
         // Stays above the shell, which raises itself on every tap.
         assert!(keyfile.contains("[org/onboard/window]\nforce-to-top=true"));
         assert!(keyfile.contains("window-handles=''"));
-        // Word suggestions otherwise prompt to enable GNOME accessibility.
+        assert!(keyfile.contains("touch-feedback-enabled=false"));
         assert!(keyfile.contains("[org/gnome/desktop/interface]\ntoolkit-accessibility=true"));
     }
 

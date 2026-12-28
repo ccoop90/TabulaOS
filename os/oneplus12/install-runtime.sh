@@ -62,6 +62,12 @@ if [ "${2:-}" = "--app-runtime-update" ]; then
     install -m 0644 "$ROOT_DIR/scripts/power-key-monitor.py" "$RUNTIME/power-key-monitor.py"
     install -m 0644 "$ROOT_DIR/scripts/hardware-settings.py" "$RUNTIME/hardware-settings.py"
     install -m 0644 "$ROOT_DIR/scripts/clock-service.py" "$RUNTIME/clock-service.py"
+    install -D -m 0644 "$ROOT_DIR/os/keyboard/Gboard.theme" "$RUNTIME/keyboard/Gboard.theme"
+    install -D -m 0644 "$SCRIPT_DIR/60_mobile-os-apps.gschema.override" \
+        "$DEST/usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override"
+    if [ -f "$DEST/usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml" ]; then
+        glib-compile-schemas --strict "$DEST/usr/share/glib-2.0/schemas"
+    fi
     for version in gtk-3.0 gtk-4.0; do
         install -d -m 0755 "$RUNTIME/themes/Tabula/$version"
         install -m 0644 "$ROOT_DIR/os/themes/Tabula/$version/gtk.css" \

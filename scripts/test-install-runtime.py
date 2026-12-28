@@ -289,6 +289,18 @@ mount() {
         self.assertIn("did-initial-setup=true", contacts.read_text())
         self.assertIn("ask-for-default=false", contacts.read_text())
 
+    def test_app_update_refreshes_keyboard_and_browser_defaults(self):
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        theme = self.destination / "usr/local/lib/mobile-os-shell/runtime/keyboard/Gboard.theme"
+        defaults = self.destination / "usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override"
+        theme.write_text("old")
+        defaults.unlink()
+        result = self.run_installer("--app-runtime-update")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(theme.read_bytes(), (self.source / "os/keyboard/Gboard.theme").read_bytes())
+        self.assertIn("[org.gnome.Epiphany.web]", defaults.read_text())
+
     def test_clock_update_preserves_existing_runtime(self):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr)

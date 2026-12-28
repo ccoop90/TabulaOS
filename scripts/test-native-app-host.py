@@ -13,6 +13,40 @@ host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
 
 class NativeAppHostTests(unittest.TestCase):
+    def test_browser_entry_is_not_dismissed_by_its_web_view_receiving_focus(self):
+        panel, entry = Mock(), Mock()
+        panel.get_role.return_value = host.Atspi.Role.PANEL
+        panel.get_process_id.return_value = 10
+        entry.get_process_id.return_value = 11
+        entry.get_state_set.return_value.contains.return_value = True
+        self.assertTrue(host.browser_panel_focus(panel, entry))
+        entry.get_state_set.return_value.contains.return_value = False
+        self.assertFalse(host.browser_panel_focus(panel, entry))
+        self.assertFalse(host.browser_panel_focus(panel, None))
+
+    def test_browser_field_reselection_and_clipping_use_logical_pixels(self):
+        editor = Mock()
+        editor.get_component_iface.return_value.get_extents.return_value = Mock(
+            x=16, y=741, width=432, height=46)
+        with patch.dict(os.environ, GDK_SCALE="3"):
+            scale, full = host.browser_viewport((0, 9, 1440, 3015))
+            _, reduced = host.browser_viewport((0, 9, 1440, 2271))
+        self.assertTrue(host.editable_contains_point(editor, 450 // scale, (2320 - 9) // scale))
+        self.assertGreater(full, 787)
+        self.assertLess(reduced, 741)
+
+    def test_gallery_scale_does_not_leak_to_other_clients(self):
+        environment = {"GDK_SCALE": "3"}
+        self.assertEqual(host.client_environment(environment, "photos")["GDK_SCALE"], "2")
+        self.assertEqual(host.client_environment(environment, "remus")["GDK_SCALE"], "3")
+        self.assertNotIn("GDK_SCALE", host.client_environment({}, "photos"))
+
+    def test_dialog_keeps_its_size_until_the_keyboard_reduces_available_space(self):
+        bounds = (0, 9, 480, 860)
+        self.assertEqual(host.client_bounds(bounds), (0, 0, 480, 860))
+        self.assertEqual(host.client_bounds(bounds, (400, 600)), (40, 130, 400, 600))
+        self.assertEqual(host.client_bounds((0, 9, 480, 550), (400, 600)), (40, 0, 400, 550))
+
     def test_surface_hit_testing_uses_the_moved_shell_screen_origin(self):
         x = Mock()
         bounds = (0, 31, 430, 600)
@@ -26,28 +60,36 @@ class NativeAppHostTests(unittest.TestCase):
 
     def test_backgrounding_hides_and_resumes_the_container(self):
         x = Mock()
-        state = host.set_container_backgrounded(x, 123, True, False)
+        state = host.set_container_backgrounded(x, 123, True, False, [], [])
         self.assertTrue(state)
         self.assertEqual(x.call.call_args_list, [
             unittest.mock.call("XUnmapWindow", 123), unittest.mock.call("XFlush")])
         x.reset_mock()
-        state = host.set_container_backgrounded(x, 123, True, state)
+        state = host.set_container_backgrounded(x, 123, True, state, [], [])
         x.call.assert_not_called()
-        state = host.set_container_backgrounded(x, 123, False, state)
+        state = host.set_container_backgrounded(x, 123, False, state, [], [])
         self.assertFalse(state)
-        self.assertEqual(x.call.call_args_list, [
-            unittest.mock.call("XMapWindow", 123), unittest.mock.call("XFlush")])
+        self.assertNotIn(unittest.mock.call("XMapWindow", 123), x.call.call_args_list)
 
     def test_backgrounded_children_receive_map_events_on_resume(self):
-        x = Mock()
-        x.mapped.side_effect = lambda wid: wid == 42
+        x = host.XConnection.__new__(host.XConnection)
+        def call(name, *args):
+            if name == "XGetWindowAttributes":
+                wid, pointer = args
+                # The shell already hid the parent; only one child was mapped.
+                ctypes.cast(pointer, ctypes.POINTER(host.XWindowAttributes)).contents.map_state = (
+                    1 if wid == 42 else 0)
+            return 1
+        x.call = Mock(side_effect=call)
+        x.exists = Mock(return_value=True)
+        self.assertFalse(x.mapped(42))
         suspended = []
         host.set_container_backgrounded(x, 123, True, False, [42, 43], suspended)
         self.assertEqual(suspended, [42])
-        self.assertEqual(x.call.call_args_list, [
+        self.assertEqual(x.call.call_args_list[-3:], [
             unittest.mock.call("XUnmapWindow", 42),
             unittest.mock.call("XUnmapWindow", 123), unittest.mock.call("XFlush")])
-        x.reset_mock()
+        x.call.reset_mock()
         host.set_container_backgrounded(x, 123, False, True, [42, 43], suspended)
         self.assertEqual(suspended, [])
         self.assertEqual(x.call.call_args_list, [
@@ -97,7 +139,8 @@ class NativeAppHostTests(unittest.TestCase):
         def select_events(display, root, mask_pointer, count):
             mask = ctypes.cast(mask_pointer, ctypes.POINTER(host.InputEventMask)).contents
             self.assertEqual(mask.deviceid, 1)
-            self.assertEqual(list(mask.mask[:mask.mask_len]), [0, 0, 1])
+            # Button release (16), touch begin (22) and touch end (24).
+            self.assertEqual(list(mask.mask[:mask.mask_len]), [0, 0, 0x41, 1])
             return 0
         xi.XIQueryVersion.side_effect = query_version
         xi.XISelectEvents.side_effect = select_events
@@ -135,6 +178,51 @@ class NativeAppHostTests(unittest.TestCase):
         self.assertEqual(selections(), [])
         self.assertNotIn("XQueryPointer", [c.args[0] for c in x.call.call_args_list])
         self.assertIn("XFreeEventData", [c.args[0] for c in x.call.call_args_list])
+
+    def touch_connection(self, axes=((0, 23039), (0, 50687))):
+        x = host.XConnection.__new__(host.XConnection)
+        x.root, x.touches, x.touch_axes = 1, {}, {}
+        x.geometry = Mock(return_value=(0, 0, 1440, 3168))
+        x.query_touch_axes = Mock(return_value=axes)
+        return x
+
+    def touch(self, x, evtype, finger, *position):
+        raw = host.RawPointerEvent()
+        raw.detail, raw.sourceid = finger, 6
+        mask, values = (ctypes.c_ubyte * 1)(3 if position else 0), (ctypes.c_double * 2)(*position)
+        raw.valuators_len = 1
+        raw.valuators_mask = ctypes.cast(mask, ctypes.POINTER(ctypes.c_ubyte))
+        raw.valuators = ctypes.cast(values, ctypes.POINTER(ctypes.c_double))
+        return x.touch_selection(evtype, raw)
+
+    def test_touchscreen_tap_selects_where_the_finger_landed(self):
+        x = self.touch_connection()
+        with patch.dict(os.environ, GDK_SCALE="3"):
+            self.assertIsNone(self.touch(x, 22, 303, 4963, 5280))
+            # A second finger does not disturb the first one.
+            self.assertIsNone(self.touch(x, 22, 304, 16000, 32000))
+            self.assertEqual(self.touch(x, 24, 303, 4963 + 40 * 16, 5280), (310, 330))
+            self.assertEqual(self.touch(x, 24, 304, 16000, 32000), (1000, 2000))
+        self.assertEqual(x.touches, {})
+        x.query_touch_axes.assert_called_once_with(6)
+
+    def test_touchscreen_scroll_or_incomplete_touch_selects_nothing(self):
+        x = self.touch_connection()
+        with patch.dict(os.environ, GDK_SCALE="3"):
+            self.touch(x, 22, 1, 4963, 24000)
+            self.assertIsNone(self.touch(x, 24, 1, 4963, 24000 - 60 * 16))
+            self.assertIsNone(self.touch(x, 24, 2, 4963, 24000))
+            self.touch(x, 22, 3)
+            self.assertIsNone(self.touch(x, 24, 3, 4963, 24000))
+        unknown = self.touch_connection(axes=None)
+        self.touch(unknown, 22, 1, 4963, 24000)
+        self.assertIsNone(self.touch(unknown, 24, 1, 4963, 24000))
+
+    def test_remembered_field_that_disappeared_is_not_an_error(self):
+        editor = Mock()
+        editor.get_component_iface.return_value.get_extents.side_effect = host.GLib.Error("gone")
+        self.assertFalse(host.editor_still_at(editor, 1, 1))
+        self.assertFalse(host.editor_still_at(None, 1, 1))
 
     def test_pointer_event_dispatch_is_bounded(self):
         x = host.XConnection.__new__(host.XConnection)
@@ -388,6 +476,27 @@ class NativeAppHostTests(unittest.TestCase):
             self.assertFalse(host.activate_window(x, 0x123))
             x.exists.return_value = True
             self.assertRaises(RuntimeError, host.activate_window, x, 0x123)
+
+    def test_shell_window_search_is_repeated_when_it_misses(self):
+        miss = subprocess.CompletedProcess([], 1, "", "")
+        found = subprocess.CompletedProcess([], 0, "42\n", "")
+        with patch.object(host.subprocess, "run", side_effect=[miss, miss, found]), \
+                patch.object(host.time, "sleep"):
+            self.assertEqual(host.parent_window(), 42)
+        with patch.object(host.subprocess, "run", return_value=miss):
+            self.assertRaisesRegex(RuntimeError, "found 0", host.parent_window, 0)
+
+    def test_focused_field_takes_typing_from_the_shell_but_not_a_prompt(self):
+        x = Mock()
+        with patch.object(host, "activate_window", return_value=True) as activate:
+            self.assertEqual(host.reclaim_editor_focus(x, 10, 20, "10"), "20")
+            activate.assert_called_once_with(x, 20)
+            activate.reset_mock()
+            self.assertEqual(host.reclaim_editor_focus(x, 10, 20, "20"), "20")
+            self.assertEqual(host.reclaim_editor_focus(x, 10, 20, "99"), "99")
+            activate.assert_not_called()
+            activate.return_value = False
+            self.assertEqual(host.reclaim_editor_focus(x, 10, 20, "10"), "10")
 
     def test_hidden_startup_window_is_tracked_without_forcing_focus(self):
         x = Mock()

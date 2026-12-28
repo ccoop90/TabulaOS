@@ -159,7 +159,10 @@ and port. Android direct mode requires both devices on the same Wi-Fi subnet.
 The client needs Python 3, GTK 3, the Python GI bindings, the Secret 1 and
 GStreamer 1.0 GI typelibs, the GStreamer base/good/bad plugins, PulseAudio,
 the `python3-qrcode` package, system TLS CA certificates, a private
-`XDG_RUNTIME_DIR`, and an unlocked Secret Service keyring. The native client
+`XDG_RUNTIME_DIR`, and a Secret Service keyring. On native OnePlus builds,
+use the keyboard inside the keyring prompt to create or unlock it. While
+the prompt has exclusive input, tap **Cancel** to return to Remus, then
+**Retry identity lookup** under **contacts** to try again. The native client
 can copy its Android-compatible public-key payload or display it as a QR code.
 It accepts raw key codes and Android Remus v1/v2/contact/invitation payloads in
 the contact field. Save verified contact codes
@@ -551,7 +554,9 @@ show time in the bottom navigation bar. The battery bar remains visible.
 Settings opens Tabula preferences with a GNOME Settings button; battery
 percentage defaults to off and its toggle is saved across restarts.
 The keyboard starts hidden and is positioned before being shown; manually
-showing it keeps it open until explicitly hidden.
+showing it keeps it open until explicitly hidden. Its top row edits text:
+Start, Left, Right, End, Select and Del. Tap Select, then an arrow, to select.
+Word suggestions, automatic capitals and letter pop-ups are off.
 This is not a sandbox: hardware and power controls affect the host, and
 system services such as the deployed clock scheduler are not provisioned.
 

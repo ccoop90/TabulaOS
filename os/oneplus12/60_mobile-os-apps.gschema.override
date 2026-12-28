@@ -3,3 +3,7 @@ did-initial-setup=true
 
 [org.gnome.Epiphany]
 ask-for-default=false
+
+[org.gnome.Epiphany.web]
+default-zoom-level=1.25
+min-font-size=16

@@ -103,6 +103,15 @@ def client_command_for(kind, profile):
 def display_name(kind):
     return APP_NAMES.get(kind) or CLIENT_APPS[kind]
 
+def client_environment(environment, kind):
+    result = environment.copy()
+    if kind == "office":
+        result["SAL_USE_VCLPLUGIN"] = "gtk3"
+    # At 3x, gThumb's toolbar alone needs over 2100 pixels on the 1440px panel.
+    if kind == "photos" and result.get("GDK_SCALE") == "3":
+        result["GDK_SCALE"] = "2"
+    return result
+
 def configure_gtk_theme(environment, roots):
     variants = {"Adwaita": "Tabula", "Adwaita:dark": "Tabula:dark"}
     selected = variants.get(environment.get("GTK_THEME"))
@@ -153,6 +162,29 @@ def editable_contains_point(editor, x, y):
     rect = component.get_extents(Atspi.CoordType.SCREEN)
     return rect.width > 0 and rect.height > 0 and (
         rect.x <= x < rect.x + rect.width and rect.y <= y < rect.y + rect.height)
+
+
+def editor_still_at(editor, x, y):
+    # The remembered field can disappear with its page or dialog.
+    try:
+        return editor is not None and editable_contains_point(editor, x, y)
+    except (GLib.Error, RuntimeError):
+        return False
+
+
+def browser_viewport(bounds):
+    # Epiphany 46 reports AT-SPI bounds in logical, window-relative pixels.
+    # Its compact layout also has a navigation bar below the web view.
+    scale = max(1, int(os.environ.get("GDK_SCALE") or "1"))
+    return scale, bounds[3] // scale - 54
+
+
+def browser_panel_focus(source, editor):
+    # GTK can report focus on WebKit's container after the actual page entry.
+    return (editor is not None and source.get_role() == Atspi.Role.PANEL
+            and source.get_process_id() != editor.get_process_id()
+            and editor.get_state_set().contains(Atspi.StateType.FOCUSED))
+
 
 def editable_at_point(node, x, y):
     for _ in range(64):
@@ -447,7 +479,17 @@ class RawPointerEvent(C.Structure):
     _fields_ = [("type", C.c_int), ("serial", C.c_ulong), ("send_event", C.c_int),
         ("display", C.c_void_p), ("extension", C.c_int), ("evtype", C.c_int),
         ("time", C.c_ulong), ("deviceid", C.c_int), ("sourceid", C.c_int),
-        ("detail", C.c_int)]
+        ("detail", C.c_int), ("flags", C.c_int), ("valuators_len", C.c_int),
+        ("valuators_mask", C.POINTER(C.c_ubyte)), ("valuators", C.POINTER(C.c_double))]
+
+class InputDeviceInfo(C.Structure):
+    _fields_ = [("deviceid", C.c_int), ("name", C.c_char_p), ("use", C.c_int),
+        ("attachment", C.c_int), ("enabled", C.c_int), ("num_classes", C.c_int),
+        ("classes", C.POINTER(C.POINTER(C.c_int)))]
+
+class ValuatorClass(C.Structure):
+    _fields_ = [("type", C.c_int), ("sourceid", C.c_int), ("number", C.c_int),
+        ("label", C.c_ulong), ("min", C.c_double), ("max", C.c_double)]
 
 class InputEventMask(C.Structure):
     _fields_ = [("deviceid", C.c_int), ("mask_len", C.c_int),
@@ -472,6 +514,10 @@ class XWindowAttributes(C.Structure):
         ("your_event_mask", C.c_long), ("do_not_propagate_mask", C.c_long),
         ("override_redirect", C.c_int), ("screen", C.c_void_p)]
 
+RAW_BUTTON_RELEASE, RAW_TOUCH_BEGIN, RAW_TOUCH_END = 16, 22, 24
+# A finger that travels further than this (in layout pixels) scrolls; it does not select a field.
+TAP_TRAVEL = 16
+
 # Resident apps (e.g. GNOME Calls) hide their last window instead of exiting.
 WINDOWLESS_TERM_AFTER = 5.0
 WINDOWLESS_KILL_AFTER = 10.0
@@ -494,14 +540,16 @@ def unclaimed_too_long(waiting, windows, now):
     waiting.update(dict.fromkeys(overdue))
     return overdue
 
-def set_container_backgrounded(x, container, hidden, previous, children=(), suspended=None):
+def set_container_backgrounded(x, container, hidden, previous, children, suspended):
     if hidden != previous:
-        if hidden and suspended is not None:
-            suspended[:] = [wid for wid in children if x.mapped(wid)]
+        if hidden:
+            # Home may already have unmapped the parent while this host was busy.
+            suspended[:] = [wid for wid in children if x.mapped(wid, include_unviewable=True)]
             for wid in suspended:
                 x.call("XUnmapWindow", wid)
-        x.call("XUnmapWindow" if hidden else "XMapWindow", container)
-        if not hidden and suspended is not None:
+            x.call("XUnmapWindow", container)
+        elif children:
+            x.call("XMapWindow", container)
             # GTK needs its own map notification to restart painting after resume.
             for wid in suspended:
                 if x.exists(wid):
@@ -546,6 +594,7 @@ class XConnection:
             "XOpenDisplay": ([C.c_char_p], C.c_void_p),
             "XCreateSimpleWindow": ([C.c_void_p, C.c_ulong, C.c_int, C.c_int,
                 C.c_uint, C.c_uint, C.c_uint, C.c_ulong, C.c_ulong], C.c_ulong),
+            "XStoreName": ([C.c_void_p, C.c_ulong, C.c_char_p], C.c_int),
             "XMoveResizeWindow": ([C.c_void_p, C.c_ulong, C.c_int, C.c_int, C.c_uint, C.c_uint], C.c_int),
             "XMapWindow": ([C.c_void_p, C.c_ulong], C.c_int),
             "XRaiseWindow": ([C.c_void_p, C.c_ulong], C.c_int),
@@ -612,8 +661,16 @@ class XConnection:
         self.xi.XISelectEvents.argtypes = [C.c_void_p, C.c_ulong,
             C.POINTER(InputEventMask), C.c_int]
         self.xi.XISelectEvents.restype = C.c_int
-        # Observe left-button releases without grabbing input or relying on AT-SPI mouse events.
-        bits = (C.c_ubyte * 3)(0, 0, 1)  # XI_RawButtonRelease (16).
+        self.xi.XIQueryDevice.argtypes = [C.c_void_p, C.c_int, C.POINTER(C.c_int)]
+        self.xi.XIQueryDevice.restype = C.POINTER(InputDeviceInfo)
+        self.xi.XIFreeDeviceInfo.argtypes = [C.POINTER(InputDeviceInfo)]
+        self.xi.XIFreeDeviceInfo.restype = None
+        self.touches, self.touch_axes = {}, {}
+        # Observe left-button releases and touches without grabbing input or relying on
+        # AT-SPI mouse events. A touchscreen sends no raw button events.
+        bits = (C.c_ubyte * 4)()
+        for event in (RAW_BUTTON_RELEASE, RAW_TOUCH_BEGIN, RAW_TOUCH_END):
+            bits[event >> 3] |= 1 << (event & 7)
         mask = InputEventMask(1, len(bits), bits)  # XIAllMasterDevices.
         if self.xi.XISelectEvents(self.display, self.root, C.byref(mask), 1) != 0:
             raise RuntimeError("Cannot subscribe to native pointer selection.")
@@ -627,12 +684,18 @@ class XConnection:
             event = XEvent()
             self.call("XNextEvent", C.byref(event))
             cookie = event.cookie
-            if cookie.type != 35 or cookie.extension != self.pointer_opcode or cookie.evtype != 16:
+            if (cookie.type != 35 or cookie.extension != self.pointer_opcode
+                    or cookie.evtype not in (RAW_BUTTON_RELEASE, RAW_TOUCH_BEGIN, RAW_TOUCH_END)):
                 continue
             if not self.call("XGetEventData", C.byref(cookie)):
                 raise RuntimeError("Cannot read native pointer selection.")
             try:
                 raw = C.cast(cookie.data, C.POINTER(RawPointerEvent)).contents
+                if cookie.evtype != RAW_BUTTON_RELEASE:
+                    point = self.touch_selection(cookie.evtype, raw)
+                    if point is not None:
+                        points.append(point)
+                    continue
                 if raw.detail != 1:
                     continue
                 root, child = C.c_ulong(), C.c_ulong()
@@ -643,6 +706,49 @@ class XConnection:
             finally:
                 self.call("XFreeEventData", C.byref(cookie))
         return points
+
+    def touch_selection(self, evtype, raw):
+        """Returns the screen point of a finished tap, or None."""
+        position = None
+        if raw.valuators_len > 0 and raw.valuators_mask[0] & 3 == 3:
+            position = self.touch_position(raw.sourceid, raw.valuators[0], raw.valuators[1])
+        if evtype == RAW_TOUCH_BEGIN:
+            self.touches[raw.detail] = position
+            return None
+        start = self.touches.pop(raw.detail, None)
+        if start is None or position is None:
+            return None
+        limit = TAP_TRAVEL * max(1, int(os.environ.get("GDK_SCALE") or "1"))
+        if max(abs(position[0] - start[0]), abs(position[1] - start[1])) > limit:
+            return None
+        return start
+
+    def touch_position(self, source, x, y):
+        if source not in self.touch_axes:
+            self.touch_axes[source] = self.query_touch_axes(source)
+        axes = self.touch_axes[source]
+        screen = self.geometry(self.root)
+        if axes is None or screen is None:
+            return None
+        return tuple(int((value - low) * size / (high - low + 1))
+                     for value, (low, high), size in zip((x, y), axes, screen[2:]))
+
+    def query_touch_axes(self, source):
+        count = C.c_int()
+        devices = self.xi.XIQueryDevice(self.display, source, C.byref(count))
+        if not devices:
+            return None
+        try:
+            axes = {}
+            for index in range(devices[0].num_classes if count.value else 0):
+                pointer = devices[0].classes[index]
+                if pointer.contents.value == 2:  # XIValuatorClass.
+                    valuator = C.cast(pointer, C.POINTER(ValuatorClass)).contents
+                    if valuator.max > valuator.min:
+                        axes[valuator.number] = (valuator.min, valuator.max)
+            return (axes[0], axes[1]) if 0 in axes and 1 in axes else None
+        finally:
+            self.xi.XIFreeDeviceInfo(devices)
 
     def call(self, name, *args):
         return getattr(self.lib, name)(self.display, *args)
@@ -665,11 +771,11 @@ class XConnection:
     def exists(self, window):
         return self.geometry(window) is not None
 
-    def mapped(self, window):
+    def mapped(self, window, *, include_unviewable=False):
         attributes = XWindowAttributes()
         if not self.call("XGetWindowAttributes", window, C.byref(attributes)):
             return False
-        return attributes.map_state == 2
+        return attributes.map_state == 2 or (include_unviewable and attributes.map_state == 1)
 
     def transient_for(self, window):
         parent = C.c_ulong()
@@ -707,6 +813,14 @@ def wait_for_withdrawal(x, window):
             raise RuntimeError("Window manager did not release the app window.")
         time.sleep(0.05)
 
+def client_bounds(bounds, dialog_size=None):
+    width, height = bounds[2:]
+    if dialog_size is None:
+        return (0, 0, width, height)
+    w, h = min(width, dialog_size[0]), min(height, dialog_size[1])
+    return ((width - w) // 2, (height - h) // 2, w, h)
+
+
 def contain_window(x, window, container, bounds):
     wid = int(window, 16)
     x.call("XUnmapWindow", wid)
@@ -721,8 +835,8 @@ def contain_window(x, window, container, bounds):
             raise
         print("Mobile OS app window closed during containment.", file=sys.stderr, flush=True)
         return None
-    x.call("XReparentWindow", wid, container, 0, 0)
-    x.call("XMoveResizeWindow", wid, 0, 0, bounds[2], bounds[3])
+    x.call("XReparentWindow", wid, container, bounds[0], bounds[1])
+    x.call("XMoveResizeWindow", wid, *bounds)
     x.call("XMapWindow", wid)
     activate_window(x, wid)
     return wid
@@ -744,6 +858,15 @@ def activate_window(x, wid):
     return True
 
 
+def reclaim_editor_focus(x, parent, wid, focused):
+    # A page selects its field on press, and the keyboard can cover that point
+    # before release. Take typing back from the shell now, but never from
+    # another process's modal prompt.
+    if focused == str(parent) and activate_window(x, wid):
+        return str(wid)
+    return focused
+
+
 def editable_source(source, ancestor):
     return owns_process(source.get_process_id(), ancestor) and source.get_state_set().contains(Atspi.StateType.EDITABLE)
 
@@ -757,13 +880,19 @@ def point_in_surface(x, parent, bounds, px, py):
     left, top = x.screen_position(parent, bounds[0], bounds[1])
     return left <= px < left + bounds[2] and top <= py < top + bounds[3]
 
-def parent_window():
-    result = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "^mobile-os-shell$"],
-        capture_output=True, text=True, check=True)
-    windows = result.stdout.split()
-    if len(windows) != 1:
-        raise RuntimeError("Expected exactly one visible Mobile OS window.")
-    return int(windows[0])
+def parent_window(timeout=5):
+    # The search can miss the shell while other windows open or close.
+    deadline = time.monotonic() + timeout
+    while True:
+        result = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "^mobile-os-shell$"],
+            capture_output=True, text=True)
+        windows = result.stdout.split()
+        if len(windows) == 1:
+            return int(windows[0])
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Expected exactly one visible Mobile OS window, found {len(windows)}. "
+                               + result.stderr.strip())
+        time.sleep(0.1)
 
 def checked(*args):
     try:
@@ -805,7 +934,7 @@ def main():
     parent = parent_window()
     x = XConnection()
     container = x.call("XCreateSimpleWindow", parent, *bounds, 0, 0, 0x111111)
-    x.call("XMapWindow", container)
+    x.call("XStoreName", container, args.geometry.stem.encode())
     x.call("XFlush")
     closing = args.geometry.with_suffix(".close")
     hidden = args.geometry.with_suffix(".hidden")
@@ -817,6 +946,7 @@ def main():
     windowless_since = None
     terminated = None
     children = {}
+    dialog_sizes = {}
     window_sessions = {}
     window_pids = {}
     navigation = []
@@ -835,6 +965,10 @@ def main():
     focused_editor = None
     focused_window = str(parent)
     pending_reveal = None
+    def in_browser():
+        return (active_window in window_sessions and
+                launcher_names[window_sessions[active_window]] == display_name("browser"))
+
     def publish_input():
         temporary = input_state.with_suffix(".input.tmp")
         temporary.write_text(f"{focus_serial} {int(editable)} {focused_window}")
@@ -853,20 +987,32 @@ def main():
         dialog.show_all()
     def focus_changed(event):
         nonlocal focus_serial, editable, focused_window, focused_editor
-        if not event.detail1:
+        if hidden.is_file():
             return
         try:
+            if not event.detail1:
+                if in_browser() and focused_editor is not None and event.source == focused_editor:
+                    focused_editor = None
+                    editable = False
+                    focus_serial += 1
+                    publish_input()
+                return
+            pid = event.source.get_process_id()
             owner = next((process.pid for process in launchers
-                          if owns_process(event.source.get_process_id(), process.pid)), None)
-            if owner is not None or event.source.get_process_id() in window_pids.values():
+                          if owns_process(pid, process.pid)), None)
+            if owner is not None or pid in window_pids.values():
+                if in_browser() and browser_panel_focus(event.source, focused_editor):
+                    return
                 editable = event.source.get_state_set().contains(Atspi.StateType.EDITABLE)
                 focused_editor = event.source if editable else None
                 focused = checked("xdotool", "getwindowfocus", "-f").stdout.strip()
+                if editable and active_window in children:
+                    focused = reclaim_editor_focus(x, parent, children[active_window], focused)
                 if focused != str(parent):
                     focused_window = focused
                 focus_serial += 1
                 publish_input()
-        except GLib.Error as error:
+        except (GLib.Error, RuntimeError) as error:
             print(f"Mobile OS keyboard accessibility: {error}", file=sys.stderr, flush=True)
     def field_selected(px, py):
         nonlocal focus_serial, editable, focused_editor, focused_window
@@ -875,11 +1021,18 @@ def main():
                     x, parent, bounds, px, py):
                 return
             wid = children[active_window]
-            if checked("xdotool", "getwindowfocus", "-f").stdout.strip() != str(wid):
+            focus = checked("xdotool", "getwindowfocus", "-f").stdout.strip()
+            if focus == str(parent):
                 activate_window(x, wid)
+            elif focus != str(wid):
+                # Do not reclaim focus from another process's modal prompt.
+                return
+            if in_browser():
+                scale, _ = browser_viewport(bounds)
+                left, top = x.screen_position(parent, bounds[0], bounds[1])
+                px, py = (px - left) // scale, (py - top) // scale
             # A dialog can focus its entry before the focus event is observed.
-            if focused_editor is None or not editable_contains_point(
-                    focused_editor, px, py):
+            if not editor_still_at(focused_editor, px, py):
                 desktop = Atspi.get_desktop(0)
                 for index in range(desktop.get_child_count()):
                     app = desktop.get_child_at_index(index)
@@ -892,9 +1045,7 @@ def main():
                             focused_editor = editor
                             break
                     break
-            if focused_editor is None:
-                return
-            if editable_contains_point(focused_editor, px, py):
+            if editor_still_at(focused_editor, px, py):
                 editable = True
                 focused_window = str(wid)
                 focus_serial += 1
@@ -909,6 +1060,7 @@ def main():
     os.environ["AT_SPI_BUS_ADDRESS"] = address.unpack()[0]
     # Subscribe before launching the app so initial editor focus is not missed.
     Atspi.init()
+    Atspi.set_timeout(250, 500)
     listener = Atspi.EventListener.new(focus_changed)
     if not listener.register("object:state-changed:focused"):
         raise RuntimeError("Cannot subscribe to native editor accessibility focus.")
@@ -924,16 +1076,15 @@ def main():
             environment.update(GDK_BACKEND="x11", MOZ_ENABLE_WAYLAND="0", QT_QPA_PLATFORM="xcb")
             environment["XDG_CURRENT_DESKTOP"] = "MobileOS:GNOME"
             environment.pop("WAYLAND_DISPLAY", None)
-            if args.kind == "office":
-                environment["SAL_USE_VCLPLUGIN"] = "gtk3"
             become_subreaper()
             clear_ambient_capabilities()
             handoff = AppHandoff(app_open.socket_path().with_name(
                 f"mobile-os-app-open-{args.geometry.stem}.sock"))
             handoff.activate()
             environment["MOBILE_OS_APP_SOCKET"] = str(handoff.path)
-            child = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, stdout=output,
-                stderr=output, start_new_session=True)
+            child = subprocess.Popen(
+                command, env=client_environment(environment, args.kind),
+                stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
             launchers.append(child)
             launcher_names[child.pid] = display_name(args.kind)
             def launch_handoff(request):
@@ -942,11 +1093,8 @@ def main():
                 for executable in required_executables(requested):
                     if not shutil.which(executable):
                         raise RuntimeError(f"Native app dependency is missing: {executable}")
-                requested_environment = environment.copy()
-                if kind == "office":
-                    requested_environment["SAL_USE_VCLPLUGIN"] = "gtk3"
                 process = subprocess.Popen(
-                    requested, env=requested_environment, stdin=subprocess.DEVNULL,
+                    requested, env=client_environment(environment, kind), stdin=subprocess.DEVNULL,
                     stdout=output, stderr=output, start_new_session=True,
                 )
                 launchers.append(process)
@@ -959,18 +1107,6 @@ def main():
                         pending_handoffs.pop(process.pid, None)
             deadline = time.monotonic() + APP_WINDOW_TIMEOUT
             while True:
-                if backgrounded and not hidden.is_file():
-                    handoff.activate()
-                was_backgrounded = backgrounded
-                backgrounded = set_container_backgrounded(
-                    x, container, hidden.is_file(), backgrounded,
-                    children.values(), suspended_windows)
-                if backgrounded != was_backgrounded:
-                    active_window = None
-                    focused_editor = None
-                    editable = False
-                    focus_serial += 1
-                    publish_input()
                 handoff.poll(launch_handoff)
                 status = child.poll()
                 for process in launchers:
@@ -988,6 +1124,8 @@ def main():
                 for px, py in x.pointer_selections():
                     field_selected(px, py)
                 children = {window: wid for window, wid in children.items() if x.exists(wid)}
+                dialog_sizes = {window: size for window, size in dialog_sizes.items()
+                                if window in children}
                 navigation = [window for window in navigation if window in children]
                 window_sessions = {window: owner for window, owner in window_sessions.items()
                                    if window in children}
@@ -1002,10 +1140,19 @@ def main():
                     if owner is None and window not in children:
                         owner = transient_owner(x, window, pid, window_sessions)
                     if window not in children and owner is not None:
-                        wid = contain_window(x, window, container, bounds)
+                        wid = int(window, 16)
+                        size = None
+                        if x.transient_for(wid) in children.values():
+                            geometry = x.geometry(wid)
+                            if geometry is None:
+                                continue
+                            size = geometry[2:]
+                            dialog_sizes[window] = size
+                        wid = contain_window(x, window, container, client_bounds(bounds, size))
                         if wid is None:
                             continue
                         children[window] = wid
+                        opened = True
                         if backgrounded:
                             x.call("XUnmapWindow", wid)
                             suspended_windows.append(wid)
@@ -1018,6 +1165,26 @@ def main():
                     # Not checked, because it may have closed in the meantime.
                     subprocess.run(["wmctrl", "-ir", window, "-b", "remove,below"],
                                    check=False, capture_output=True)
+                # Recheck after slow startup/withdrawal and before exposing any client.
+                hide = hidden.is_file()
+                if backgrounded and not hide:
+                    handoff.activate()
+                was_backgrounded = backgrounded
+                backgrounded = set_container_backgrounded(
+                    x, container, hide, backgrounded, children.values(), suspended_windows)
+                if backgrounded != was_backgrounded:
+                    # Keep a browser's field: it stays focused in its page, so a tap
+                    # on it sends no focus event, and lookups by point miss it.
+                    if backgrounded and not in_browser():
+                        focused_editor = None
+                    active_window = None
+                    editable = False
+                    focus_serial += 1
+                    publish_input()
+                if children and not backgrounded and not x.mapped(container):
+                    # First window, or a fast Home/reopen that skipped a poll.
+                    x.call("XMapWindow", container)
+                    active_window = None
                 visible_navigation = [window for window in navigation if x.mapped(children[window])]
                 for window in visible_navigation:
                     name = launcher_names[window_sessions[window]]
@@ -1025,7 +1192,6 @@ def main():
                         if name == expected and window not in previous:
                             del pending_handoffs[pending_pid]
                 if visible_navigation:
-                    opened = True
                     # Clients can raise their main window after creating a modal.
                     x.call("XRaiseWindow", children[visible_navigation[-1]])
                     if visible_navigation[-1] != active_window:
@@ -1050,6 +1216,8 @@ def main():
                             rect = component.get_extents(Atspi.CoordType.SCREEN)
                             _, top = x.screen_position(parent, updated[0], updated[1])
                             bottom = top + updated[3]
+                            if in_browser():
+                                _, bottom = browser_viewport(updated)
                             if rect.y != -(2 ** 31) and rect.height > 0:
                                 overflow = rect.y + rect.height - bottom
                                 if overflow > 0:
@@ -1066,12 +1234,10 @@ def main():
                         pending_reveal = None
                     bounds = updated
                     x.call("XMoveResizeWindow", container, *bounds)
-                    for wid in children.values():
-                        x.call("XMoveResizeWindow", wid, 0, 0, bounds[2], bounds[3])
-                    x.call("XFlush")
-                for wid in children.values():
-                    if x.geometry(wid) != (0, 0, bounds[2], bounds[3]):
-                        x.call("XMoveResizeWindow", wid, 0, 0, bounds[2], bounds[3])
+                for window, wid in children.items():
+                    target = client_bounds(bounds, dialog_sizes.get(window))
+                    if x.geometry(wid) != target:
+                        x.call("XMoveResizeWindow", wid, *target)
                 x.call("XFlush")
                 if pending_reveal is not None and time.monotonic() >= pending_reveal[0]:
                     _, serial, editor, bottom, overflow = pending_reveal
@@ -1095,7 +1261,8 @@ def main():
                     break
                 now = time.monotonic()
                 expire_handoffs(pending_handoffs, now, notify_handoff_error)
-                if opened and not backgrounded and not any(x.mapped(wid) for wid in children.values()):
+                if (opened and not backgrounded and not hidden.is_file()
+                        and not any(x.mapped(wid) for wid in children.values())):
                     windowless_since = windowless_since or now
                 else:
                     windowless_since = None

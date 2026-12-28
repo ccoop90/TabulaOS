@@ -3514,6 +3514,79 @@ Problems seen on the phone, and what fixed them:
 The kernel refuses atomic display changes to programs whose name starts with an
 X unless they ask for version 2 of that feature; `display.c` does.
 
+### Touch input and keyring prompts (userspace update)
+
+Onboard discovery checks the registered service's process before probing other
+connections. The native app host limits accessibility waits, centers transient
+dialogs above the keyboard, and launches Gallery at 2x rather than 3x to keep
+its toolbar actions visible. Other apps keep the session scale.
+GNOME Web 46 reports its page fields in logical, window-relative coordinates.
+The host converts taps and keyboard bounds to those units, leaves room for
+the navigation bar, and ignores a container focus event while the WebKit
+entry is still focused. This lets a second tap reopen a dismissed keyboard.
+
+Install `gir1.2-gcr-3` (including `gir1.2-gck-1`) with the native session.
+The local `org.gnome.keyring.SystemPrompter` service uses GNOME's GCR dialog
+and adds touch keys inside it. The dialog retains its input grab: use **Cancel**
+to return to the app, not Home or the external keyboard. Passwords stay in
+GCR's masked entries. Remus loads the identity outside the GTK event loop
+and offers a retry after cancellation rather than treating a locked keyring
+as an empty one. The native client now uses messages, calls, contacts and
+social tabs, with connection controls and experimental limitations in Settings.
+
+Faults reported on the phone with v44, and the v45 changes for them:
+
+- Home was blank after leaving Messages while it was still opening. The app
+  host had stalled with its window above Home. The shell now hides that window
+  itself, and the host shows it only once an app window exists.
+- The keyring prompt opened behind the fullscreen shell and held all input, so
+  the system looked frozen. The prompt is now attached to the shell window.
+- Keyboard letter pop-ups were too large and text was hard to edit. Pop-ups are
+  off, keys are larger, and an editing row replaces word suggestions.
+- Text in web pages was small. GNOME Web now defaults to 125% zoom and a
+  16-pixel minimum font size.
+
+Local testing also found lost typing in lower web page fields. A page selects
+its field on press, but the host returned X11 focus to the app on release. When
+the keyboard opened between the two, it covered the pressed point and the host
+ignored the release. The host now takes focus back from the shell as soon as an
+app reports an editable field, and never from another window such as the
+keyring prompt.
+
+v45 first ran on the phone on 2026-12-27. The owner reported that Home started
+normally, but found four faults. They were reproduced on the phone over SSH by
+sending touches through its touchscreen device, and fixed:
+
+- **The browser and keyboard froze after some typing.** Onboard 1.4.1 names each
+  touch by the text of a Python object, which changes between press and release.
+  It then never sees the release, and ignores Hide. It also took fast typing for
+  a window gesture and dropped letters. `os/keyboard/onboard-launcher.py`
+  corrects both before it starts Onboard.
+- **A field did not reopen the keyboard after Hide or Home.** The touchscreen
+  sends no raw button events, so the host never saw taps on a field that already
+  had focus. It now also follows raw touches, and ignores those that travel like
+  a scroll. It keeps a browser's field across Home, because lookups by point
+  miss fields inside a page.
+- **The keyring prompt could not be typed in.** Its keys followed one finger at a
+  time, so 10 overlapping taps entered one letter. The normal keyboard also
+  stayed visible, although the prompt blocks it. Each key now acts when a finger
+  lands. The prompt fills the screen, with its keys at the bottom, and puts the
+  normal keyboard underneath until it closes.
+- **Apps needed a small scroll first.** "Settings & all apps" opened its list
+  below the edge of the screen. The list now scrolls into view.
+
+Messages did not open for the owner. The likely cause is that the app host
+looked once for the shell window and gave up; it now repeats the search. This
+failure was seen on a PC, not on the phone.
+
+With the fixes, the phone received all 160 letters typed by simulated touches,
+80 of them overlapping. The owner then tested the phone by hand and confirmed
+that typing, the app list, Messages and the keyring prompt all work.
+
+These are userspace-only changes. A phone-sized X11 test is not a physical
+touchscreen test. Preserve the persistent boot request and existing keyrings
+when updating an installed system.
+
 Not confirmed on the phone yet:
 
 - An app no longer appears at its own size for a moment before it fills the
@@ -3564,9 +3637,14 @@ multiple instances cannot control the wrong keyboard. This requires
 `--xid` is not used because Makepad supplies no XEmbed socket. Onboard never
 takes focus and types into the focused shell field or contained client via
 XTest. `input-event-source='GTK'` avoids Onboard 1.4.1's first-tap XInput crash.
-The private keyfile also sets `org.gnome.desktop.interface toolkit-accessibility=true`;
-without it, enabled word suggestions make Onboard prompt to enable GNOME
-accessibility at startup, covering the shell.
+Word suggestions, automatic capitals and key pop-ups are off. An editing row
+(Start, Left, Right, End, Select, Del) takes the place of the suggestion bar.
+Its layout is `os/keyboard/Editing.xml` and `Editing.svg`, built into the shell
+and written to the private profile as `word_suggestions.xml`, the name the
+Phone layout includes. Select holds Shift for the next key.
+The private keyfile also keeps `org.gnome.desktop.interface toolkit-accessibility=true`.
+It was added because Onboard, with word suggestions on, otherwise prompts to
+enable GNOME accessibility at startup, covering the shell.
 Under ARM64 emulation startup can take about 100 seconds (300-second timeout).
 Until Onboard is ready, no keyboard panel is shown.
 

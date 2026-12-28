@@ -27,6 +27,9 @@ ln -sf /dev/null "$ROOT/etc/udev/rules.d/80-net-setup-link.rules"
 install -D -m 0755 "$SCRIPT_DIR/native-session.sh" "$LIBRARY/native-session.sh"
 install -D -m 0755 "$SCRIPT_DIR/native-xserver.sh" "$LIBRARY/native-xserver.sh"
 install -D -m 0755 "$SCRIPT_DIR/native-hardware.sh" "$LIBRARY/native-hardware.sh"
+install -D -m 0644 "$SCRIPT_DIR/native-keyring-prompt.py" "$LIBRARY/native-keyring-prompt.py"
+install -D -m 0644 "$SCRIPT_DIR/org.gnome.keyring.SystemPrompter.service" \
+    "$ROOT/usr/local/share/dbus-1/services/org.gnome.keyring.SystemPrompter.service"
 install -D -m 0755 "$SCRIPT_DIR/native-self-test.py" "$LIBRARY/native-self-test.py"
 if [ -n "${QBOOTCTL:-}" ]; then
     install -D -m 0755 "$QBOOTCTL" "$ROOT/usr/local/sbin/qbootctl"

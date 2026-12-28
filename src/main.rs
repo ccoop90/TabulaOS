@@ -1002,7 +1002,7 @@ script_mod! {
 
                     keyboard_panel := View{
                         width: Fill
-                        height: 248
+                        height: 276
                         flow: Down
                         padding: Inset{left: 4 right: 4 top: 6 bottom: 4}
                         spacing: 2
@@ -1027,6 +1027,13 @@ script_mod! {
     }
 }
 
+struct AppsReveal {
+    frame: NextFrame,
+    target: f64,
+    closed_height: f64,
+    attempts: u8,
+}
+
 #[derive(Script, ScriptHook)]
 pub struct App {
     #[live]
@@ -1044,6 +1051,8 @@ pub struct App {
     keyboard: InputState,
     #[rust]
     keyboard_tick: Option<Timer>,
+    #[rust]
+    apps_reveal: Option<AppsReveal>,
     #[rust]
     keyboard_pointer: bool,
     #[rust]
@@ -1203,6 +1212,7 @@ impl App {
         self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, false);
         self.ui.widget(cx, ids!(home_slates)).set_visible(cx, true);
         self.ui.button(cx, ids!(slate_all_apps)).set_text(cx, "SETTINGS & ALL APPS  →");
+        self.apps_reveal = None;
         self.current_screen = AppScreen::Home;
         self.restore_shell_content(cx);
         self.ui.widget(cx, ids!(header)).set_visible(cx, true);
@@ -1223,6 +1233,36 @@ impl App {
             .set_scroll_pos(cx, Vec2d::default());
         self.ui.label(cx, ids!(navigation_title)).set_text(cx, "Home");
         self.ui.redraw(cx);
+    }
+
+    /// The app list opens below the edge of the screen. Once it has been laid out,
+    /// scroll its heading to the top so its tiles can be tapped straight away.
+    fn start_apps_reveal(&mut self, cx: &mut Cx) -> Option<AppsReveal> {
+        let scroll = self.ui.view(cx, ids!(apps_scroll));
+        let extent = scroll.scroll_extent()?;
+        let heading = self.ui.widget(cx, ids!(slate_all_apps)).area().rect(cx);
+        Some(AppsReveal {
+            frame: cx.new_next_frame(),
+            target: extent.pos.y + heading.pos.y - scroll.area().rect(cx).pos.y,
+            closed_height: extent.total.y,
+            attempts: 0,
+        })
+    }
+
+    fn continue_apps_reveal(&mut self, cx: &mut Cx, event: &Event) {
+        let Some(mut reveal) = self.apps_reveal.take_if(|reveal| {
+            reveal.frame.is_event(event).is_some()
+        }) else {
+            return;
+        };
+        let scroll = self.ui.view(cx, ids!(apps_scroll));
+        if scroll.scroll_extent().is_some_and(|extent| extent.total.y > reveal.closed_height) {
+            scroll.set_scroll_pos(cx, dvec2(0.0, reveal.target));
+        } else if reveal.attempts < 30 {
+            reveal.attempts += 1;
+            reveal.frame = cx.new_next_frame();
+            self.apps_reveal = Some(reveal);
+        }
     }
 
     /// Contained apps hide the scrolling shell; every non-app screen must undo that.
@@ -1287,7 +1327,10 @@ impl App {
     fn navigate_home(&mut self, cx: &mut Cx) {
         if self.current_screen == AppScreen::NativeReader {
             match self.native_apps.set_backgrounded(true) {
-                Ok(()) => self.show_home(cx),
+                Ok(()) => {
+                    self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
+                    self.show_home(cx);
+                }
                 Err(error) => {
                     log!("mobile-os-shell: {error}");
                     self.ui.label(cx, ids!(native_app_status)).set_text(cx, &error);
@@ -1386,7 +1429,7 @@ impl App {
             self.ui.label(cx, ids!(native_app_title)).set_text(cx, name);
             self.ui.label(cx, ids!(native_app_status)).set_text(
                 cx,
-                &format!("Opening {name}…"),
+                &format!("Opening {name}… Tap Home to leave it loading."),
             );
             Ok(format!("Opening {name}…"))
         }
@@ -2424,6 +2467,7 @@ impl MatchEvent for App {
             self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, expanded);
             self.ui.button(cx, ids!(slate_all_apps)).set_text(cx,
                 if expanded { "HIDE ALL APPS  ↑" } else { "SETTINGS & ALL APPS  →" });
+            self.apps_reveal = if expanded { self.start_apps_reveal(cx) } else { None };
         }
         if self.ui.button(cx, ids!(slate_remus)).clicked(actions) {
             self.activate_utility(cx, "Remus", "remus");
@@ -2558,6 +2602,7 @@ impl AppMain for App {
                 return;
             }
         }
+        self.continue_apps_reveal(cx, event);
         if self.route_keyboard_pointer(cx, event) {
             return;
         }

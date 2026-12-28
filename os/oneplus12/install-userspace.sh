@@ -84,6 +84,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
     util-linux
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
     python3-gi python3-dbus python3-qrcode libglib2.0-bin gir1.2-gtk-3.0 gir1.2-atspi-2.0 gir1.2-gstreamer-1.0 \
+    gir1.2-gcr-3 \
     gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
     gstreamer1.0-plugins-bad at-spi2-core dbus-x11 polkitd \
     wmctrl xdotool x11-utils onboard onboard-data mousepad evince ristretto vlc xarchiver libreoffice libreoffice-gtk3 \

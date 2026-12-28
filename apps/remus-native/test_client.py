@@ -106,6 +106,7 @@ class DirectMessagingTest(unittest.TestCase):
         self.second = client.RemusWindow(FakeStore("09" + "00" * 31), str(TRANSPORT))
         self.first.show_all()
         self.second.show_all()
+        self.wait_for(lambda: self.first.identity.get_text() and self.second.identity.get_text())
 
     def tearDown(self):
         self.first.destroy()
@@ -251,6 +252,10 @@ class DirectMessagingTest(unittest.TestCase):
         self.first.show_identity_qr(None)
 
     def test_phone_sized_window(self):
+        key = self.second.identity.get_text()
+        self.first.store.save_contact("W" * 80, key)
+        self.first.refresh_contacts(key)
+        self.pump()
         self.assertLessEqual(self.first.get_preferred_width()[0], 360)
         self.assertLessEqual(self.first.get_preferred_height()[0], 640)
         self.assertEqual(self.first.view_stack.get_visible_child_name(), "contacts")
@@ -263,10 +268,26 @@ class DirectMessagingTest(unittest.TestCase):
         self.first.settings_button.clicked()
         self.assertEqual(self.first.view_stack.get_visible_child_name(), "settings")
 
+    def test_cancelled_keyring_can_be_retried_without_offering_a_new_identity(self):
+        store = FakeStore("03" + "00" * 31)
+        with patch.object(store, "load", side_effect=OSError("Keyring locked")):
+            window = client.RemusWindow(store, str(TRANSPORT))
+            self.addCleanup(window.destroy)
+            window.show_all()
+            self.wait_for(lambda: window.retry_button.get_visible())
+            self.assertFalse(window.create_button.get_visible())
+            self.assertFalse(window.save_button.get_sensitive())
+            self.assertIn("Keyring locked", window.status.get_text())
+        window.retry_button.clicked()
+        self.wait_for(lambda: window.identity.get_text())
+        self.assertEqual(window.identity.get_text(), self.first.identity.get_text())
+        self.assertFalse(window.retry_button.get_visible())
+
     def test_post_offline_fans_out_on_separate_connections(self):
         third = client.RemusWindow(FakeStore("11" + "00" * 31), str(TRANSPORT))
         third.show_all()
         try:
+            self.wait_for(lambda: third.identity.get_text())
             self.assertFalse(self.first.post_button.get_sensitive())
             author = self.first.identity.get_text()
             second = self.second.identity.get_text()

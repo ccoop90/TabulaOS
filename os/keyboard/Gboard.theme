@@ -8,7 +8,7 @@ Flat, rounded, shadowless keys in the style of the Gboard dark theme.
     <background_gradient>0.0</background_gradient>
     <key_style>flat</key_style>
     <roundrect_radius>45.0</roundrect_radius>
-    <key_size>88.0</key_size>
+    <key_size>95.0</key_size>
     <key_stroke_width>0.0</key_stroke_width>
     <key_fill_gradient>0.0</key_fill_gradient>
     <key_stroke_gradient>0.0</key_stroke_gradient>

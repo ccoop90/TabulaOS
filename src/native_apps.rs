@@ -223,8 +223,38 @@ impl NativeApps {
     }
 
     pub fn set_backgrounded(&mut self, hidden: bool) -> Result<(), String> {
-        self.active_session().ok_or("No app is available to background.")?
-            .set_backgrounded(hidden)
+        let session = self.active_session().ok_or("No app is available to background.")?;
+        session.set_backgrounded(hidden)?;
+        #[cfg(target_os = "linux")]
+        if let Some(path) = session.geometry.as_ref().filter(|_| hidden) {
+            // The host may be blocked in accessibility or client startup. Hide
+            // its X11 container independently, without closing unsaved windows.
+            let hidden = path.with_extension("hidden");
+            let stem = path.file_stem().ok_or("Missing app surface name.")?;
+            let name = format!("^{}$", stem.to_string_lossy());
+            if let Err(error) = std::thread::Builder::new()
+                .name("native-app-hide".into())
+                .spawn(move || {
+                    if !hidden.is_file() {
+                        return;
+                    }
+                    match Command::new("xdotool")
+                        .args(["search", "--onlyvisible", "--name", &name, "windowunmap"])
+                        .output()
+                    {
+                        // No match if the host already hid the window or hasn't opened it yet.
+                        Ok(output) if output.status.success()
+                            || (output.status.code() == Some(1) && output.stderr.is_empty()) => {}
+                        Ok(output) => eprintln!("mobile-os-shell: cannot hide {name} ({}): {}",
+                            output.status, String::from_utf8_lossy(&output.stderr)),
+                        Err(error) => eprintln!("mobile-os-shell: cannot hide {name}: {error}"),
+                    }
+                })
+            {
+                eprintln!("mobile-os-shell: cannot start app hide task: {error}");
+            }
+        }
+        Ok(())
     }
 
     pub fn activity(&mut self) -> Result<Option<(String, String)>, String> {
