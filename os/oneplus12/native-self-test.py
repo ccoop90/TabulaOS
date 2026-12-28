@@ -55,6 +55,8 @@ GNOME_SETTINGS = (720, 514)
 APPS = ["calls", "messages", "browser", "camera", "email", "photos", "maps", "music",
         "calendar", "clock", "weather", "files", "contacts", "notes", "calculator",
         "settings"]
+# Pages of the shell itself.
+BUILT_IN = {"music"}
 
 
 def report(message):
@@ -189,6 +191,15 @@ def open_all_apps(finger):
     return drawn - tapped
 
 
+def open_built_in(finger, app, tap):
+    """Taps an app that is a page of the shell, so there is no window to wait for."""
+    start = time.monotonic()
+    finger.tap(*tap)
+    picture, changed = settle(60)
+    save(app, picture)
+    report(f"{app}: built in, finished drawing after {changed - start:.1f} s")
+
+
 def open_app(finger, app, tap):
     """Taps something that should open an app, and reports what happened."""
     start = time.monotonic()
@@ -299,7 +310,10 @@ def run():
             finger.tap(*tile)
             save("tabula-settings", settle(30)[0])
             tile = GNOME_SETTINGS
-        open_app(finger, app, tile)
+        if app in BUILT_IN:
+            open_built_in(finger, app, tile)
+        else:
+            open_app(finger, app, tile)
         go_home(finger)
     save("home-after")
     check_network()

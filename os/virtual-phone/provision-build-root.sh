@@ -77,7 +77,7 @@ run apt-get install -y \
     xdg-desktop-portal xdg-desktop-portal-gtk
 # Native application clients launched by Home.
 run apt-get install -y \
-    thunar lollypop gnome-maps gnote gnome-calculator gthumb \
+    thunar gnome-maps gnote gnome-calculator gthumb \
     gnome-calls chatty cheese geary epiphany-browser gnome-contacts \
     gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
 # Build tools and development libraries; these also serve as the

@@ -116,7 +116,7 @@ chroot "$ROOTFS_DIR" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
     wmctrl xdotool x11-utils onboard onboard-data mousepad evince ristretto vlc xarchiver libreoffice libreoffice-gtk3 \
     geary epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
     xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk \
-    thunar lollypop gnome-maps gnote gnome-calculator gthumb \
+    thunar gnome-maps gnote gnome-calculator gthumb \
     gnome-calls chatty cheese \
     evolution-data-server libfolks-eds26 gnome-contacts \
     libnss3 libnspr4 libgbm1 libx11-6 libxi6 libxcursor1 libwayland-client0 libwayland-egl1 \

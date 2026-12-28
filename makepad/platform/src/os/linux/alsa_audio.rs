@@ -487,6 +487,16 @@ impl AlsaAudioAccess {
     }
 }
 
+/// A device that is no longer used must be closed, or it stays taken (or, through a
+/// sound server, playing silence) for as long as the app runs.
+impl Drop for AlsaAudioDevice {
+    fn drop(&mut self) {
+        unsafe {
+            snd_pcm_close(self.device_handle);
+        }
+    }
+}
+
 impl AlsaAudioDevice {
     fn new(
         device_name: &str,

@@ -18,6 +18,8 @@ mod clock;
 mod settings;
 use settings::HardwareSettings;
 mod storage;
+mod zephyr;
+use zephyr::Zephyr;
 use makepad_widgets::makepad_platform::{
     event::TouchState, HttpMethod, HttpRequest, NetworkResponse,
 };
@@ -34,7 +36,7 @@ const HOME_APPS: [(&str, &str, &str); 16] = [
     ("email", "Email", "EMAIL"),
     ("photos", "Photos", "PHOTOS"),
     ("maps", "Maps", "MAPS"),
-    ("music", "Music", "MUSIC"),
+    ("music", "Zephyr", "ZEPHYR"),
     ("calendar", "Calendar", "CALENDAR"),
     ("clock", "Clock", "CLOCK"),
     ("weather", "Weather", "WEATHER"),
@@ -128,6 +130,9 @@ script_mod! {
     let SlateIndigo = #x243b55
     let SlatePassive = #x15171c
     let SlatePassiveLine = #x262a33
+    // Remus's palette; its background, ink and lines are already the shell's.
+    let RemusPanel = #x17191e
+    let RemusSecondary = #xa3a8b3
 
     let CalendarDay = View{
         width: Fill
@@ -378,6 +383,118 @@ script_mod! {
     }
 
 
+
+    let ZephyrTab = Button{
+        grab_key_focus: false
+        reset_hover_on_click: true
+        width: Fill
+        height: 48
+        margin: 0
+        padding: 0
+        align: Align{x: 0.5 y: 0.5}
+        draw_text +: {
+            color: ShellText
+            color_hover: ShellText
+            color_down: ShellText
+            color_focus: ShellText
+            text_style: theme.font_bold{font_size: 11}
+        }
+        draw_bg +: {
+            chosen: uniform(0.0)
+            surface: uniform(ShellBg)
+            pressed: uniform(ShellHover)
+            line: uniform(ShellLine)
+            accent: uniform(SlateAmber)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                sdf.fill(mix(self.surface, self.pressed, self.down))
+                sdf.rect(0.0, self.rect_size.y - 2.0, self.rect_size.x, 2.0)
+                sdf.fill(mix(self.line, self.accent, self.chosen))
+                return sdf.result
+            }
+        }
+    }
+
+    // Not a button: one would keep the list from scrolling under a finger.
+    let ZephyrRow = View{
+        width: Fill height: 64 flow: Overlay
+        surface := View{
+            width: Fill height: Fill
+            show_bg: true
+            draw_bg +: {
+                current: uniform(0.0)
+                surface: uniform(ShellBg)
+                accent: uniform(SlateAmber)
+                line: uniform(SlatePassiveLine)
+                pixel: fn() {
+                    if self.current > 0.5 && self.pos.x * self.rect_size.x < 3.0 {
+                        return self.accent
+                    }
+                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                    sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                    sdf.fill(self.surface)
+                    sdf.rect(0.0, self.rect_size.y - 1.0, self.rect_size.x, 1.0)
+                    sdf.fill(self.line)
+                    return sdf.result
+                }
+            }
+        }
+        View{
+            width: Fill height: Fill flow: Right spacing: 12
+            padding: Inset{left: 12 right: 12} align: Align{y: 0.5}
+            View{
+                width: Fill height: Fit flow: Down spacing: 0
+                row_title := Label{
+                    width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 13}}
+                }
+                row_detail := Label{
+                    width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                }
+            }
+            row_side := Label{
+                width: Fit height: Fit
+                draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+            }
+        }
+    }
+
+    let ZephyrControl = Button{
+        grab_key_focus: false
+        reset_hover_on_click: true
+        width: Fill height: 56 margin: 0 padding: 0 text: ""
+        align: Align{x: 0.5 y: 0.5}
+        draw_text +: {
+            color: ShellText
+            color_hover: ShellText
+            color_down: ShellText
+            color_focus: ShellText
+            text_style: theme.font_bold{font_size: 9}
+        }
+        draw_bg +: {
+            surface: uniform(RemusPanel)
+            pressed: uniform(ShellHover)
+            ink: uniform(ShellText)
+            pixel: fn() {
+                return mix(self.surface, self.pressed, self.down)
+            }
+        }
+    }
+
+    mod.widgets.ZephyrListBase = #(zephyr::list::ZephyrList::register_widget(vm))
+    mod.widgets.ZephyrList = set_type_default() do mod.widgets.ZephyrListBase{
+        width: Fill
+        height: Fill
+        rows := PortalList{
+            width: Fill
+            height: Fill
+            PlainRow := ZephyrRow{}
+            CurrentRow := ZephyrRow{surface +: {draw_bg +: {current: uniform(1.0) surface: uniform(RemusPanel)}}}
+            PressedRow := ZephyrRow{surface +: {draw_bg +: {surface: uniform(ShellHover)}}}
+        }
+    }
 
     startup() do #(App::script_component(vm)){
         ui: Root{
@@ -730,6 +847,178 @@ script_mod! {
 
                         }
 
+                        zephyr_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 8
+                            View{
+                                width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                Label{
+                                    width: Fill height: Fit
+                                    text: "TABULA ZEPHYR"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                }
+                                zephyr_summary := Label{
+                                    width: Fit height: Fit text: ""
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+                                }
+                            }
+                            View{
+                                width: Fill height: 48 flow: Right
+                                zephyr_tab_tracks := ZephyrTab{text: "TRACKS"}
+                                zephyr_tab_albums := ZephyrTab{text: "ALBUMS"}
+                                zephyr_tab_artists := ZephyrTab{text: "ARTISTS"}
+                            }
+                            zephyr_group_back := ZephyrTab{
+                                visible: false
+                                align: Align{x: 0.0 y: 0.5}
+                                padding: Inset{left: 12 right: 12}
+                                draw_text +: {text_style: theme.font_bold{font_size: 13}}
+                            }
+                            zephyr_list := mod.widgets.ZephyrList{}
+                            zephyr_empty := View{
+                                visible: false
+                                width: Fill height: Fill padding: 12
+                                zephyr_empty_text := Label{
+                                    width: Fill height: Fit
+                                    text: "Looking for music…"
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            zephyr_now := RoundedView{
+                                visible: false
+                                width: Fill height: Fit flow: Down spacing: 4
+                                padding: Inset{left: 14 right: 14 top: 14 bottom: 6}
+                                draw_bg +: {
+                                    color: RemusPanel
+                                    border_radius: 0
+                                    border_size: 1
+                                    border_color: ShellLine
+                                }
+                                zephyr_now_title := Label{
+                                    width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 15}}
+                                }
+                                zephyr_now_artist := Label{
+                                    width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 12}}
+                                }
+                                zephyr_message := Label{
+                                    visible: false
+                                    width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
+                                    draw_text +: {color: SlateAmber text_style: theme.font_regular{font_size: 11}}
+                                }
+                                zephyr_progress := View{
+                                    width: Fill height: 40
+                                    show_bg: true
+                                    draw_bg +: {
+                                        progress: uniform(0.0)
+                                        surface: uniform(RemusPanel)
+                                        track: uniform(ShellLine)
+                                        ink: uniform(SlateAmber)
+                                        pixel: fn() {
+                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                            sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                                            sdf.fill(self.surface)
+                                            let middle = self.rect_size.y * 0.5
+                                            sdf.rect(0.0, middle - 1.0, self.rect_size.x, 2.0)
+                                            sdf.fill(self.track)
+                                            sdf.rect(0.0, middle - 1.0, self.rect_size.x * self.progress, 2.0)
+                                            sdf.fill(self.ink)
+                                            sdf.rect((self.rect_size.x - 10.0) * self.progress, middle - 5.0, 10.0, 10.0)
+                                            sdf.fill(self.ink)
+                                            return sdf.result
+                                        }
+                                    }
+                                }
+                                View{
+                                    width: Fill height: Fit flow: Right
+                                    zephyr_elapsed := Label{
+                                        width: Fit height: Fit text: "0:00"
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                    }
+                                    View{width: Fill height: 1}
+                                    zephyr_length := Label{
+                                        width: Fit height: Fit text: ""
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                    }
+                                }
+                                View{
+                                    width: Fill height: 56 flow: Right
+                                    zephyr_shuffle := ZephyrControl{text: "SHUFFLE\nOFF"}
+                                    zephyr_previous := ZephyrControl{
+                                        draw_bg +: {
+                                            pixel: fn() {
+                                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                                                sdf.fill(mix(self.surface, self.pressed, self.down))
+                                                let x = self.rect_size.x * 0.5
+                                                let y = self.rect_size.y * 0.5
+                                                sdf.move_to(x + 8.0, y + 9.0)
+                                                sdf.line_to(x - 6.0, y)
+                                                sdf.line_to(x + 8.0, y - 9.0)
+                                                sdf.close_path()
+                                                sdf.fill(self.ink)
+                                                sdf.rect(x - 9.0, y - 9.0, 3.0, 18.0)
+                                                sdf.fill(self.ink)
+                                                return sdf.result
+                                            }
+                                        }
+                                    }
+                                    zephyr_play := ZephyrControl{
+                                        draw_bg +: {
+                                            playing: uniform(0.0)
+                                            surface: uniform(SlateAmber)
+                                            pressed: uniform(ShellHover)
+                                            ink: uniform(ShellBg)
+                                            pixel: fn() {
+                                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                                                sdf.fill(mix(self.surface, self.pressed, self.down))
+                                                let x = self.rect_size.x * 0.5
+                                                let y = self.rect_size.y * 0.5
+                                                if self.playing > 0.5 {
+                                                    sdf.rect(x - 10.0, y - 13.0, 7.0, 26.0)
+                                                    sdf.fill(self.ink)
+                                                    sdf.rect(x + 3.0, y - 13.0, 7.0, 26.0)
+                                                    sdf.fill(self.ink)
+                                                } else {
+                                                    sdf.move_to(x - 9.0, y - 13.0)
+                                                    sdf.line_to(x + 12.0, y)
+                                                    sdf.line_to(x - 9.0, y + 13.0)
+                                                    sdf.close_path()
+                                                    sdf.fill(self.ink)
+                                                }
+                                                return sdf.result
+                                            }
+                                        }
+                                    }
+                                    zephyr_next := ZephyrControl{
+                                        draw_bg +: {
+                                            pixel: fn() {
+                                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                                                sdf.fill(mix(self.surface, self.pressed, self.down))
+                                                let x = self.rect_size.x * 0.5
+                                                let y = self.rect_size.y * 0.5
+                                                sdf.move_to(x - 8.0, y - 9.0)
+                                                sdf.line_to(x + 6.0, y)
+                                                sdf.line_to(x - 8.0, y + 9.0)
+                                                sdf.close_path()
+                                                sdf.fill(self.ink)
+                                                sdf.rect(x + 6.0, y - 9.0, 3.0, 18.0)
+                                                sdf.fill(self.ink)
+                                                return sdf.result
+                                            }
+                                        }
+                                    }
+                                    zephyr_repeat := ZephyrControl{text: "REPEAT\nOFF"}
+                                }
+                            }
+                        }
+
                         calendar_panel := RoundedView{
                             width: Fill
                             height: 112
@@ -850,7 +1139,7 @@ script_mod! {
                                         draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
                                     }
                                     slate_audio := SlateTile{
-                                        text: "AUDIO"
+                                        text: "ZEPHYR\nMusic"
                                         draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
                                     }
                                 }
@@ -944,7 +1233,7 @@ script_mod! {
                             }
                             View{width: Fill height: 68 flow: Right spacing: 12
                                 maps_button := UtilityTile{text: "MAPS"}
-                                music_button := UtilityTile{text: "MUSIC"}
+                                music_button := UtilityTile{text: "ZEPHYR"}
                                 calendar_button := UtilityTile{text: "CALENDAR"}
                             }
                             View{width: Fill height: 68 flow: Right spacing: 12
@@ -1086,6 +1375,8 @@ pub struct App {
     #[rust]
     native_apps: NativeApps,
     #[rust]
+    zephyr: Zephyr,
+    #[rust]
     hardware_settings: HardwareSettings,
     #[rust]
     hardware_refresh_requested: bool,
@@ -1110,6 +1401,7 @@ enum AppScreen {
     Calendar,
     Clock,
     Weather,
+    Zephyr,
     NativeReader,
 }
 
@@ -1224,6 +1516,8 @@ impl App {
         self.ui
             .widget(cx, ids!(app_workspace))
             .set_visible(cx, false);
+        self.ui.widget(cx, ids!(zephyr_panel)).set_visible(cx, false);
+        self.refresh_zephyr_slate(cx);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: true});
         scroll.set_scroll_pos(cx, dvec2(0.0, 0.0));
@@ -1288,9 +1582,13 @@ impl App {
         self.ui.widget(cx, ids!(apps_scroll)).set_visible(cx, false);
         self.ui
             .widget(cx, ids!(app_workspace))
-            .set_visible(cx, true);
+            .set_visible(cx, screen != AppScreen::Zephyr);
+        self.ui
+            .widget(cx, ids!(zephyr_panel))
+            .set_visible(cx, screen == AppScreen::Zephyr);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
-        script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: false});
+        let fixed = screen == AppScreen::Zephyr; // it has a list that scrolls by itself
+        script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: #(fixed)});
         self.refresh_navigation_clock(cx);
         for (id, visible) in [
             (ids!(calendar_app_panel), screen == AppScreen::Calendar),
@@ -1314,7 +1612,31 @@ impl App {
         }
     }
 
+    fn open_zephyr(&mut self, cx: &mut Cx) {
+        if let Err(error) = self.record_app_usage("music") {
+            log!("mobile-os-shell: {error}");
+        }
+        self.show_workspace(cx, AppScreen::Zephyr);
+        self.zephyr.open(cx, &self.ui);
+        self.ui.redraw(cx);
+    }
+
+    fn refresh_zephyr_slate(&mut self, cx: &mut Cx) {
+        let text = self.zephyr.slate();
+        self.ui.button(cx, ids!(slate_audio)).set_text(cx, &text);
+    }
+
+    fn poll_zephyr(&mut self, cx: &mut Cx) {
+        let open = self.current_screen == AppScreen::Zephyr;
+        if self.zephyr.poll(cx, &self.ui, self.store.as_ref(), open) {
+            self.refresh_zephyr_slate(cx);
+        }
+    }
+
     fn navigate_back(&mut self, cx: &mut Cx) {
+        if self.current_screen == AppScreen::Zephyr && self.zephyr.back(cx, &self.ui) {
+            return;
+        }
         if self.current_screen == AppScreen::NativeReader {
             self.close_native_app(cx);
         } else if self.current_screen != AppScreen::Home
@@ -2064,6 +2386,10 @@ impl App {
             self.open_power_settings(cx);
             return;
         }
+        if app_id == "music" {
+            self.open_zephyr(cx);
+            return;
+        }
         let status = match self.open_client_app(cx, app_id, AppScreen::Home) {
             Ok(status) => status,
             Err(error) => {
@@ -2264,6 +2590,7 @@ impl MatchEvent for App {
                 if let Err(error) = self.onboard.start(&root.join("keyboard").join("onboard")) {
                     log!("mobile-os-shell: keyboard: {error}");
                 }
+                self.zephyr.load_settings(&store);
                 self.store = Some(store);
                 self.weather_zip = match self.store.as_ref().map(|s| s.read_state("weather-zip")) {
                     Some(Ok(Some(value))) if valid_zip(value.trim()) => value.trim().to_string(),
@@ -2294,7 +2621,14 @@ impl MatchEvent for App {
         self.clock_tick = Some(cx.start_interval(1.0));
     }
 
+    fn handle_audio_devices(&mut self, cx: &mut Cx, devices: &AudioDevicesEvent) {
+        self.zephyr.audio_devices(cx, devices);
+    }
+
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self.zephyr.handle_actions(cx, &self.ui, actions, self.store.as_ref()) {
+            self.refresh_zephyr_slate(cx);
+        }
         if self.ui.button(cx, ids!(battery_percentage_toggle)).clicked(actions) {
             let show = !self.show_battery_percentage;
             let result = self.store.as_ref()
@@ -2476,7 +2810,7 @@ impl MatchEvent for App {
             (ids!(slate_messages), "Messages", "messages"),
             (ids!(slate_phone), "Phone", "calls"),
             (ids!(slate_weather), "Weather", "weather"),
-            (ids!(slate_audio), "Audio", "music"),
+            (ids!(slate_audio), "Zephyr", "music"),
             (ids!(slate_gallery), "Gallery", "photos"),
         ] {
             if self.ui.button(cx, button).clicked(actions) {
@@ -2624,6 +2958,8 @@ impl AppMain for App {
         }
         let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
         match self.navigation_gestures.handle_event(event, size.x, size.y) {
+            // Dragging along Zephyr's progress line can end up looking like a swipe.
+            Some(_) if self.zephyr.scrubbing() => {}
             Some(navigation::NavigationGesture::Home) => self.navigate_home(cx),
             Some(navigation::NavigationGesture::Back) => self.navigate_back(cx),
             None => {}
@@ -2652,6 +2988,8 @@ impl AppMain for App {
             }
             self.poll_native_apps(cx);
             self.poll_hardware_settings(cx);
+            self.poll_zephyr(cx);
+            self.zephyr.tick(cx, &self.ui, self.current_screen == AppScreen::Zephyr);
             self.weather_ticks += 1;
             if weather_due(self.weather_ticks, self.weather_offline) {
                 self.refresh_weather(cx);
@@ -2664,8 +3002,14 @@ impl AppMain for App {
         if matches!(event, Event::Signal) {
             self.poll_native_apps(cx);
             self.poll_hardware_settings(cx);
+            self.poll_zephyr(cx);
         }
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        if self.current_screen == AppScreen::Zephyr {
+            if self.zephyr.handle_pointer(cx, &self.ui, event, self.store.as_ref()) {
+                self.refresh_zephyr_slate(cx);
+            }
+        }
         self.update_native_surface(cx);
         self.update_onboard(cx);
         if matches!(

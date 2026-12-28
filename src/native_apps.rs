@@ -13,7 +13,6 @@ pub fn client_for_app(app_id: &str) -> Option<(&'static str, &'static str, &'sta
         "email" => Some(("email", "Geary", "geary")),
         "browser" => Some(("browser", "GNOME Web", "epiphany")),
         "files" => Some(("files", "Thunar", "thunar")),
-        "music" => Some(("music", "Lollypop", "lollypop")),
         "maps" => Some(("maps", "GNOME Maps", "gnome-maps")),
         "notes" => Some(("notes", "Gnote", "gnote")),
         "calculator" => Some(("calculator", "GNOME Calculator", "gnome-calculator")),
@@ -415,7 +414,6 @@ mod tests {
         );
         for app in [
             "files",
-            "music",
             "maps",
             "notes",
             "calculator",
@@ -431,7 +429,7 @@ mod tests {
         ] {
             assert!(client_for_app(app).is_some(), "{app} needs a client");
         }
-        for native in ["phone", "connectivity"] {
+        for native in ["phone", "connectivity", "music"] {
             assert_eq!(client_for_app(native), None);
         }
     }

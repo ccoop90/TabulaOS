@@ -151,6 +151,18 @@ pub type pa_source_info_cb_t = ::std::option::Option<
     ),
 >;
 
+pub const PA_SUBSCRIPTION_MASK_SINK: c_uint = 0x0001;
+pub const PA_SUBSCRIPTION_MASK_SOURCE: c_uint = 0x0002;
+pub const PA_SUBSCRIPTION_MASK_SERVER: c_uint = 0x0080;
+pub const PA_SUBSCRIPTION_EVENT_SERVER: c_uint = 0x0007;
+pub const PA_SUBSCRIPTION_EVENT_FACILITY_MASK: c_uint = 0x000F;
+pub const PA_SUBSCRIPTION_EVENT_CHANGE: c_uint = 0x0010;
+pub const PA_SUBSCRIPTION_EVENT_TYPE_MASK: c_uint = 0x0030;
+
+pub type pa_context_success_cb_t = ::std::option::Option<
+    unsafe extern "C" fn(c: *mut pa_context, success: c_int, userdata: *mut c_void),
+>;
+
 pub type pa_context_subscribe_cb_t = ::std::option::Option<
     unsafe extern "C" fn(
         c: *mut pa_context,
@@ -451,6 +463,17 @@ extern "C" {
     pub fn pa_threaded_mainloop_wait(m: *mut pa_threaded_mainloop);
     pub fn pa_threaded_mainloop_stop(m: *mut pa_threaded_mainloop);
     pub fn pa_threaded_mainloop_free(m: *mut pa_threaded_mainloop);
+    pub fn pa_context_set_subscribe_callback(
+        c: *mut pa_context,
+        cb: pa_context_subscribe_cb_t,
+        userdata: *mut c_void,
+    );
+    pub fn pa_context_subscribe(
+        c: *mut pa_context,
+        m: c_uint,
+        cb: pa_context_success_cb_t,
+        userdata: *mut c_void,
+    ) -> *mut pa_operation;
     pub fn pa_context_get_server_info(
         c: *mut pa_context,
         cb: pa_server_info_cb_t,

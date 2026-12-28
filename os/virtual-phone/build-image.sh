@@ -31,7 +31,7 @@ if ! grep -a -q '/usr/local/lib/mobile-os-shell/assets' "$binary"; then
     echo "error: rebuild with MAKEPAD_PACKAGE_DIR=/usr/local/lib/mobile-os-shell/assets cargo build" >&2
     exit 1
 fi
-for app in Xorg xinit openbox dunst xdotool wmctrl onboard paplay nmcli bluetoothctl mmcli blueman-manager thunar lollypop gnome-maps \
+for app in Xorg xinit openbox dunst xdotool wmctrl onboard paplay nmcli bluetoothctl mmcli blueman-manager thunar gnome-maps \
     gnote gnome-calculator gthumb gnome-calls chatty cheese geary epiphany gnome-control-center gnome-calendar gnome-clocks gnome-weather; do
     command -v "$app" >/dev/null || { echo "error: missing app/runtime $app" >&2; exit 1; }
 done

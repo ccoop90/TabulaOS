@@ -43,6 +43,7 @@ included in this source repository.
 ## Source layout
 
 - `src/`: Rust shell, navigation, settings and native-client integration.
+- `src/zephyr/`: Tabula Zephyr, the built-in music player.
 - `crates/remus-core/`: experimental, transport-independent Remus session
   building block.
 - `crates/remus-native/`: Linux TCP transport and backend for authenticated
@@ -86,12 +87,12 @@ requires the installed `tabulaos` PRoot container, Termux:X11 and the runtime
 packages described in the [bring-up notes](docs/oneplus-12-linux-bringup.md).
 It is not a standalone OS installation and does not replace Android.
 The Slate home screen shows the local clock, next local event and weather,
-with shortcuts to communications, audio, gallery and the expandable app list.
+with shortcuts to communications, music, gallery and the expandable app list.
 The Remus tile requests the native Linux `tabula-remus` client. It must be
 installed separately as described below; the shell does not invoke an Android
 app.
-Message counts, call history and media controls are not yet integrated into
-these home shortcuts.
+The Zephyr tile shows the current track. Message counts and call history are not
+yet integrated into these home shortcuts.
 
 For the shell on a supported desktop with Rust and the platform dependencies:
 
@@ -543,7 +544,7 @@ must be installed on the host; missing clients report an error when opened.
 On Ubuntu/Mint, install the Home clients with:
 
 ```sh
-sudo apt-get install thunar lollypop gnome-maps gnote gnome-calculator gthumb \
+sudo apt-get install thunar gnome-maps gnote gnome-calculator gthumb \
   gnome-calls chatty cheese geary epiphany-browser gnome-contacts \
   gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
 ```

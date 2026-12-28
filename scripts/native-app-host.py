@@ -42,7 +42,6 @@ CLIENT_APPS = {
     "email": "Geary",
     "browser": "GNOME Web",
     "files": "Thunar",
-    "music": "Lollypop",
     "maps": "GNOME Maps",
     "notes": "Gnote",
     "calculator": "GNOME Calculator",
@@ -78,8 +77,6 @@ def client_command_for(kind, profile):
         return ["epiphany"]
     if kind == "files":
         return ["thunar", str(Path.home())]
-    if kind == "music":
-        return ["lollypop"]
     if kind == "maps":
         return ["gnome-maps"]
     if kind == "notes":

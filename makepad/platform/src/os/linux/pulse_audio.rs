@@ -792,6 +792,28 @@ impl PulseAudioAccess {
                 }
             }
 
+            // Report devices that come and go, such as headphones.
+            pa_threaded_mainloop_lock(main_loop);
+            pa_context_set_subscribe_callback(
+                context,
+                Some(Self::subscribe_callback),
+                context_state as *mut _,
+            );
+            let subscribed = pa_context_subscribe(
+                context,
+                PA_SUBSCRIPTION_MASK_SINK
+                    | PA_SUBSCRIPTION_MASK_SOURCE
+                    | PA_SUBSCRIPTION_MASK_SERVER,
+                None,
+                std::ptr::null_mut(),
+            );
+            if subscribed.is_null() {
+                crate::error!("PulseAudio: device changes will not be noticed");
+            } else {
+                pa_operation_unref(subscribed);
+            }
+            pa_threaded_mainloop_unlock(main_loop);
+
             Some(Arc::new(Mutex::new(PulseAudioAccess {
                 // ~20ms at 48k. Matching the old 256 (~5ms) underran under soft
                 // decode; PipeWire-pulse is happier with a slightly larger tlength.
@@ -846,10 +868,17 @@ impl PulseAudioAccess {
 
     unsafe extern "C" fn subscribe_callback(
         _c: *mut pa_context,
-        _event_bits: pa_subscription_event_type_t,
+        event_bits: pa_subscription_event_type_t,
         _index: u32,
         state_ptr: *mut c_void,
     ) {
+        // A device also "changes" with its volume and whenever it falls asleep; only the
+        // server's own change, a new default device, matters here.
+        if event_bits & PA_SUBSCRIPTION_EVENT_TYPE_MASK == PA_SUBSCRIPTION_EVENT_CHANGE
+            && event_bits & PA_SUBSCRIPTION_EVENT_FACILITY_MASK != PA_SUBSCRIPTION_EVENT_SERVER
+        {
+            return;
+        }
         let state = &*(state_ptr as *const PulseContextState);
         state.change_signal.set();
         pa_threaded_mainloop_signal(state.main_loop, 0);
