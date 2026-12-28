@@ -44,6 +44,9 @@ included in this source repository.
 
 - `src/`: Rust shell, navigation, settings and native-client integration.
 - `src/zephyr/`: Tabula Zephyr, the built-in music player.
+- `src/courier/`: Tabula Courier, for calls, texts, email and contacts. Its
+  service, `scripts/courier-service.py`, talks to ModemManager, mail servers and
+  the address book.
 - `crates/remus-core/`: experimental, transport-independent Remus session
   building block.
 - `crates/remus-native/`: Linux TCP transport and backend for authenticated
@@ -91,8 +94,9 @@ with shortcuts to communications, music, gallery and the expandable app list.
 The Remus tile requests the native Linux `tabula-remus` client. It must be
 installed separately as described below; the shell does not invoke an Android
 app.
-The Zephyr tile shows the current track. Message counts and call history are not
-yet integrated into these home shortcuts.
+The Zephyr tile shows the current track. The Messages and Phone tiles open Tabula
+Courier and show unread texts and email, missed calls and a call in progress. The
+Contacts tile opens its contacts.
 
 For the shell on a supported desktop with Rust and the platform dependencies:
 
@@ -545,7 +549,8 @@ On Ubuntu/Mint, install the Home clients with:
 
 ```sh
 sudo apt-get install thunar gnome-maps gnote gnome-calculator gthumb \
-  gnome-calls chatty cheese geary epiphany-browser gnome-contacts \
+  callaudiod cheese epiphany-browser evolution-data-server gnome-online-accounts \
+  gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
   gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
 ```
 

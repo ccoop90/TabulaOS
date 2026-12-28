@@ -32,7 +32,7 @@ if ! grep -a -q '/usr/local/lib/mobile-os-shell/assets' "$binary"; then
     exit 1
 fi
 for app in Xorg xinit openbox dunst xdotool wmctrl onboard paplay nmcli bluetoothctl mmcli blueman-manager thunar gnome-maps \
-    gnote gnome-calculator gthumb gnome-calls chatty cheese geary epiphany gnome-control-center gnome-calendar gnome-clocks gnome-weather; do
+    gnote gnome-calculator gthumb cheese epiphany gnome-control-center gnome-calendar gnome-clocks gnome-weather; do
     command -v "$app" >/dev/null || { echo "error: missing app/runtime $app" >&2; exit 1; }
 done
 [[ -x /usr/bin/paplay ]] || { echo "error: /usr/bin/paplay is missing (pulseaudio-utils)" >&2; exit 1; }

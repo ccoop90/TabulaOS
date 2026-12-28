@@ -15,7 +15,7 @@ pub enum Pointer {
 /// One finger, or the mouse that a touchscreen looks like under X11.
 ///
 /// A widget that captures such a mouse keeps the lists around it from scrolling, so
-/// Zephyr's rows and progress line follow the pointer themselves.
+/// Tabula's rows and progress line follow the pointer themselves.
 pub fn pointer(event: &Event) -> Option<Pointer> {
     match event {
         Event::MouseDown(mouse) if mouse.button.is_primary() => Some(Pointer::Down(mouse.abs)),
@@ -40,12 +40,30 @@ pub struct Row {
     pub title: String,
     pub detail: String,
     pub side: String,
-    pub current: bool,
+    pub style: Style,
 }
 
-/// The scrolling list of tracks, albums or artists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Style {
+    #[default]
+    Plain,
+    /// Marked in amber: the track that plays, or something unread.
+    Marked,
+    /// The two sides of a conversation.
+    Received,
+    Sent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Keep,
+    Top,
+    End,
+}
+
+/// A scrolling list whose rows can be tapped, shared by Tabula's own apps.
 #[derive(Script, ScriptHook, Widget)]
-pub struct ZephyrList {
+pub struct SlateList {
     #[deref]
     view: View,
     #[rust]
@@ -59,15 +77,14 @@ pub struct ZephyrList {
     tapped: Option<usize>,
 }
 
-impl ZephyrList {
-    /// `from_top` is for a new page; otherwise the list stays where it was scrolled to.
-    pub fn set_rows(&mut self, cx: &mut Cx, rows: Vec<Row>, from_top: bool) {
-        if from_top {
-            self.view
-                .portal_list(cx, ids!(rows))
-                .set_first_id_and_scroll(0, 0.0);
-        } else if self.rows == rows {
-            return;
+impl SlateList {
+    pub fn set_rows(&mut self, cx: &mut Cx, rows: Vec<Row>, place: Place) {
+        let list = self.view.portal_list(cx, ids!(rows));
+        match place {
+            Place::Top => list.set_first_id_and_scroll(0, 0.0),
+            Place::End => list.set_first_id_and_scroll(rows.len().saturating_sub(1), 0.0),
+            Place::Keep if self.rows == rows => return,
+            Place::Keep => {}
         }
         self.rows = rows;
         self.view.redraw(cx);
@@ -116,7 +133,7 @@ impl ZephyrList {
     }
 }
 
-impl Widget for ZephyrList {
+impl Widget for SlateList {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             let Some(mut list) = item.borrow_mut::<PortalList>() else {
@@ -129,9 +146,13 @@ impl Widget for ZephyrList {
                     continue;
                 };
                 let pressed = self.pressed.is_some_and(|(pressed, _)| pressed == index);
-                let template = if pressed {
-                    id!(PressedRow)
-                } else if row.current { id!(CurrentRow) } else { id!(PlainRow) };
+                let template = match row.style {
+                    Style::Received => id!(ReceivedRow),
+                    Style::Sent => id!(SentRow),
+                    _ if pressed => id!(PressedRow),
+                    Style::Marked => id!(MarkedRow),
+                    Style::Plain => id!(PlainRow),
+                };
                 let item = list.item(cx, index, template);
                 item.label(cx, ids!(row_title)).set_text(cx, &row.title);
                 item.label(cx, ids!(row_detail)).set_text(cx, &row.detail);
@@ -145,7 +166,9 @@ impl Widget for ZephyrList {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
-        if let Some(pointer) = pointer(event) {
+        if !self.view.visible() {
+            self.pressed = None;
+        } else if let Some(pointer) = pointer(event) {
             self.follow(cx, pointer);
         }
     }

@@ -8,6 +8,15 @@ import sys
 from urllib.parse import unquote, urlsplit
 
 MAX_REQUEST_BYTES = 16384
+# Tabula Courier is part of the shell. It fills in what the link says, and the user sends or calls.
+COURIER_KINDS = ("calls", "messages", "email")
+
+
+def courier_socket_path():
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        raise RuntimeError("The local session has no XDG_RUNTIME_DIR.")
+    return Path(runtime) / "tabula-courier.sock"
 
 
 def socket_path():
@@ -68,7 +77,7 @@ def request_for(uri):
 
 
 # D-Bus services whose activation must start inside the active contained surface.
-SERVICE_APPS = {"org.gnome.Contacts": "contacts", "org.gnome.Settings": "online-accounts"}
+SERVICE_APPS = {"org.gnome.Settings": "online-accounts"}
 SERVICE_START_TIMEOUT = 30
 
 
@@ -85,7 +94,8 @@ def send_request(value):
         raise ValueError("The app URI is too long.")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(5)
-        connection.connect(str(socket_path()))
+        courier = value["kind"] in COURIER_KINDS
+        connection.connect(str(courier_socket_path() if courier else socket_path()))
         connection.sendall(request)
         response = bytearray()
         while not response.endswith(b"\n"):
@@ -136,21 +146,6 @@ def main():
         if len(sys.argv) != 2:
             raise ValueError("Expected one app URI.")
         value = request_for(sys.argv[1])
-        if value["kind"] == "calls":
-            import gi
-            gi.require_version("Gtk", "3.0")
-            from gi.repository import Gtk
-            dialog = Gtk.MessageDialog(
-                message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO,
-                text="Place this phone call?",
-            )
-            dialog.format_secondary_text(unquote(urlsplit(value["uri"]).path))
-            dialog.set_default_response(Gtk.ResponseType.NO)
-            confirmed = dialog.run() == Gtk.ResponseType.YES
-            dialog.destroy()
-            if not confirmed:
-                return 0
-            value["confirmed"] = True
         send_request(value)
         return 0
     except (OSError, ValueError, RuntimeError) as error:

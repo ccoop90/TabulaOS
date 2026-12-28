@@ -6,7 +6,10 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 mod connectivity;
+mod courier;
+use courier::{Courier, Tab, Wish};
 mod file_browser;
+mod list;
 mod native_apps;
 mod onboard;
 use onboard::{InputState, Onboard};
@@ -28,12 +31,10 @@ use storage::{DataStore, FileKind};
 
 app_main!(App);
 
-const HOME_APPS: [(&str, &str, &str); 16] = [
-    ("calls", "Phone", "PHONE"),
-    ("messages", "Messages", "MESSAGES"),
+const HOME_APPS: [(&str, &str, &str); 14] = [
+    ("courier", "Courier", "COURIER"),
     ("browser", "Browser", "BROWSER"),
     ("camera", "Camera", "CAMERA"),
-    ("email", "Email", "EMAIL"),
     ("photos", "Photos", "PHOTOS"),
     ("maps", "Maps", "MAPS"),
     ("music", "Zephyr", "ZEPHYR"),
@@ -47,13 +48,11 @@ const HOME_APPS: [(&str, &str, &str); 16] = [
     ("settings", "Settings", "SETTINGS"),
 ];
 
-fn home_app_slots() -> [&'static [LiveId]; 16] {
+fn home_app_slots() -> [&'static [LiveId]; 14] {
     [
-        ids!(phone_button),
-        ids!(messages_button),
+        ids!(courier_button),
         ids!(browser_button),
         ids!(camera_button),
-        ids!(email_button),
         ids!(photos_button),
         ids!(maps_button),
         ids!(music_button),
@@ -384,7 +383,7 @@ script_mod! {
 
 
 
-    let ZephyrTab = Button{
+    let SlateTab = Button{
         grab_key_focus: false
         reset_hover_on_click: true
         width: Fill
@@ -417,7 +416,7 @@ script_mod! {
     }
 
     // Not a button: one would keep the list from scrolling under a finger.
-    let ZephyrRow = View{
+    let SlateRow = View{
         width: Fill height: 64 flow: Overlay
         surface := View{
             width: Fill height: Fill
@@ -461,7 +460,7 @@ script_mod! {
         }
     }
 
-    let ZephyrControl = Button{
+    let SlateControl = Button{
         grab_key_focus: false
         reset_hover_on_click: true
         width: Fill height: 56 margin: 0 padding: 0 text: ""
@@ -483,16 +482,58 @@ script_mod! {
         }
     }
 
-    mod.widgets.ZephyrListBase = #(zephyr::list::ZephyrList::register_widget(vm))
-    mod.widgets.ZephyrList = set_type_default() do mod.widgets.ZephyrListBase{
+    let SlatePrimary = SlateControl{
+        height: 48
+        draw_text +: {
+            color: ShellBg
+            color_hover: ShellBg
+            color_down: ShellText
+            color_focus: ShellBg
+            text_style: theme.font_bold{font_size: 12}
+        }
+        draw_bg +: {
+            surface: uniform(SlateAmber)
+            pressed: uniform(ShellHover)
+        }
+    }
+
+    let SlateBubble = View{
+        width: Fill height: Fit
+        RoundedView{
+            width: Fill height: Fit flow: Down spacing: 4 padding: 12
+            draw_bg +: {color: RemusPanel border_radius: 0 border_size: 1 border_color: ShellLine}
+            row_title := Label{
+                width: Fill height: Fit
+                draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+            }
+            row_detail := Label{
+                width: Fill height: Fit
+                draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+            }
+        }
+    }
+
+    let CourierInput = AppTextInput{
+        draw_text +: {text_style: theme.font_regular{font_size: 13}}
+    }
+
+    let CourierKey = SlateControl{
+        height: Fill
+        draw_text +: {text_style: theme.font_regular{font_size: 22}}
+    }
+
+    mod.widgets.SlateListBase = #(list::SlateList::register_widget(vm))
+    mod.widgets.SlateList = set_type_default() do mod.widgets.SlateListBase{
         width: Fill
         height: Fill
         rows := PortalList{
             width: Fill
             height: Fill
-            PlainRow := ZephyrRow{}
-            CurrentRow := ZephyrRow{surface +: {draw_bg +: {current: uniform(1.0) surface: uniform(RemusPanel)}}}
-            PressedRow := ZephyrRow{surface +: {draw_bg +: {surface: uniform(ShellHover)}}}
+            PlainRow := SlateRow{}
+            MarkedRow := SlateRow{surface +: {draw_bg +: {current: uniform(1.0) surface: uniform(RemusPanel)}}}
+            PressedRow := SlateRow{surface +: {draw_bg +: {surface: uniform(ShellHover)}}}
+            ReceivedRow := SlateBubble{padding: Inset{right: 48 bottom: 8}}
+            SentRow := SlateBubble{padding: Inset{left: 48 bottom: 8}}
         }
     }
 
@@ -847,6 +888,242 @@ script_mod! {
 
                         }
 
+                        courier_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 8
+                            View{
+                                width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                Label{
+                                    width: Fill height: Fit
+                                    text: "TABULA COURIER"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                }
+                                courier_summary := Label{
+                                    width: Fit height: Fit text: ""
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+                                }
+                            }
+                            courier_tabs := View{
+                                width: Fill height: 48 flow: Right
+                                courier_tab_inbox := SlateTab{text: "INBOX"}
+                                courier_tab_calls := SlateTab{text: "CALLS"}
+                                courier_tab_texts := SlateTab{text: "TEXTS"}
+                                courier_tab_email := SlateTab{text: "EMAIL"}
+                                courier_tab_people := SlateTab{text: "CONTACTS"}
+                            }
+                            View{
+                                width: Fill height: Fit flow: Right
+                                courier_back := SlateTab{
+                                    visible: false
+                                    align: Align{x: 0.0 y: 0.5}
+                                    padding: Inset{left: 12 right: 12}
+                                    draw_text +: {text_style: theme.font_bold{font_size: 13}}
+                                }
+                                courier_delete_thread := SlateTab{visible: false width: 80 text: "DELETE"}
+                                courier_edit_person := SlateTab{visible: false width: 64 text: "EDIT"}
+                                courier_call_person := SlateTab{visible: false width: 72 text: "CALL"}
+                            }
+                            courier_search_box := View{
+                                width: Fill height: Fit
+                                courier_search := CourierInput{
+                                    width: Fill empty_text: "Search"
+                                    autocorrect: Disabled
+                                    return_key_type: Search
+                                }
+                            }
+                            courier_notice := Label{
+                                visible: false
+                                width: Fill height: Fit max_lines: 5 text_overflow: Ellipsis
+                                draw_text +: {color: SlateAmber text_style: theme.font_regular{font_size: 11}}
+                            }
+                            courier_unlock_box := View{
+                                visible: false
+                                width: Fill height: 48
+                                courier_unlock := SlatePrimary{text: "UNLOCK EMAIL"}
+                            }
+                            courier_number_box := View{
+                                visible: false
+                                width: Fill height: Fit
+                                courier_number := CourierInput{
+                                    width: Fill empty_text: "Name or number"
+                                    autocorrect: Disabled
+                                    return_key_type: Next
+                                }
+                            }
+                            courier_dialed := Label{
+                                visible: false
+                                width: Fill height: 96 padding: 12 max_lines: 2 text_overflow: Ellipsis
+                                draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 22}}
+                            }
+                            courier_call := View{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 8
+                                View{
+                                    width: Fill height: Fill flow: Down spacing: 4 padding: 12
+                                    courier_call_state := Label{
+                                        width: Fill height: Fit text: ""
+                                        draw_text +: {color: SlateAmber text_style: theme.font_bold{font_size: 14}}
+                                    }
+                                    courier_call_name := Label{
+                                        width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
+                                        draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 30}}
+                                    }
+                                    courier_call_number := Label{
+                                        width: Fill height: Fit text: ""
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 14}}
+                                    }
+                                }
+                                courier_call_tools := View{
+                                    width: Fill height: 64 flow: Right spacing: 8
+                                    courier_mute := SlateControl{height: Fill}
+                                    courier_keypad_toggle := SlateControl{height: Fill}
+                                    courier_speaker := SlateControl{height: Fill}
+                                }
+                            }
+                            courier_keys := View{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 8
+                                View{width: Fill height: Fill flow: Right spacing: 8
+                                    key_1 := CourierKey{text: "1"} key_2 := CourierKey{text: "2"} key_3 := CourierKey{text: "3"}
+                                }
+                                View{width: Fill height: Fill flow: Right spacing: 8
+                                    key_4 := CourierKey{text: "4"} key_5 := CourierKey{text: "5"} key_6 := CourierKey{text: "6"}
+                                }
+                                View{width: Fill height: Fill flow: Right spacing: 8
+                                    key_7 := CourierKey{text: "7"} key_8 := CourierKey{text: "8"} key_9 := CourierKey{text: "9"}
+                                }
+                                View{width: Fill height: Fill flow: Right spacing: 8
+                                    key_star := CourierKey{text: "*"} key_0 := CourierKey{text: "0"} key_hash := CourierKey{text: "#"}
+                                }
+                            }
+                            courier_call_end := View{
+                                visible: false
+                                width: Fill height: 72 flow: Right spacing: 8
+                                courier_hang_up := SlateControl{
+                                    height: Fill text: "END CALL"
+                                    draw_text +: {text_style: theme.font_bold{font_size: 14}}
+                                    draw_bg +: {surface: uniform(#x7a2626) pressed: uniform(ShellHover)}
+                                }
+                                courier_answer := SlatePrimary{height: Fill text: "ANSWER"}
+                            }
+                            courier_dial_row := View{
+                                visible: false
+                                width: Fill height: 64 flow: Right spacing: 8
+                                courier_plus := CourierKey{text: "+"}
+                                courier_dial := SlatePrimary{height: Fill text: "CALL"}
+                                courier_erase := CourierKey{text: "ERASE" draw_text +: {text_style: theme.font_bold{font_size: 11}}}
+                            }
+                            courier_write := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down spacing: 0
+                                courier_from := SlateTab{
+                                    align: Align{x: 0.0 y: 0.5}
+                                    padding: Inset{left: 6 right: 6}
+                                    draw_text +: {text_style: theme.font_regular{font_size: 12}}
+                                }
+                                courier_to := CourierInput{
+                                    width: Fill empty_text: "To"
+                                    autocorrect: Disabled
+                                    autocapitalize: None
+                                    return_key_type: Next
+                                }
+                                courier_subject := CourierInput{width: Fill empty_text: "Subject" return_key_type: Next}
+                            }
+                            courier_person := View{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 0
+                                person_name := CourierInput{width: Fill empty_text: "Name" autocorrect: Disabled return_key_type: Next}
+                                person_phone := CourierInput{width: Fill empty_text: "Phone" autocorrect: Disabled return_key_type: Next}
+                                person_other_phone := CourierInput{width: Fill empty_text: "Another phone" autocorrect: Disabled return_key_type: Next}
+                                person_email := CourierInput{width: Fill empty_text: "Email" autocorrect: Disabled autocapitalize: None return_key_type: Next}
+                                person_other_email := CourierInput{width: Fill empty_text: "Another email" autocorrect: Disabled autocapitalize: None return_key_type: Next}
+                                person_note := CourierInput{width: Fill height: 96 is_multiline: true empty_text: "Note"}
+                            }
+                            courier_list := mod.widgets.SlateList{}
+                            courier_body_box := View{
+                                visible: false
+                                width: Fill height: Fill
+                                courier_body := CourierInput{
+                                    width: Fill height: Fill
+                                    is_multiline: true
+                                    empty_text: "Write your email"
+                                }
+                            }
+                            courier_empty := View{
+                                visible: false
+                                width: Fill height: Fill padding: 12 flow: Down spacing: 16
+                                courier_empty_text := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+                                }
+                                courier_accounts := SlatePrimary{visible: false text: "OPEN ONLINE ACCOUNTS"}
+                            }
+                            courier_mail := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 12 padding: 12
+                                scroll_bars.scroll_bar_y.show_handle: false
+                                scroll_bars.scroll_bar_y.mouse_drag_children: true
+                                courier_mail_subject := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 17}}
+                                }
+                                courier_mail_from := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                }
+                                courier_mail_body := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            courier_files_box := View{
+                                visible: false
+                                width: Fill height: 64
+                                courier_files := mod.widgets.SlateList{}
+                            }
+                            courier_text_row := View{
+                                visible: false
+                                width: Fill height: 64 flow: Right spacing: 8
+                                courier_text := CourierInput{
+                                    width: Fill height: Fill
+                                    is_multiline: true
+                                    empty_text: "Text message (SMS)"
+                                }
+                                courier_send_text := SlatePrimary{width: 88 height: Fill text: "SEND"}
+                            }
+                            courier_mail_actions := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 8
+                                courier_delete := SlateControl{height: Fill text: "DELETE" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                                courier_reply := SlatePrimary{text: "REPLY"}
+                            }
+                            courier_write_actions := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 8
+                                courier_discard := SlateControl{height: Fill text: "DISCARD" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                                courier_attach := SlateControl{height: Fill text: "ATTACH" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                                courier_send_mail := SlatePrimary{text: "SEND"}
+                            }
+                            courier_person_actions := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 8
+                                courier_cancel_person := SlateControl{height: Fill text: "CANCEL" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                                courier_save_person := SlatePrimary{text: "SAVE"}
+                            }
+                            courier_actions := View{
+                                width: Fill height: 48 flow: Right spacing: 8
+                                courier_clear_calls := SlateControl{visible: false height: Fill text: "CLEAR LIST" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                                courier_new_call := SlatePrimary{text: "+ CALL"}
+                                courier_new_text := SlatePrimary{text: "+ TEXT"}
+                                courier_new_mail := SlatePrimary{text: "+ EMAIL"}
+                                courier_add_people := SlateControl{visible: false height: Fill text: "IMPORT" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                                courier_new_person := SlatePrimary{visible: false text: "+ CONTACT"}
+                            }
+                        }
+
                         zephyr_panel := View{
                             visible: false
                             width: Fill
@@ -867,17 +1144,17 @@ script_mod! {
                             }
                             View{
                                 width: Fill height: 48 flow: Right
-                                zephyr_tab_tracks := ZephyrTab{text: "TRACKS"}
-                                zephyr_tab_albums := ZephyrTab{text: "ALBUMS"}
-                                zephyr_tab_artists := ZephyrTab{text: "ARTISTS"}
+                                zephyr_tab_tracks := SlateTab{text: "TRACKS"}
+                                zephyr_tab_albums := SlateTab{text: "ALBUMS"}
+                                zephyr_tab_artists := SlateTab{text: "ARTISTS"}
                             }
-                            zephyr_group_back := ZephyrTab{
+                            zephyr_group_back := SlateTab{
                                 visible: false
                                 align: Align{x: 0.0 y: 0.5}
                                 padding: Inset{left: 12 right: 12}
                                 draw_text +: {text_style: theme.font_bold{font_size: 13}}
                             }
-                            zephyr_list := mod.widgets.ZephyrList{}
+                            zephyr_list := mod.widgets.SlateList{}
                             zephyr_empty := View{
                                 visible: false
                                 width: Fill height: Fill padding: 12
@@ -947,8 +1224,8 @@ script_mod! {
                                 }
                                 View{
                                     width: Fill height: 56 flow: Right
-                                    zephyr_shuffle := ZephyrControl{text: "SHUFFLE\nOFF"}
-                                    zephyr_previous := ZephyrControl{
+                                    zephyr_shuffle := SlateControl{text: "SHUFFLE\nOFF"}
+                                    zephyr_previous := SlateControl{
                                         draw_bg +: {
                                             pixel: fn() {
                                                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
@@ -967,7 +1244,7 @@ script_mod! {
                                             }
                                         }
                                     }
-                                    zephyr_play := ZephyrControl{
+                                    zephyr_play := SlateControl{
                                         draw_bg +: {
                                             playing: uniform(0.0)
                                             surface: uniform(SlateAmber)
@@ -995,7 +1272,7 @@ script_mod! {
                                             }
                                         }
                                     }
-                                    zephyr_next := ZephyrControl{
+                                    zephyr_next := SlateControl{
                                         draw_bg +: {
                                             pixel: fn() {
                                                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
@@ -1014,7 +1291,7 @@ script_mod! {
                                             }
                                         }
                                     }
-                                    zephyr_repeat := ZephyrControl{text: "REPEAT\nOFF"}
+                                    zephyr_repeat := SlateControl{text: "REPEAT\nOFF"}
                                 }
                             }
                         }
@@ -1222,34 +1499,29 @@ script_mod! {
                                 }
                             app_tiles := View{visible: false width: Fill height: Fit flow: Down spacing: 8
                             View{width: Fill height: 68 flow: Right spacing: 12
-                                phone_button := UtilityTile{text: "PHONE"}
-                                messages_button := UtilityTile{text: "MESSAGES"}
+                                courier_button := UtilityTile{text: "COURIER"}
                                 browser_button := UtilityTile{text: "BROWSER"}
-                            }
-                            View{width: Fill height: 68 flow: Right spacing: 12
                                 camera_button := UtilityTile{text: "CAMERA"}
-                                email_button := UtilityTile{text: "EMAIL"}
-                                photos_button := UtilityTile{text: "PHOTOS"}
                             }
                             View{width: Fill height: 68 flow: Right spacing: 12
+                                photos_button := UtilityTile{text: "PHOTOS"}
                                 maps_button := UtilityTile{text: "MAPS"}
                                 music_button := UtilityTile{text: "ZEPHYR"}
-                                calendar_button := UtilityTile{text: "CALENDAR"}
                             }
                             View{width: Fill height: 68 flow: Right spacing: 12
+                                calendar_button := UtilityTile{text: "CALENDAR"}
                                 clock_button := UtilityTile{text: "CLOCK"}
                                 weather_button := UtilityTile{text: "WEATHER"}
-                                files_button := UtilityTile{text: "FILES"}
                             }
                             View{width: Fill height: 68 flow: Right spacing: 12
+                                files_button := UtilityTile{text: "FILES"}
                                 contacts_button := UtilityTile{text: "CONTACTS"}
                                 notes_button := UtilityTile{text: "NOTES"}
-                                calculator_button := UtilityTile{text: "CALCULATOR"}
                             }
                             View{width: Fill height: 68 flow: Right spacing: 12
+                                calculator_button := UtilityTile{text: "CALCULATOR"}
                                 settings_button := UtilityTile{text: "SETTINGS"}
                                 connectivity_button := UtilityTile{text: "DEVICE STATUS"}
-                                View{width: Fill height: 68}
                             }
                             Label{
                                 width: Fill height: Fit max_lines: 8
@@ -1377,6 +1649,10 @@ pub struct App {
     #[rust]
     zephyr: Zephyr,
     #[rust]
+    courier: Courier,
+    #[rust]
+    return_to_courier: bool,
+    #[rust]
     hardware_settings: HardwareSettings,
     #[rust]
     hardware_refresh_requested: bool,
@@ -1402,6 +1678,7 @@ enum AppScreen {
     Clock,
     Weather,
     Zephyr,
+    Courier,
     NativeReader,
 }
 
@@ -1517,7 +1794,9 @@ impl App {
             .widget(cx, ids!(app_workspace))
             .set_visible(cx, false);
         self.ui.widget(cx, ids!(zephyr_panel)).set_visible(cx, false);
+        self.ui.widget(cx, ids!(courier_panel)).set_visible(cx, false);
         self.refresh_zephyr_slate(cx);
+        self.refresh_courier_slates(cx);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: true});
         scroll.set_scroll_pos(cx, dvec2(0.0, 0.0));
@@ -1582,12 +1861,16 @@ impl App {
         self.ui.widget(cx, ids!(apps_scroll)).set_visible(cx, false);
         self.ui
             .widget(cx, ids!(app_workspace))
-            .set_visible(cx, screen != AppScreen::Zephyr);
+            .set_visible(cx, !matches!(screen, AppScreen::Zephyr | AppScreen::Courier));
         self.ui
             .widget(cx, ids!(zephyr_panel))
             .set_visible(cx, screen == AppScreen::Zephyr);
+        self.ui
+            .widget(cx, ids!(courier_panel))
+            .set_visible(cx, screen == AppScreen::Courier);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
-        let fixed = screen == AppScreen::Zephyr; // it has a list that scrolls by itself
+        // These have lists that scroll by themselves.
+        let fixed = matches!(screen, AppScreen::Zephyr | AppScreen::Courier);
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: #(fixed)});
         self.refresh_navigation_clock(cx);
         for (id, visible) in [
@@ -1633,7 +1916,64 @@ impl App {
         }
     }
 
+    /// Without a tab, Courier shows the page that it has chosen itself.
+    fn open_courier(&mut self, cx: &mut Cx, tab: Option<Tab>) {
+        if let Some(tab) = tab {
+            let app = if tab == Tab::People { "contacts" } else { "courier" };
+            if let Err(error) = self.record_app_usage(app) {
+                log!("mobile-os-shell: {error}");
+            }
+        }
+        if self.current_screen == AppScreen::NativeReader {
+            if let Err(error) = self.native_apps.set_backgrounded(true) {
+                log!("mobile-os-shell: {error}");
+            }
+        }
+        self.restore_shell_content(cx);
+        self.ui.widget(cx, ids!(power_settings)).set_visible(cx, false);
+        self.show_workspace(cx, AppScreen::Courier);
+        self.courier.open(cx, &self.ui, tab);
+        self.ui.redraw(cx);
+    }
+
+    fn refresh_courier_slates(&mut self, cx: &mut Cx) {
+        let (messages, phone) = self.courier.slates();
+        self.ui.button(cx, ids!(slate_messages)).set_text(cx, &messages);
+        self.ui.button(cx, ids!(slate_phone)).set_text(cx, &phone);
+    }
+
+    fn poll_courier(&mut self, cx: &mut Cx) {
+        let open = self.current_screen == AppScreen::Courier;
+        if self.courier.poll(cx, &self.ui, open) {
+            self.refresh_courier_slates(cx);
+        }
+        self.grant_courier_wishes(cx);
+    }
+
+    fn grant_courier_wishes(&mut self, cx: &mut Cx) {
+        for wish in self.courier.take_wishes() {
+            match wish {
+                Wish::Show => self.open_courier(cx, None),
+                Wish::OnlineAccounts => {
+                    if let Err(error) = self.open_client_app(cx, "online-accounts", AppScreen::Courier) {
+                        self.courier.say(format!("Online accounts unavailable: {error}"));
+                        self.open_courier(cx, None);
+                    }
+                }
+                Wish::OpenFile { path, kind } => {
+                    if let Err(error) = self.open_file(cx, &kind, path) {
+                        self.courier.say(format!("The file was saved in Downloads. {error}"));
+                        self.open_courier(cx, None);
+                    }
+                }
+            }
+        }
+    }
+
     fn navigate_back(&mut self, cx: &mut Cx) {
+        if self.current_screen == AppScreen::Courier && self.courier.back(cx, &self.ui) {
+            return;
+        }
         if self.current_screen == AppScreen::Zephyr && self.zephyr.back(cx, &self.ui) {
             return;
         }
@@ -1650,6 +1990,7 @@ impl App {
         if self.current_screen == AppScreen::NativeReader {
             match self.native_apps.set_backgrounded(true) {
                 Ok(()) => {
+                    self.return_to_courier = false;
                     self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
                     self.show_home(cx);
                 }
@@ -1731,29 +2072,18 @@ impl App {
     ) -> Result<String, String> {
         #[cfg(target_os = "linux")]
         {
-            let name = self
+            let root = self
                 .store
                 .as_ref()
-                .ok_or_else(|| "Persistent app storage is unavailable.".to_string())
-                .and_then(|store| {
-                    self.native_apps
-                        .launch_client(app_id, store.root().to_path_buf())
-                })?;
+                .map(|store| store.root().to_path_buf())
+                .ok_or("Persistent app storage is unavailable.")?;
+            let name = self.native_apps.launch_client(app_id, root)?;
             self.pending_app_usage = HOME_APPS
                 .iter()
                 .find(|(id, _, _)| *id == app_id)
                 .map(|(id, _, _)| (*id, name));
-            let _ = origin;
-            let back = "Back to Home";
-            self.show_workspace(cx, AppScreen::NativeReader);
-            self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
-            self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
-            self.ui.label(cx, ids!(native_app_title)).set_text(cx, name);
-            self.ui.label(cx, ids!(native_app_status)).set_text(
-                cx,
-                &format!("Opening {name}… Tap Home to leave it loading."),
-            );
-            Ok(format!("Opening {name}…"))
+            self.return_to_courier = origin == AppScreen::Courier;
+            Ok(self.show_opening(cx, name))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1762,6 +2092,40 @@ impl App {
                 "Open-source client for {app_id} requires the Linux X11 session."
             ))
         }
+    }
+
+    /// Opens a file from Courier in the contained app for its kind.
+    fn open_file(&mut self, cx: &mut Cx, kind: &str, path: PathBuf) -> Result<String, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let root = self
+                .store
+                .as_ref()
+                .map(|store| store.root().to_path_buf())
+                .ok_or("Persistent app storage is unavailable.")?;
+            let name = self.native_apps.open_file(kind, path, root)?;
+            self.return_to_courier = true;
+            Ok(self.show_opening(cx, name))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (cx, path);
+            Err(format!("Opening {kind} files requires the Linux X11 session."))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn show_opening(&mut self, cx: &mut Cx, name: &str) -> String {
+        let back = "Back to Home";
+        self.show_workspace(cx, AppScreen::NativeReader);
+        self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
+        self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
+        self.ui.label(cx, ids!(native_app_title)).set_text(cx, name);
+        self.ui.label(cx, ids!(native_app_status)).set_text(
+            cx,
+            &format!("Opening {name}… Tap Home to leave it loading."),
+        );
+        format!("Opening {name}…")
     }
 
     fn poll_native_apps(&mut self, cx: &mut Cx) {
@@ -1813,6 +2177,14 @@ impl App {
                 return;
             }
             self.pending_app_usage = None;
+            if std::mem::take(&mut self.return_to_courier) && self.current_screen == AppScreen::NativeReader {
+                if let Err(error) = result {
+                    log!("mobile-os-shell: {error}");
+                    self.courier.say(format!("Could not run app: {error}"));
+                }
+                self.open_courier(cx, None);
+                return;
+            }
             if self.current_screen == AppScreen::NativeReader {
                 self.show_home(cx);
             }
@@ -2271,14 +2643,13 @@ impl App {
             (ids!(thursday_label), 11.0),
             (ids!(friday_label), 11.0),
             (ids!(saturday_label), 11.0),
-            (ids!(phone_button), 14.0),
+            (ids!(courier_button), 14.0),
             (ids!(calendar_save_event_button), 14.0),
             (ids!(clock_timer_button), 14.0),
             (ids!(clock_save_alarm_button), 14.0),
             (ids!(camera_button), 14.0),
             (ids!(settings_button), 14.0),
             (ids!(files_button), 14.0),
-            (ids!(email_button), 14.0),
             (ids!(maps_button), 14.0),
             (ids!(music_button), 14.0),
             (ids!(weather_widget), 10.0),
@@ -2301,8 +2672,7 @@ impl App {
         }
         let grid_font = ((size.x - 72.0) / 3.0 / 14.0).clamp(8.0, 14.0);
         for id in [
-            ids!(phone_button),
-            ids!(messages_button),
+            ids!(courier_button),
             ids!(camera_button),
             ids!(photos_button),
             ids!(music_button),
@@ -2313,7 +2683,6 @@ impl App {
             ids!(files_button),
             ids!(notes_button),
             ids!(calculator_button),
-            ids!(email_button),
             ids!(browser_button),
             ids!(settings_button),
             ids!(contacts_button),
@@ -2388,6 +2757,14 @@ impl App {
         }
         if app_id == "music" {
             self.open_zephyr(cx);
+            return;
+        }
+        if app_id == "courier" {
+            self.open_courier(cx, Some(if name == "Phone" { Tab::Calls } else { Tab::Inbox }));
+            return;
+        }
+        if app_id == "contacts" {
+            self.open_courier(cx, Some(Tab::People));
             return;
         }
         let status = match self.open_client_app(cx, app_id, AppScreen::Home) {
@@ -2629,6 +3006,10 @@ impl MatchEvent for App {
         if self.zephyr.handle_actions(cx, &self.ui, actions, self.store.as_ref()) {
             self.refresh_zephyr_slate(cx);
         }
+        if self.current_screen == AppScreen::Courier {
+            self.courier.handle_actions(cx, &self.ui, actions);
+            self.grant_courier_wishes(cx);
+        }
         if self.ui.button(cx, ids!(battery_percentage_toggle)).clicked(actions) {
             let show = !self.show_battery_percentage;
             let result = self.store.as_ref()
@@ -2807,8 +3188,8 @@ impl MatchEvent for App {
             self.activate_utility(cx, "Remus", "remus");
         }
         for (button, name, app_id) in [
-            (ids!(slate_messages), "Messages", "messages"),
-            (ids!(slate_phone), "Phone", "calls"),
+            (ids!(slate_messages), "Messages", "courier"),
+            (ids!(slate_phone), "Phone", "courier"),
             (ids!(slate_weather), "Weather", "weather"),
             (ids!(slate_audio), "Zephyr", "music"),
             (ids!(slate_gallery), "Gallery", "photos"),
@@ -2989,6 +3370,8 @@ impl AppMain for App {
             self.poll_native_apps(cx);
             self.poll_hardware_settings(cx);
             self.poll_zephyr(cx);
+            self.poll_courier(cx);
+            self.courier.tick(cx, &self.ui, self.current_screen == AppScreen::Courier);
             self.zephyr.tick(cx, &self.ui, self.current_screen == AppScreen::Zephyr);
             self.weather_ticks += 1;
             if weather_due(self.weather_ticks, self.weather_offline) {
@@ -3003,8 +3386,12 @@ impl AppMain for App {
             self.poll_native_apps(cx);
             self.poll_hardware_settings(cx);
             self.poll_zephyr(cx);
+            self.poll_courier(cx);
         }
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        if self.current_screen == AppScreen::Courier {
+            self.courier.handle_pointer(cx, &self.ui, event);
+        }
         if self.current_screen == AppScreen::Zephyr {
             if self.zephyr.handle_pointer(cx, &self.ui, event, self.store.as_ref()) {
                 self.refresh_zephyr_slate(cx);
@@ -3044,6 +3431,9 @@ impl AppMain for App {
             .as_ref()
             .is_some_and(|timer| timer.is_event(event).is_some())
         {
+            if self.current_screen == AppScreen::Courier {
+                self.courier.finish_focus(cx, &self.ui);
+            }
             self.update_keyboard_focus(cx);
         }
     }
@@ -3544,7 +3934,7 @@ impl App {
     }
 }
 
-fn shell_text_inputs() -> [&'static [LiveId]; 11] {
+fn shell_text_inputs() -> [&'static [LiveId]; 23] {
     [
         ids!(calendar_event_when_input),
         ids!(calendar_event_title_input),
@@ -3557,6 +3947,18 @@ fn shell_text_inputs() -> [&'static [LiveId]; 11] {
         ids!(settings_apn),
         ids!(settings_brightness),
         ids!(settings_volume),
+        ids!(courier_search),
+        ids!(courier_number),
+        ids!(courier_text),
+        ids!(courier_to),
+        ids!(courier_subject),
+        ids!(courier_body),
+        ids!(person_name),
+        ids!(person_phone),
+        ids!(person_other_phone),
+        ids!(person_email),
+        ids!(person_other_email),
+        ids!(person_note),
     ]
 }
 
@@ -3620,7 +4022,7 @@ impl App {
             && self.onboard.ready()
             && !matches!(
                 self.current_screen,
-                AppScreen::Home | AppScreen::NativeReader
+                AppScreen::Home | AppScreen::NativeReader | AppScreen::Courier
             );
         let height = if preserve_form {
             Size::Fixed(
@@ -3663,7 +4065,7 @@ mod tests {
         let serialized = serde_json::to_string(&usage.0).unwrap();
         let restored = AppUsage::from_state(Some(&serialized)).unwrap();
         let ids: Vec<_> = restored.ordered().iter().map(|app| app.0).collect();
-        assert_eq!(&ids[..4], &["settings", "calendar", "calls", "messages"]);
+        assert_eq!(&ids[..4], &["settings", "calendar", "courier", "browser"]);
     }
 
     #[test]

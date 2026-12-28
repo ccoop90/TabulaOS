@@ -2333,8 +2333,7 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 
 | Home tile | Client id | Client (ARM64 Linux package) |
 |---|---|---|
-| PHONE | `calls` | GNOME Calls (`gnome-calls`) |
-| MESSAGES | `messages` | Chatty (`chatty`) |
+| COURIER, and the PHONE and MESSAGES slates | `courier` | Tabula Courier (built into the shell) |
 | CAMERA | `camera` | Cheese (`cheese`) |
 | PHOTOS | `photos` | gThumb (`gthumb`) |
 | ZEPHYR | `music` | Tabula Zephyr (built into the shell) |
@@ -2342,10 +2341,9 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 | FILES | `files` | Thunar (`thunar`) |
 | NOTES | `notes` | Gnote (`gnote`) |
 | CALCULATOR | `calculator` | GNOME Calculator (`gnome-calculator`) |
-| EMAIL | `email` | Geary (`geary`) |
 | BROWSER | `browser` | GNOME Web (`epiphany-browser`, executable `epiphany`) |
 | SETTINGS | `settings` | GNOME Settings (`gnome-control-center`) |
-| CONTACTS | `contacts` | GNOME Contacts (`gnome-contacts`) |
+| CONTACTS | `contacts` | Contacts in Tabula Courier (built into the shell) |
 | CALENDAR | `calendar` | GNOME Calendar (`gnome-calendar`) |
 | CLOCK | `clock` | GNOME Clocks (`gnome-clocks`) |
 | WEATHER | `weather` | GNOME Weather (`gnome-weather`) |
@@ -2355,29 +2353,24 @@ opens the retained hardware and power controls.
 
 #### Shared contacts
 
-Phone (Calls, via folks), Messages (Chatty, via libebook), Email (Geary,
-via folks) and Contacts all read the same Evolution Data Server
-`system-address-book`. A contact created in any of them is visible to the
-others. `60_mobile-os-apps.gschema.override` marks GNOME Contacts setup as done,
-so it opens directly on that local book. It also disables GNOME Web's
-redundant default-browser prompt, since link routing is handled by
-`mobileos-mimeapps.list`. Calls and Chatty start Contacts by D-Bus
-activation. `/usr/local/share/dbus-1/services/org.gnome.Contacts.service`
-overrides the packaged service file and runs
-`native-app-open.py --service org.gnome.Contacts`. That command asks the
-active native host to start `gnome-contacts --gapplication-service` inside
-the shell surface, then waits until the bus name is owned. With no
-contained app open, the activation is refused rather than starting an
-uncontained window.
+Courier reads and changes the Evolution Data Server address books, by default
+`system-address-book`. Contacts made earlier in GNOME Contacts, Calls, Chatty or
+Geary are in the same book, so they appear in Courier. The service opens a book
+with `BookClient.connect_sync(source, 2**32 - 1)`: any shorter wait is waited out in
+full even by the local book, which made every change take 10 seconds.
 
-VM QA on 2026-11-03 used a test contact created through the EDS D-Bus API.
+`60_mobile-os-apps.gschema.override` disables GNOME Web's redundant
+default-browser prompt, since link routing is handled by `mobileos-mimeapps.list`.
+GNOME Contacts is no longer installed. A phone that still has it also keeps
+`/usr/local/share/dbus-1/services/org.gnome.Contacts.service`, whose request is
+now refused, so nothing can open it outside the shell.
+
+Before Courier, VM QA on 2026-11-03 used a test contact created through the EDS D-Bus API.
 It appeared in Contacts, in the Phone Contacts tab with its number, and as
 live EDS address-book views opened by Chatty and Geary. The VM has no modem
 or SMS account, which disables Chatty's new-chat button, and Geary has no
 account configured, so their contact pickers could not be exercised in the
-UI there. Ubuntu's GNOME Contacts 46 no longer exports the
-`new-contact-data` action that Calls uses for "Add contact", so Calls hides
-that menu item. Add contacts in the Contacts app instead.
+UI there.
 
 #### GNOME Web sandbox
 

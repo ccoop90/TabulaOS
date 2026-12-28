@@ -39,7 +39,14 @@
 #define ROOT_SIZE (8ULL * 1024ULL * 1024ULL * 1024ULL)
 #define RUNTIME "/usr/local/lib/mobile-os-shell"
 #define DEFAULT_SESSION_SECONDS 300
+#ifndef BRIGHTNESS
 #define BRIGHTNESS "/sys/class/backlight/panel0-backlight/brightness"
+#endif
+/* Courier creates these when a call comes in, and when nobody answered it. */
+#ifndef CALL_WAKE
+#define CALL_WAKE "/run/user/1000/tabula-wake"
+#define CALL_REST "/run/user/1000/tabula-rest"
+#endif
 
 /*
  * Diagnostic records are 4 KiB blocks directly after the root filesystem, so
@@ -879,8 +886,13 @@ static void start_hardware(void) {
     _exit(127);
 }
 
+static char brightness[32]; /* what to return to while the screen is blanked */
+
+static bool screen_blanked(void) {
+    return brightness[0] != 0;
+}
+
 static void toggle_screen(int touch) {
-    static char brightness[32];
     if (brightness[0]) {
         if (write_text(BRIGHTNESS, brightness)) {
             brightness[0] = 0;
@@ -901,6 +913,29 @@ static void toggle_screen(int touch) {
         if (ioctl(touch, EVIOCGRAB, 0) != 0) {
             console_report("tabula-init: release touchscreen: %s", strerror(errno));
         }
+    }
+}
+
+/*
+ * Lights a blanked screen for an incoming call, and blanks it again if the call was
+ * missed and nobody touched the phone. A screen that was on is left alone.
+ */
+static void follow_calls(int touch, unsigned int touches, bool power_used) {
+    static bool lit;
+    static unsigned int touches_when_lit;
+    if (power_used) {
+        lit = false;
+    }
+    if (unlink(CALL_WAKE) == 0 && screen_blanked()) {
+        toggle_screen(touch);
+        lit = !screen_blanked();
+        touches_when_lit = touches;
+    }
+    if (unlink(CALL_REST) == 0) {
+        if (lit && touches == touches_when_lit && !screen_blanked()) {
+            toggle_screen(touch);
+        }
+        lit = false;
     }
 }
 
@@ -940,6 +975,7 @@ static const char *supervise(pid_t session, double seconds, unsigned int *touche
             }
         }
         struct input_event event;
+        bool power_used = false;
         while (power >= 0 && read(power, &event, sizeof(event)) == sizeof(event)) {
             if (event.type != EV_KEY || event.code != KEY_POWER) {
                 continue;
@@ -952,6 +988,7 @@ static const char *supervise(pid_t session, double seconds, unsigned int *touche
                 pressed = uptime();
             } else if (event.value == 0 && pressed >= 0) {
                 toggle_screen(touch);
+                power_used = true;
                 pressed = -1;
             }
         }
@@ -962,6 +999,7 @@ static const char *supervise(pid_t session, double seconds, unsigned int *touche
         while (touch >= 0 && read(touch, &event, sizeof(event)) == sizeof(event)) {
             *touches += event.type == EV_KEY && event.code == BTN_TOUCH && event.value == 1;
         }
+        follow_calls(touch, *touches, power_used);
         if (tick % 50 == 49) {
             sync();
         }

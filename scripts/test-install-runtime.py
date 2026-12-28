@@ -8,13 +8,13 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = (
-    "scripts/native-app-host.py", "scripts/native-app-open.py", "scripts/power-key-monitor.py", "scripts/volume-key-monitor.py", "scripts/hardware-settings.py", "scripts/clock-service.py",
+    "scripts/native-app-host.py", "scripts/native-app-open.py", "scripts/power-key-monitor.py", "scripts/volume-key-monitor.py", "scripts/hardware-settings.py", "scripts/clock-service.py", "scripts/courier-service.py",
     "os/keyboard/Gboard.theme", "os/keyboard/Gboard.colors",
     "os/oneplus12/mobile-os-power-keys.service", "os/oneplus12/mobile-os-clock.service", "os/oneplus12/mobile-os-power.rules",
     "os/oneplus12/mobile-os-hardware.rules",
     "os/oneplus12/mobile-os-open.desktop", "os/oneplus12/mobileos-mimeapps.list",
     "os/oneplus12/mobileos-portals.conf",
-    "os/oneplus12/org.gnome.Contacts.service", "os/oneplus12/60-mobile-os-webkit-sandbox.conf",
+    "os/oneplus12/60-mobile-os-webkit-sandbox.conf",
     "os/oneplus12/org.gnome.Settings.service",
     "os/oneplus12/60_mobile-os-apps.gschema.override",
     "os/virtual-phone/mobile-os-session.sh", "os/virtual-phone/set-display-mode.sh",
@@ -216,7 +216,7 @@ mount() {
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("--output", log.read_text())
 
-    def test_mobile_login_has_a_display_name_for_geary_account_setup(self):
+    def test_mobile_login_has_a_display_name_for_mail_account_setup(self):
         for name in ("os/oneplus12/build-rootfs.sh", "os/oneplus12/install-userspace.sh",
                      "os/virtual-phone/build-image.sh"):
             script = (ROOT / name).read_text()
@@ -262,7 +262,7 @@ mount() {
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr)
         runtime = self.destination / "usr/local/lib/mobile-os-shell/runtime"
-        for name in ("native-app-host.py", "native-app-open.py", "power-key-monitor.py", "volume-key-monitor.py", "hardware-settings.py", "clock-service.py", "keyboard/Gboard.theme", "keyboard/Gboard.colors"):
+        for name in ("native-app-host.py", "native-app-open.py", "power-key-monitor.py", "volume-key-monitor.py", "hardware-settings.py", "clock-service.py", "courier-service.py", "keyboard/Gboard.theme", "keyboard/Gboard.colors"):
             self.assertTrue((runtime / name).is_file())
         for version in ("gtk-3.0", "gtk-4.0"):
             for name in ("gtk.css", "gtk-dark.css"):
@@ -279,15 +279,12 @@ mount() {
         self.assertTrue((self.destination / "usr/share/applications/mobile-os-open.desktop").is_file())
         self.assertTrue((self.destination / "etc/xdg/mobileos-mimeapps.list").is_file())
         self.assertTrue((self.destination / "etc/xdg/xdg-desktop-portal/mobileos-portals.conf").is_file())
-        service = self.destination / "usr/local/share/dbus-1/services/org.gnome.Contacts.service"
-        self.assertIn("native-app-open.py --service org.gnome.Contacts", service.read_text())
         settings = self.destination / "usr/local/share/dbus-1/services/org.gnome.Settings.service"
         self.assertIn("native-app-open.py --service org.gnome.Settings", settings.read_text())
         sandbox = self.destination / "etc/sysctl.d/60-mobile-os-webkit-sandbox.conf"
         self.assertIn("-kernel.apparmor_restrict_unprivileged_userns = 0", sandbox.read_text())
-        contacts = self.destination / "usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override"
-        self.assertIn("did-initial-setup=true", contacts.read_text())
-        self.assertIn("ask-for-default=false", contacts.read_text())
+        web = self.destination / "usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override"
+        self.assertIn("ask-for-default=false", web.read_text())
 
     def test_app_update_refreshes_keyboard_and_browser_defaults(self):
         result = self.run_installer()

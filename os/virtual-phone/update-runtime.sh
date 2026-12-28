@@ -22,11 +22,11 @@ if ! readelf -h "$1" | grep -q 'Machine:.*AArch64'; then
     echo "error: expected an ARM64 binary" >&2
     exit 1
 fi
-for asset in scripts/native-app-host.py scripts/native-app-open.py scripts/hardware-settings.py scripts/clock-service.py scripts/volume-key-monitor.py \
+for asset in scripts/native-app-host.py scripts/native-app-open.py scripts/hardware-settings.py scripts/clock-service.py scripts/courier-service.py scripts/volume-key-monitor.py \
     os/oneplus12/mobile-os-clock.service \
     os/oneplus12/mobile-os-open.desktop os/oneplus12/mobileos-mimeapps.list \
     os/oneplus12/mobileos-portals.conf \
-    os/oneplus12/org.gnome.Contacts.service os/oneplus12/org.gnome.Settings.service \
+    os/oneplus12/org.gnome.Settings.service \
     os/oneplus12/60-mobile-os-webkit-sandbox.conf \
     os/oneplus12/60_mobile-os-apps.gschema.override \
     os/oneplus12/mobile-os-hardware.rules os/oneplus12/update-userspace.sh \
@@ -53,8 +53,8 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     network-manager bluez modemmanager blueman dunst pulseaudio pulseaudio-utils sound-theme-freedesktop \
     python3-gi python3-qrcode gir1.2-gtk-3.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-bad-1.0 \
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-    geary epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
-    evolution-data-server libfolks-eds26 gnome-contacts libxi6 \
+    epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
+    callaudiod evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 libxi6 \
     xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk
 sh "$ROOT/os/oneplus12/update-userspace.sh" install "$1" "$2"
 # Preserve configured display names; repair the original nameless image account.
@@ -78,8 +78,6 @@ install -D -m 0644 "$ROOT/os/oneplus12/mobileos-mimeapps.list" \
     /etc/xdg/mobileos-mimeapps.list
 install -D -m 0644 "$ROOT/os/oneplus12/mobileos-portals.conf" \
     /etc/xdg/xdg-desktop-portal/mobileos-portals.conf
-install -D -m 0644 "$ROOT/os/oneplus12/org.gnome.Contacts.service" \
-    /usr/local/share/dbus-1/services/org.gnome.Contacts.service
 install -D -m 0644 "$ROOT/os/oneplus12/org.gnome.Settings.service" \
     /usr/local/share/dbus-1/services/org.gnome.Settings.service
 install -D -m 0644 "$ROOT/os/oneplus12/60-mobile-os-webkit-sandbox.conf" \
@@ -94,6 +92,8 @@ install -m 0644 "$ROOT/scripts/clock-service.py" \
     /usr/local/lib/mobile-os-shell/runtime/clock-service.py
 install -m 0644 "$ROOT/scripts/volume-key-monitor.py" \
     /usr/local/lib/mobile-os-shell/runtime/volume-key-monitor.py
+install -m 0644 "$ROOT/scripts/courier-service.py" \
+    /usr/local/lib/mobile-os-shell/runtime/courier-service.py
 install -m 0644 "$ROOT/os/oneplus12/mobile-os-clock.service" \
     /etc/systemd/system/mobile-os-clock.service
 systemctl daemon-reload

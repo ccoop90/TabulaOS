@@ -63,7 +63,7 @@ packages.mkdir(parents=True, exist_ok=True)
 sysroot.mkdir(parents=True, exist_ok=True)
 result = subprocess.check_output(
     ["apt-get", "-s", "--no-install-recommends", "install",
-     "geary", "epiphany-browser", "gnome-online-accounts", "gnome-control-center",
+     "epiphany-browser", "gnome-online-accounts", "gnome-control-center",
      "gnome-calendar", "gnome-clocks", "gnome-weather"],
     text=True,
 )
@@ -83,12 +83,11 @@ for schema in sysroot.rglob("*.gschema.xml"):
 subprocess.run(["glib-compile-schemas", str(schemas)], check=True)
 environment = os.environ.copy()
 library_dirs = {sysroot / "usr/lib/aarch64-linux-gnu"}
-library_dirs.update(path.parent for path in sysroot.rglob("libgeary-*.so"))
 library_dirs.update(path.parent for path in sysroot.rglob("libephy*.so"))
 environment["LD_LIBRARY_PATH"] = ":".join(map(str, sorted(library_dirs)))
 environment["GSETTINGS_SCHEMA_DIR"] = str(schemas)
 environment["GI_TYPELIB_PATH"] = str(sysroot / "usr/lib/aarch64-linux-gnu/girepository-1.0")
-for app in ("geary", "epiphany"):
+for app in ("epiphany",):
     subprocess.run([str(sysroot / "usr/bin" / app), "--version"], env=environment, check=True)
 print("Native adaptive client binaries staged; production VM untouched.", flush=True)
 PY

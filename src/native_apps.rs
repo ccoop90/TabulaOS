@@ -10,17 +10,13 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 #[cfg(any(target_os = "linux", test))]
 pub fn client_for_app(app_id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match app_id {
-        "email" => Some(("email", "Geary", "geary")),
         "browser" => Some(("browser", "GNOME Web", "epiphany")),
         "files" => Some(("files", "Thunar", "thunar")),
         "maps" => Some(("maps", "GNOME Maps", "gnome-maps")),
         "notes" => Some(("notes", "Gnote", "gnote")),
         "calculator" => Some(("calculator", "GNOME Calculator", "gnome-calculator")),
         "photos" => Some(("photos", "gThumb", "gthumb")),
-        "calls" => Some(("calls", "GNOME Calls", "gnome-calls")),
-        "messages" => Some(("messages", "Chatty", "chatty")),
         "remus" => Some(("remus", "Remus", "tabula-remus")),
-        "contacts" => Some(("contacts", "GNOME Contacts", "gnome-contacts")),
         "camera" => Some(("camera", "Cheese", "cheese")),
         "calendar" => Some(("calendar", "GNOME Calendar", "gnome-calendar")),
         "clock" => Some(("clock", "GNOME Clocks", "gnome-clocks")),
@@ -34,6 +30,21 @@ pub fn client_for_app(app_id: &str) -> Option<(&'static str, &'static str, &'sta
         }
         _ => None,
     }
+}
+
+/// The apps that open a file, as `native-app-host.py` knows them.
+#[cfg(any(target_os = "linux", test))]
+fn reader_for(kind: &str) -> Option<(&'static str, &'static str)> {
+    [
+        ("pdf", "Document Reader"),
+        ("text", "Text Editor"),
+        ("image", "Photo Viewer"),
+        ("media", "VLC"),
+        ("archive", "Archive Manager"),
+        ("office", "LibreOffice"),
+    ]
+    .into_iter()
+    .find(|(known, _)| *known == kind)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -86,7 +97,7 @@ impl AppSession {
             return Err(format!("{name} is not installed ({executable})."));
         }
         let profile = data_root.join("native-apps").join("profiles").join(kind);
-        self.spawn(kind, name, profile, &data_root)?;
+        self.spawn(kind, name, profile, &data_root, None)?;
         self.active_client = Some(kind);
         Ok(name)
     }
@@ -98,6 +109,7 @@ impl AppSession {
         name: &'static str,
         profile: PathBuf,
         data_root: &std::path::Path,
+        file: Option<PathBuf>,
     ) -> Result<(), String> {
         if std::env::var_os("DISPLAY").is_none() {
             return Err("Contained apps require an X11 session; they are not supported in the Cage-only phone session yet.".to_string());
@@ -144,6 +156,9 @@ impl AppSession {
                 let mut command = Command::new("/usr/bin/python3");
                 command.arg(host).args(["--kind", kind]);
                 command.env("GTK_THEME", "Adwaita:dark");
+                if let Some(file) = file {
+                    command.arg("--file").arg(file);
+                }
                 let result = command
                     .arg("--profile")
                     .arg(profile)
@@ -190,12 +205,34 @@ impl NativeApps {
             session.launch_client(app_id, data_root)?;
             self.sessions.insert(kind, session);
         }
+        self.bring_forward(kind)?;
+        Ok(name)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn open_file(&mut self, kind: &str, file: PathBuf, data_root: PathBuf) -> Result<&'static str, String> {
+        let (kind, name) =
+            reader_for(kind).ok_or_else(|| format!("No app opens this kind of file: {kind}."))?;
+        if self.sessions.contains_key(kind) {
+            return Err(format!("{name} still has another file open. Close it first."));
+        }
+        let mut session = AppSession::default();
+        let profile = data_root.join("native-apps").join("profiles").join(kind);
+        session.spawn(kind, name, profile, &data_root, Some(file))?;
+        session.active_client = Some(kind);
+        self.sessions.insert(kind, session);
+        self.bring_forward(kind)?;
+        Ok(name)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bring_forward(&mut self, kind: &'static str) -> Result<(), String> {
         if let Some(previous) = self.active.filter(|previous| *previous != kind) {
             self.sessions.get_mut(previous).unwrap().set_backgrounded(true)?;
         }
         self.sessions.get_mut(kind).unwrap().set_backgrounded(false)?;
         self.active = Some(kind);
-        Ok(name)
+        Ok(())
     }
 
     fn active_session(&mut self) -> Option<&mut AppSession> {
@@ -405,10 +442,6 @@ mod tests {
             Some(("remus", "Remus", "tabula-remus"))
         );
         assert_eq!(
-            client_for_app("email"),
-            Some(("email", "Geary", "geary"))
-        );
-        assert_eq!(
             client_for_app("browser"),
             Some(("browser", "GNOME Web", "epiphany"))
         );
@@ -418,9 +451,6 @@ mod tests {
             "notes",
             "calculator",
             "photos",
-            "calls",
-            "messages",
-            "contacts",
             "camera",
             "calendar",
             "clock",
@@ -429,9 +459,19 @@ mod tests {
         ] {
             assert!(client_for_app(app).is_some(), "{app} needs a client");
         }
-        for native in ["phone", "connectivity", "music"] {
+        for native in ["phone", "connectivity", "music", "courier", "contacts"] {
             assert_eq!(client_for_app(native), None);
         }
+    }
+
+    #[test]
+    fn readers_match_the_app_host() {
+        let host = include_str!("../scripts/native-app-host.py");
+        for kind in ["pdf", "text", "image", "media", "archive", "office"] {
+            let (kind, name) = reader_for(kind).unwrap();
+            assert!(host.contains(&format!("\"{kind}\": \"{name}\",")), "{kind}");
+        }
+        assert_eq!(reader_for("files"), None);
     }
 
     #[test]
@@ -487,12 +527,12 @@ mod surface_tests {
         let (_sender, receiver) = mpsc::channel();
         let mut apps = AppSession {
             geometry: Some(path.clone()),
-            active_client: Some("email"),
+            active_client: Some("notes"),
             pending: Some(receiver),
             ..Default::default()
         };
         apps.set_backgrounded(true).unwrap();
-        assert_eq!(apps.launch_client("email", directory.clone()).unwrap(), "Geary");
+        assert_eq!(apps.launch_client("notes", directory.clone()).unwrap(), "Gnote");
         assert!(!path.with_extension("hidden").exists());
         std::fs::remove_dir(directory).unwrap();
     }
@@ -503,9 +543,9 @@ mod surface_tests {
         let directory = std::env::temp_dir().join(format!("mobile-app-switch-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let mut apps = NativeApps::default();
-        let (email_sender, email_receiver) = mpsc::channel();
+        let (notes_sender, notes_receiver) = mpsc::channel();
         let (_calculator_sender, calculator_receiver) = mpsc::channel();
-        for (kind, receiver) in [("email", email_receiver), ("calculator", calculator_receiver)] {
+        for (kind, receiver) in [("notes", notes_receiver), ("calculator", calculator_receiver)] {
             apps.sessions.insert(kind, AppSession {
                 geometry: Some(directory.join(format!("{kind}.bounds"))),
                 active_client: Some(kind),
@@ -513,19 +553,19 @@ mod surface_tests {
                 ..Default::default()
             });
         }
-        apps.active = Some("email");
+        apps.active = Some("notes");
         apps.launch_client("calculator", directory.clone()).unwrap();
-        assert!(directory.join("email.hidden").exists());
+        assert!(directory.join("notes.hidden").exists());
         assert_eq!(apps.sessions.len(), 2);
         apps.request_close().unwrap();
         assert!(directory.join("calculator.close").exists());
-        assert!(!directory.join("email.close").exists());
+        assert!(!directory.join("notes.close").exists());
         std::fs::remove_file(directory.join("calculator.close")).unwrap();
-        apps.launch_client("email", directory.clone()).unwrap();
-        assert!(!directory.join("email.hidden").exists());
+        apps.launch_client("notes", directory.clone()).unwrap();
+        assert!(!directory.join("notes.hidden").exists());
         assert!(directory.join("calculator.hidden").exists());
         apps.launch_client("calculator", directory.clone()).unwrap();
-        email_sender.send(Ok("Closed Geary".into())).unwrap();
+        notes_sender.send(Ok("Closed Gnote".into())).unwrap();
         assert!(matches!(apps.poll(), Some((false, Ok(_)))));
         assert_eq!(apps.active, Some("calculator"));
         assert!(apps.sessions.contains_key("calculator"));

@@ -48,15 +48,14 @@ SLOT, X, Y, TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
 HOME_KEY = (952, 3090)
 ALL_APPS = (720, 2880)
 TILE_COLUMNS = (260, 720, 1180)
-TILE_ROWS = (1104, 1334, 1560, 1790, 2016, 2246)
+TILE_ROWS = (1334, 1560, 1790, 2016, 2246)
 GNOME_SETTINGS = (720, 514)
 
 # The order Home starts with; it then sorts by use. See HOME_APPS in main.rs.
-APPS = ["calls", "messages", "browser", "camera", "email", "photos", "maps", "music",
-        "calendar", "clock", "weather", "files", "contacts", "notes", "calculator",
-        "settings"]
+APPS = ["courier", "browser", "camera", "photos", "maps", "music", "calendar",
+        "clock", "weather", "files", "contacts", "notes", "calculator", "settings"]
 # Pages of the shell itself.
-BUILT_IN = {"music"}
+BUILT_IN = {"contacts", "courier", "music"}
 
 
 def report(message):

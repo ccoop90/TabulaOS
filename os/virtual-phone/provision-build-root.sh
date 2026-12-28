@@ -78,7 +78,8 @@ run apt-get install -y \
 # Native application clients launched by Home.
 run apt-get install -y \
     thunar gnome-maps gnote gnome-calculator gthumb \
-    gnome-calls chatty cheese geary epiphany-browser gnome-contacts \
+    callaudiod cheese epiphany-browser evolution-data-server \
+    gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
     gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
 # Build tools and development libraries; these also serve as the
 # cross-compilation sysroot for building the shell on the host.

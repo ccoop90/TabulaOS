@@ -3,13 +3,12 @@
 //! It plays inside the shell, so music goes on at Home and behind other apps.
 
 mod library;
-pub mod list;
 mod player;
 mod queue;
 
+use crate::list::{pointer, Place, Pointer, Row, SlateList, Style};
 use crate::storage::DataStore;
 use library::{Group, Library, Track};
-use list::{pointer, Pointer, Row, ZephyrList};
 use makepad_widgets::makepad_platform::audio::AudioDeviceId;
 use makepad_widgets::*;
 use player::{Outcome, Player};
@@ -233,7 +232,7 @@ impl Zephyr {
                 Err(error) => self.library_error = Some(error),
             }
         }
-        self.show_list(cx, ui, false);
+        self.show_list(cx, ui, Place::Keep);
         self.show_player(cx, ui);
     }
 
@@ -242,7 +241,7 @@ impl Zephyr {
         if self.group.take().is_none() {
             return false;
         }
-        self.show_list(cx, ui, true);
+        self.show_list(cx, ui, Place::Top);
         true
     }
 
@@ -367,7 +366,7 @@ impl Zephyr {
                 }
             }
             if open {
-                self.show_list(cx, ui, false);
+                self.show_list(cx, ui, Place::Keep);
             }
             changed = true;
         }
@@ -393,7 +392,7 @@ impl Zephyr {
             }
             self.save(store);
             if open {
-                self.show_list(cx, ui, false);
+                self.show_list(cx, ui, Place::Keep);
             }
             changed = true;
         }
@@ -454,7 +453,7 @@ impl Zephyr {
             if ui.button(cx, button).clicked(actions) {
                 self.tab = tab;
                 self.group = None;
-                self.show_list(cx, ui, true);
+                self.show_list(cx, ui, Place::Top);
             }
         }
         if ui.button(cx, ids!(zephyr_group_back)).clicked(actions) {
@@ -490,7 +489,7 @@ impl Zephyr {
         }
         if changed {
             self.save(store);
-            self.show_list(cx, ui, false);
+            self.show_list(cx, ui, Place::Keep);
             self.show_player(cx, ui);
         }
         changed
@@ -511,14 +510,14 @@ impl Zephyr {
         self.scrub(cx, ui, pointer, store);
         let tapped = ui
             .widget(cx, ids!(zephyr_list))
-            .borrow_mut::<ZephyrList>()
+            .borrow_mut::<SlateList>()
             .and_then(|mut list| list.take_tap());
         let Some(index) = tapped else {
             return false;
         };
         if self.showing_groups() {
             self.group = self.groups.get(index).cloned();
-            self.show_list(cx, ui, true);
+            self.show_list(cx, ui, Place::Top);
             return false;
         }
         if index >= self.shown.len() {
@@ -529,7 +528,7 @@ impl Zephyr {
         self.queue.set(self.shown.clone(), index, seed());
         self.start(cx, 0.0, true);
         self.save(store);
-        self.show_list(cx, ui, false);
+        self.show_list(cx, ui, Place::Keep);
         self.show_player(cx, ui);
         true
     }
@@ -565,7 +564,7 @@ impl Zephyr {
         self.tab != Tab::Tracks && self.group.is_none()
     }
 
-    fn show_list(&mut self, cx: &mut Cx, ui: &WidgetRef, from_top: bool) {
+    fn show_list(&mut self, cx: &mut Cx, ui: &WidgetRef, place: Place) {
         for (id, text, tab) in [
             (ids!(zephyr_tab_tracks), "TRACKS", Tab::Tracks),
             (ids!(zephyr_tab_albums), "ALBUMS", Tab::Albums),
@@ -607,7 +606,7 @@ impl Zephyr {
                     title: group.name.clone(),
                     detail: group.detail.clone(),
                     side: "›".to_string(),
-                    current: false,
+                    style: Style::Plain,
                 })
                 .collect()
         } else {
@@ -618,13 +617,13 @@ impl Zephyr {
                     title: track.title.clone(),
                     detail: format!("{} · {}", track.artist, track.album),
                     side: track.seconds.map(format_time).unwrap_or_default(),
-                    current: current == Some(&track.path),
+                    style: if current == Some(&track.path) { Style::Marked } else { Style::Plain },
                 })
                 .collect()
         };
         let empty = rows.is_empty();
-        if let Some(mut list) = ui.widget(cx, ids!(zephyr_list)).borrow_mut::<ZephyrList>() {
-            list.set_rows(cx, rows, from_top);
+        if let Some(mut list) = ui.widget(cx, ids!(zephyr_list)).borrow_mut::<SlateList>() {
+            list.set_rows(cx, rows, place);
         }
         ui.widget(cx, ids!(zephyr_list)).set_visible(cx, !empty);
         ui.widget(cx, ids!(zephyr_empty)).set_visible(cx, empty);

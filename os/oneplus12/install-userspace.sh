@@ -88,11 +88,11 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
     gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
     gstreamer1.0-plugins-bad at-spi2-core dbus-x11 polkitd \
     wmctrl xdotool x11-utils onboard onboard-data mousepad evince ristretto vlc xarchiver libreoffice libreoffice-gtk3 \
-    geary epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
+    epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
     xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk \
     thunar gnome-maps gnote gnome-calculator gthumb \
-    gnome-calls chatty cheese \
-    evolution-data-server libfolks-eds26 gnome-contacts \
+    callaudiod cheese \
+    evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
     libnss3 libnspr4 libgbm1 libx11-6 libxi6 \
     libxcomposite1 libxdamage1 libxrandr2 libxkbcommon0 $ABI_PACKAGES
 
@@ -104,7 +104,7 @@ fi
 if ! getent passwd mobile >/dev/null 2>&1; then
     useradd --create-home --comment "Mobile User" --shell /bin/sh mobile
 fi
-# Geary 44 requires a nonempty login display name to construct its account form.
+# Mail account setup requires a nonempty login display name to construct its account form.
 case "$(getent passwd mobile | cut -d: -f5 | cut -d, -f1)" in
     ""|Unknown) usermod --comment "Mobile User" mobile ;;
 esac

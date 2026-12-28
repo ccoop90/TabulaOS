@@ -367,8 +367,8 @@ class NativeAppHostTests(unittest.TestCase):
 
     def test_client_apps_use_private_profiles_and_no_shell(self):
         profile = Path("/tmp/private profile")
-        self.assertEqual(host.client_command_for("email", profile),
-            ["geary"])
+        self.assertEqual(host.client_command_for("files", profile),
+            ["thunar", str(Path.home())])
         self.assertEqual(host.client_command_for("browser", profile), ["epiphany"])
         self.assertEqual(host.client_command_for("remus", profile), ["tabula-remus"])
         for kind in host.CLIENT_APPS:

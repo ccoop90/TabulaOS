@@ -39,17 +39,13 @@ APP_NAMES = {
 
 # Home-screen apps fulfilled by open-source clients; they launch without a file.
 CLIENT_APPS = {
-    "email": "Geary",
     "browser": "GNOME Web",
     "files": "Thunar",
     "maps": "GNOME Maps",
     "notes": "Gnote",
     "calculator": "GNOME Calculator",
     "photos": "gThumb",
-    "calls": "GNOME Calls",
-    "messages": "Chatty",
     "remus": "Remus",
-    "contacts": "GNOME Contacts",
     "camera": "Cheese",
     "calendar": "GNOME Calendar",
     "clock": "GNOME Clocks",
@@ -71,8 +67,6 @@ def client_command_for(kind, profile):
         return ["blueman-manager"]
     if kind == "online-accounts":
         return ["gnome-control-center", "online-accounts"]
-    if kind == "email":
-        return ["geary"]
     if kind == "browser":
         return ["epiphany"]
     if kind == "files":
@@ -85,14 +79,8 @@ def client_command_for(kind, profile):
         return ["gnome-calculator"]
     if kind == "photos":
         return ["gthumb"]
-    if kind == "calls":
-        return ["gnome-calls"]
-    if kind == "messages":
-        return ["chatty"]
     if kind == "remus":
         return ["tabula-remus"]
-    if kind == "contacts":
-        return ["gnome-contacts"]
     if kind == "camera":
         return ["cheese"]
     raise ValueError("Unsupported client application: " + kind)
@@ -321,10 +309,8 @@ class AppHandoff:
                     validated = app_open.request_for(Path(request["file"]).as_uri())
                 else:
                     raise ValueError("Missing app handoff URI.")
-                if validated["kind"] == "calls":
-                    if request.get("confirmed") is not True:
-                        raise ValueError("A phone call requires explicit user confirmation.")
-                    validated["confirmed"] = True
+                if validated["kind"] in app_open.COURIER_KINDS:
+                    raise ValueError("Tabula Courier opens this kind of link.")
                 if request != validated:
                     raise ValueError("App handoff type does not match its URI.")
                 launch(validated)
@@ -371,12 +357,9 @@ def handoff_command_for(request, profile):
         return [client_command_for(kind, profile)[0], "--gapplication-service"]
     if kind in CLIENT_APPS:
         command = client_command_for(kind, profile)
-        if kind == "calls":
-            command.extend(["--dial", app_open.unquote(app_open.urlsplit(request["uri"]).path)])
-        else:
-            if kind == "browser":
-                command.append("--new-window")
-            command.append(request["uri"])
+        if kind == "browser":
+            command.append("--new-window")
+        command.append(request["uri"])
         return command
     profile = profile / kind
     profile.mkdir(parents=True, exist_ok=True)
@@ -1098,7 +1081,7 @@ def main():
                 launcher_names[process.pid] = display_name(kind)
                 pending_handoffs[process.pid] = (
                     time.monotonic() + APP_WINDOW_TIMEOUT, display_name(kind), frozenset(navigation))
-                if kind in ("maps", "messages", "calls", "contacts"):
+                if kind == "maps":
                     # Single-instance apps can activate an already-contained window.
                     if resume_client(navigation, window_sessions, launcher_names, display_name(kind)):
                         pending_handoffs.pop(process.pid, None)

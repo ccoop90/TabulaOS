@@ -63,11 +63,6 @@ class AppHandoffTests(unittest.TestCase):
             host.handoff_command_for({"kind": "browser", "uri": uri}, Path("/tmp/profile")),
             ["epiphany", "--new-window", uri],
         )
-        self.assertEqual(
-            host.handoff_command_for({"kind": "email", "uri": "mailto:a@example.com"},
-                                     Path("/tmp/profile")),
-            ["geary", "mailto:a@example.com"],
-        )
 
     def test_nested_handoffs_keep_the_callers_window_in_the_stack(self):
         names = {10: "Geary", 20: "GNOME Web"}
@@ -138,23 +133,21 @@ class AppHandoffTests(unittest.TestCase):
                 server.close()
             self.assertFalse(server.path.exists())
 
-    def test_call_handoff_requires_confirmation(self):
+    def test_calls_texts_and_email_are_left_to_courier(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory}):
             server = host.AppHandoff()
             try:
-                for confirmed in (False, True):
-                    request = {"kind": "calls", "uri": "tel:+15550100"}
-                    if confirmed:
-                        request["confirmed"] = True
+                for uri in ("tel:+15550100", "sms:+15550100", "mailto:a@example.com"):
+                    request = host.app_open.request_for(uri)
                     with socket.socket(socket.AF_UNIX) as client:
                         client.connect(str(server.path))
                         client.sendall(json.dumps(request).encode() + b"\n")
                         launched = []
                         server.poll(launched.append)
                         response = json.loads(client.recv(4096))
-                        self.assertEqual(response.get("status") == "accepted", confirmed)
-                        self.assertEqual(bool(launched), confirmed)
+                        self.assertIn("Courier", response["error"])
+                        self.assertEqual(launched, [])
             finally:
                 server.close()
 
@@ -180,24 +173,24 @@ class AppHandoffTests(unittest.TestCase):
             finally:
                 server.close()
 
-    def test_contacts_service_activation_is_contained_and_waits_for_the_bus_name(self):
-        self.assertEqual(host.app_open.request_for_service("org.gnome.Contacts"),
-                         {"kind": "contacts", "service": "org.gnome.Contacts"})
+    def test_settings_service_activation_is_contained_and_waits_for_the_bus_name(self):
+        self.assertEqual(host.app_open.request_for_service("org.gnome.Settings"),
+                         {"kind": "online-accounts", "service": "org.gnome.Settings"})
         self.assertRaises(ValueError, host.app_open.request_for_service, "org.gnome.Calls")
         self.assertEqual(
-            host.handoff_command_for({"kind": "contacts", "service": "org.gnome.Contacts"},
+            host.handoff_command_for({"kind": "online-accounts", "service": "org.gnome.Settings"},
                                      Path("/tmp/profile")),
-            ["gnome-contacts", "--gapplication-service"])
-        self.assertEqual(host.client_command_for("contacts", Path("/tmp/profile")),
-                         ["gnome-contacts"])
+            ["gnome-control-center", "--gapplication-service"])
+        self.assertEqual(host.client_command_for("online-accounts", Path("/tmp/profile")),
+                         ["gnome-control-center", "online-accounts"])
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory}):
             server = host.AppHandoff()
             try:
                 for request, failure in (
-                    ({"kind": "contacts", "service": "org.gnome.Contacts"}, False),
-                    ({"kind": "browser", "service": "org.gnome.Contacts"}, True),
-                    ({"kind": "contacts", "service": 5}, True),
+                    ({"kind": "online-accounts", "service": "org.gnome.Settings"}, False),
+                    ({"kind": "browser", "service": "org.gnome.Settings"}, True),
+                    ({"kind": "online-accounts", "service": 5}, True),
                 ):
                     with socket.socket(socket.AF_UNIX) as client:
                         client.connect(str(server.path))
@@ -211,12 +204,12 @@ class AppHandoffTests(unittest.TestCase):
         owners = iter([False, False, True])
         times = itertools.count()
         with patch.object(host.app_open, "send_request") as send:
-            host.app_open.start_service("org.gnome.Contacts", lambda _: next(owners),
+            host.app_open.start_service("org.gnome.Settings", lambda _: next(owners),
                                         lambda: next(times), lambda _: None)
-        send.assert_called_once_with({"kind": "contacts", "service": "org.gnome.Contacts"})
+        send.assert_called_once_with({"kind": "online-accounts", "service": "org.gnome.Settings"})
         times = iter([0.0, host.app_open.SERVICE_START_TIMEOUT])
         with patch.object(host.app_open, "send_request"):
-            self.assertRaises(RuntimeError, host.app_open.start_service, "org.gnome.Contacts",
+            self.assertRaises(RuntimeError, host.app_open.start_service, "org.gnome.Settings",
                               lambda _: False, lambda: next(times), lambda _: None)
 
     def test_existing_host_socket_is_not_overwritten(self):

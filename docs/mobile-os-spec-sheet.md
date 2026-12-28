@@ -72,18 +72,15 @@ and platform-native system permission dialogs.
 
 ## Applications
 
-Home opens Tabula Zephyr, its own music player, and launches the following native
+Home opens Tabula Courier and Tabula Zephyr, its own apps, and launches the following native
 Linux clients when installed. Application
 availability, interaction quality and hardware support vary; an unavailable
 client reports an error instead of falling back to an Android app.
 
 | Function | Client |
 |---|---|
-| Phone | GNOME Calls |
-| Messages | Chatty |
-| Email | Geary |
+| Phone, messages, email, contacts | Tabula Courier, built into the shell |
 | Web browser | GNOME Web (Epiphany) |
-| Contacts | GNOME Contacts |
 | Camera / photos | Cheese / gThumb |
 | Music | Tabula Zephyr, built into the shell. Plays MP3, FLAC and Ogg Vorbis files from the `Music` folder; other formats are counted but not played. The OnePlus 12 speaker starts with the phone |
 | Maps | GNOME Maps |
@@ -94,9 +91,9 @@ client reports an error instead of falling back to an Android app.
 | Settings | Tabula preferences and hardware controls, with a GNOME Settings button |
 | Device status | Built into the shell |
 
-The clients share the local Evolution Data Server address book. Native link
+Courier uses the Evolution Data Server address book, which GNOME apps can use too. Native link
 and attachment handoff covers supported HTTP(S), email, SMS, geographic,
-folder and file requests; telephone links require confirmation. App windows
+folder and file requests; telephone, SMS and email links fill in a draft in Courier. App windows
 are managed within the shell with a Back control. Home backgrounds the
 current app; selecting its tile resumes it. Multiple app sessions can remain
 open; selecting another app backgrounds the previous session without closing
@@ -106,13 +103,41 @@ slow under ARM software emulation. This visual containment is
 not a claim of security isolation between applications: clients share the
 local session bus and other desktop services.
 
-**Messaging:** Chatty is the selected client, but SMS has not been verified on
-the OnePlus modem or a carrier. RCS is not implemented. MMS support is not
-validated. Calls and emergency calling are also unverified.
+**Calls and texts:** Courier places and answers calls and sends and receives SMS
+through ModemManager. This passed with a simulated modem only; calls, emergency
+calls, call audio and SMS are unverified on the OnePlus modem and on any carrier.
+The native OnePlus session does not start the modem yet, so neither calls nor texts work
+there. Without a working modem Courier says that emergency calls cannot be made. With a
+modem but no working SIM card it still tries emergency numbers. A call does not lose a text
+that was being written. RCS is
+not implemented, and texts are always sent as SMS. MMS (picture and group
+messages) is not supported. A text that fails stays in its conversation and is
+sent again with a tap. Conversations and the call list can be deleted.
 
-**Email:** Geary's account setup and the contained provider sign-in flow were
-exercised in the VM without credentials. A completed OAuth login or actual
-mail send/receive has not been verified.
+An incoming call lights a blanked OnePlus screen, and a missed one blanks it
+again. `native-init.c` does this, so it needs a newly installed boot image; it is
+unverified on the phone.
+
+**Contacts:** Contacts can be searched, added, changed and deleted, and called, texted
+or emailed. The page edits a name, two phone numbers, two email addresses and a note;
+everything else that is stored about a person, such as more numbers or a birthday, is kept.
+IMPORT adds the people of a vCard (`.vcf`) file and skips those already there. There is
+no export, and photos are not shown. Contacts of an online account that cannot be changed
+are shown without EDIT. This passed with the address book service on a PC.
+
+**Search and drafts:** Search covers names, calls, texts, contacts, and the senders and subjects
+of the email in the list, not its contents or older mail on the server. Unsent texts and one unsent email survive
+a restart.
+
+**Email:** Courier shows the newest 50 inbox messages of every GNOME Online
+Accounts mail account and can reply, write and move mail to Trash. It uses only
+encrypted connections, shows HTML mail as text without loading anything from it,
+and opens an attachment only when it is tapped, after saving it in Downloads.
+Attachments can be sent, up to 20 MB in total. While the keyring is locked Courier does
+not fetch mail or ask for the password until UNLOCK EMAIL is tapped. This passed with a local IMAP and SMTP
+server; no provider's OAuth sign-in has been verified. Courier keeps calls, texts,
+drafts and opened mail in `courier/courier.db` in the shell's data folder, readable by
+the phone's user only and not encrypted.
 
 ## Data, networking and security
 
