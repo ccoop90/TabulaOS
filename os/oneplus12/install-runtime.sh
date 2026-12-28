@@ -6,7 +6,7 @@ ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 DEST=${1?usage: install-runtime.sh TARGET_ROOT [--check]}
 RUNTIME="$DEST/usr/local/lib/mobile-os-shell/runtime"
 
-for file in scripts/native-app-host.py scripts/native-app-open.py scripts/power-key-monitor.py scripts/hardware-settings.py scripts/clock-service.py \
+for file in scripts/native-app-host.py scripts/native-app-open.py scripts/power-key-monitor.py scripts/volume-key-monitor.py scripts/hardware-settings.py scripts/clock-service.py \
     os/keyboard/Gboard.theme os/keyboard/Gboard.colors \
     os/oneplus12/mobile-os-power-keys.service os/oneplus12/mobile-os-clock.service os/oneplus12/mobile-os-power.rules \
     os/oneplus12/mobile-os-hardware.rules os/oneplus12/mobile-os-open.desktop \
@@ -60,6 +60,7 @@ if [ "${2:-}" = "--app-runtime-update" ]; then
     install -m 0644 "$ROOT_DIR/scripts/native-app-host.py" "$RUNTIME/native-app-host.py"
     install -m 0644 "$ROOT_DIR/scripts/native-app-open.py" "$RUNTIME/native-app-open.py"
     install -m 0644 "$ROOT_DIR/scripts/power-key-monitor.py" "$RUNTIME/power-key-monitor.py"
+    install -m 0644 "$ROOT_DIR/scripts/volume-key-monitor.py" "$RUNTIME/volume-key-monitor.py"
     install -m 0644 "$ROOT_DIR/scripts/hardware-settings.py" "$RUNTIME/hardware-settings.py"
     install -m 0644 "$ROOT_DIR/scripts/clock-service.py" "$RUNTIME/clock-service.py"
     install -D -m 0644 "$ROOT_DIR/os/keyboard/Gboard.theme" "$RUNTIME/keyboard/Gboard.theme"
@@ -114,6 +115,7 @@ install -D -m 0644 "$SCRIPT_DIR/60-mobile-os-webkit-sandbox.conf" \
 install -D -m 0644 "$SCRIPT_DIR/60_mobile-os-apps.gschema.override" \
     "$DEST/usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override"
 install -m 0644 "$ROOT_DIR/scripts/power-key-monitor.py" "$RUNTIME/power-key-monitor.py"
+install -m 0644 "$ROOT_DIR/scripts/volume-key-monitor.py" "$RUNTIME/volume-key-monitor.py"
 install -m 0644 "$ROOT_DIR/scripts/hardware-settings.py" "$RUNTIME/hardware-settings.py"
 install -m 0644 "$ROOT_DIR/scripts/clock-service.py" "$RUNTIME/clock-service.py"
 install -D -m 0644 "$ROOT_DIR/os/keyboard/Gboard.theme" "$RUNTIME/keyboard/Gboard.theme"

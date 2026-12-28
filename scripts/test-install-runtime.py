@@ -8,7 +8,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = (
-    "scripts/native-app-host.py", "scripts/native-app-open.py", "scripts/power-key-monitor.py", "scripts/hardware-settings.py", "scripts/clock-service.py",
+    "scripts/native-app-host.py", "scripts/native-app-open.py", "scripts/power-key-monitor.py", "scripts/volume-key-monitor.py", "scripts/hardware-settings.py", "scripts/clock-service.py",
     "os/keyboard/Gboard.theme", "os/keyboard/Gboard.colors",
     "os/oneplus12/mobile-os-power-keys.service", "os/oneplus12/mobile-os-clock.service", "os/oneplus12/mobile-os-power.rules",
     "os/oneplus12/mobile-os-hardware.rules",
@@ -262,7 +262,7 @@ mount() {
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr)
         runtime = self.destination / "usr/local/lib/mobile-os-shell/runtime"
-        for name in ("native-app-host.py", "native-app-open.py", "power-key-monitor.py", "hardware-settings.py", "clock-service.py", "keyboard/Gboard.theme", "keyboard/Gboard.colors"):
+        for name in ("native-app-host.py", "native-app-open.py", "power-key-monitor.py", "volume-key-monitor.py", "hardware-settings.py", "clock-service.py", "keyboard/Gboard.theme", "keyboard/Gboard.colors"):
             self.assertTrue((runtime / name).is_file())
         for version in ("gtk-3.0", "gtk-4.0"):
             for name in ("gtk.css", "gtk-dark.css"):

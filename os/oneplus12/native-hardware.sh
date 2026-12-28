@@ -61,8 +61,11 @@ printf '/odm/etc/wifi,%s' "$(sed 's/,*$//' "$search")" > "$search"
 
 # The charger and battery are managed by the audio processor (ADSP).
 start_battery() {
+    # Ubuntu's pd-mapper looks only in updates/ when, as here, the firmware
+    # name has no folder. Without it, the kernel never sees the audio service.
+    mkdir -p /usr/lib/firmware/updates
     for list in /vendor/firmware_mnt/image/*.jsn; do
-        ln -sf "$list" /usr/lib/firmware/
+        ln -sf "$list" /usr/lib/firmware/updates/
     done
     pd-mapper &
     for processor in /sys/class/remoteproc/*; do

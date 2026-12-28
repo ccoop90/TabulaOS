@@ -65,14 +65,15 @@ and platform-native system permission dialogs.
 - Settings opens Tabula's settings, including the battery-percentage toggle
   and a GNOME Settings button. GNOME's panels and hardware integration remain
   unverified. Tabula Hardware / Power retains the previous controls for Wi-Fi,
-  Bluetooth, mobile data/APN, brightness, speaker volume and mute, plus power
+  Bluetooth, mobile data/APN, brightness, speaker volume and mute (also with the volume keys), plus power
   actions. These controls are not proof that OnePlus hardware works.
 - Device Status reports detected interfaces and devices, not functional
   certification.
 
 ## Applications
 
-Home launches the following native Linux clients when installed. Application
+Home opens Tabula Zephyr, its own music player, and launches the following native
+Linux clients when installed. Application
 availability, interaction quality and hardware support vary; an unavailable
 client reports an error instead of falling back to an Android app.
 
@@ -84,7 +85,7 @@ client reports an error instead of falling back to an Android app.
 | Web browser | GNOME Web (Epiphany) |
 | Contacts | GNOME Contacts |
 | Camera / photos | Cheese / gThumb |
-| Music | Lollypop |
+| Music | Tabula Zephyr, built into the shell. Plays MP3, FLAC and Ogg Vorbis files from the `Music` folder; other formats are counted but not played. The OnePlus 12 speaker starts with the phone |
 | Maps | GNOME Maps |
 | Files | Thunar |
 | Notes | Gnote |

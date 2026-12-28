@@ -1,0 +1,4 @@
+# start-audio.sh writes this file once the speaker is ready. Until then, or if
+# the speaker cannot start, it does not exist and other outputs work as usual.
+.nofail
+.include /run/tabula-audio/pulse.pa

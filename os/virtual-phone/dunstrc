@@ -41,6 +41,11 @@
     frame_color = "#87cefa"
     timeout = 0
 
+[volume]
+    appname = "Tabula Volume"
+    format = "<b>%s</b>"
+    history_ignore = yes
+
 [keep_critical]
     msg_urgency = critical
     override_dbus_timeout = 0

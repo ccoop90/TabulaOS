@@ -34,6 +34,12 @@ install -D -m 0755 "$SCRIPT_DIR/native-self-test.py" "$LIBRARY/native-self-test.
 if [ -n "${QBOOTCTL:-}" ]; then
     install -D -m 0755 "$QBOOTCTL" "$ROOT/usr/local/sbin/qbootctl"
 fi
+# The speaker needs files from the phone's maker, which are kept outside this repository.
+if [ -n "${TABULA_AUDIO:-}" ]; then
+    sh "$SCRIPT_DIR/audio/install-audio.sh" "$ROOT" "$TABULA_AUDIO"
+elif [ ! -x "$ROOT/usr/local/lib/tabula-audio/bin/autostart-audio" ]; then
+    echo "warning: no speaker files; set TABULA_AUDIO to the audio bundle for sound" >&2
+fi
 "$CC" -s -O2 -Wall -Wextra -o "$LIBRARY/wifi-address" "$SCRIPT_DIR/wifi-address.c"
 "$CC" -shared -fPIC -s -O2 -Wall -Wextra -Wa,-I"$SCRIPT_DIR" \
     -o "$LIBRARY/xorg-oneplus12.so" \

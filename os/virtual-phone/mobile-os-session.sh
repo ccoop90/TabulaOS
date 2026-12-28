@@ -55,8 +55,11 @@ else
 fi
 /usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/clock-service.py present &
 clock_presenter_pid=$!
+/usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/volume-key-monitor.py &
+volume_keys_pid=$!
 cleanup() {
     kill "$clock_presenter_pid" 2>/dev/null || true
+    kill "$volume_keys_pid" 2>/dev/null || true
     if [ -n "$notification_pid" ]; then
         kill "$notification_pid" 2>/dev/null || true
     fi

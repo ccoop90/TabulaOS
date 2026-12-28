@@ -26,6 +26,16 @@ chmod 0644 "$runtime/dunstrc"
 
 install -d -o mobile -g mobile /var/log/tabula-apps
 
+# The volume keys are read by the phone user. The touchscreen stays private to root.
+for device in /sys/class/input/event*; do
+    case "$(cat "$device/device/name" 2>/dev/null)" in
+        gpio-keys|pmic_pwrkey|pmic_resin)
+            chgrp input "/dev/input/${device##*/}" && chmod 0640 "/dev/input/${device##*/}" ||
+                echo "error: could not open the volume keys to the phone user" >&2
+            ;;
+    esac
+done
+
 if [ -n "${TABULA_SELF_TEST:-}" ]; then
     python3 "$library/native-self-test.py" > /var/log/tabula-self-test.log 2>&1 &
 fi
@@ -38,6 +48,24 @@ if [ "${TABULA_PRIMARY:-0}" = 1 ]; then
             "$library/native-hardware.sh" confirm-boot ||
             echo "error: could not confirm the native boot" >&2
     ) &
+fi
+
+# One display pipe needs 8.9 ms to send a picture. The panel allows 9.0 ms at 90 Hz
+# but only 7.3 ms at 60 and 120 Hz, where it can overtake the picture and tear it.
+# The boot animation has the display first, and ignores a change of rate.
+(
+    timeout 60 xdotool search --sync --onlyvisible --class '^mobile-os-shell$' >/dev/null &&
+        sleep 10 && timeout 15 xrandr --output DSI-1 --mode 1440x3168x90cmd ||
+        echo "error: the screen stays at 60 Hz" >&2
+) &
+
+# The speaker needs Home's PulseAudio and the audio processor, so it comes last.
+audio=/usr/local/lib/tabula-audio/bin/autostart-audio
+if [ -x "$audio" ]; then
+    (
+        timeout 60 xdotool search --sync --onlyvisible --class '^mobile-os-shell$' >/dev/null
+        exec "$audio"
+    ) > /var/log/tabula-audio.log 2>&1 &
 fi
 
 # Every toolkit has its own setting for the display scale. GSK_RENDERER avoids

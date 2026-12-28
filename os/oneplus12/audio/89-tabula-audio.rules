@@ -1,0 +1,4 @@
+# The phone's sound card only offers raw links to the audio processor. Opened
+# directly they play nothing, so PulseAudio must not make outputs from them.
+# tabula-speaker serves the speaker instead. USB headsets are not affected.
+SUBSYSTEM=="sound", KERNEL=="card*", DEVPATH=="*spf_core_platform*", ENV{PULSE_IGNORE}="1"

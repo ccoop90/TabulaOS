@@ -2337,7 +2337,7 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 | MESSAGES | `messages` | Chatty (`chatty`) |
 | CAMERA | `camera` | Cheese (`cheese`) |
 | PHOTOS | `photos` | gThumb (`gthumb`) |
-| MUSIC | `music` | Lollypop (`lollypop`) |
+| ZEPHYR | `music` | Tabula Zephyr (built into the shell) |
 | MAPS | `maps` | GNOME Maps (`gnome-maps`) |
 | FILES | `files` | Thunar (`thunar`) |
 | NOTES | `notes` | Gnote (`gnote`) |
@@ -3485,6 +3485,12 @@ both the loader and Xorg, retaining the completed-frame copies. Home and
 Power off/on were confirmed on the phone. `TABULA_SPLIT_DISPLAY=1` is now a
 compile-time experiment only; thin lines may still occur on the single pipe.
 
+The panel tree allows 7.3 ms to send a picture at 60 and 120 Hz, and 9.0 ms at
+90 Hz. One pipe at the display clock's 514 MHz limit needs 8.9 ms, so only 90 Hz
+leaves enough time. `native-session.sh` switches to it once Home is up. The live
+switch worked on 2026-12-27 without driver errors, and the owner said the screen
+looks good. It also switched by itself after a restart. Do not use 120 Hz with one pipe.
+
 **Correction:** the 2026-12-25 notes said the panel offers 1080x2400 modes.
 That came from the wrong panel driver. The panel is
 `mdss_dsi_panel_AA545_P_3_A0005_dsc_cmd`, 1440x3168 in command mode. Modules do
@@ -3586,6 +3592,58 @@ that typing, the app list, Messages and the keyring prompt all work.
 These are userspace-only changes. A phone-sized X11 test is not a physical
 touchscreen test. Preserve the persistent boot request and existing keyrings
 when updating an installed system.
+
+### Tabula Zephyr and sound
+
+Zephyr, the music player built into the shell, replaced Lollypop on 2026-12-27.
+It reads the `Music` folder and plays MP3, FLAC and Ogg Vorbis itself, so music
+goes on at Home and behind other apps. On the phone it opened, listed a file and
+played it in full into a temporary recording output.
+
+PulseAudio's "Dummy Output" discards sound, so Zephyr ignores it, says that there
+is no speaker, and starts when a real output appears. Makepad did not listen for
+such changes; `pulse_audio.rs` now does. USB-C and Bluetooth sound are untested.
+
+**The built-in speaker works and starts with the phone.** The owner heard a clean
+test tone on 2026-12-27, and it started by itself after a restart that day, 19
+seconds in. The owner also said that music sounds good. The parts are in
+`os/oneplus12/audio/`.
+
+To install sound, set `TABULA_AUDIO=/path/to/bundle` for `install-native.sh`, or for
+`install-userspace.sh` and `build-rootfs.sh`, which run it. Without it they install
+everything else and warn. `install-audio.sh` checks the whole bundle before it changes
+anything. The bundle holds what cannot be in this repository:
+
+| Folder | Contents |
+| --- | --- |
+| `modules/` | The audio kernel modules, built for the phone's exact kernel, and `order`, which lists them in loading order |
+| `dsp/` | The speaker protection and effect plug-ins from the phone's `/odm/lib/rfsa/adsp` |
+| `etc/` | The phone's `acdb/` calibration, `card-defs.xml` and `tfa98xx.cnt` |
+| `lib/`, `bin/` | The AudioReach, FastRPC and tinyalsa libraries, `adsprpcd` and `tabula-speaker`, built for ARM64 |
+
+- `native-session.sh` runs `autostart-audio.sh` once Home is up. It waits until the
+  start of the phone is marked successful, and keeps a note on disk while the drivers
+  load. If that crashed the phone, the next start leaves sound out and the one after
+  tries again. The log is `/var/log/tabula-audio.log`.
+- `start-audio.sh` loads the audio modules, starts the DSP's file service and the
+  player, and adds an output called "Speaker" to PulseAudio at 40%.
+- `speaker.c` builds the Qualcomm AudioReach playback graph with the phone's
+  calibration. It refuses to play without the amplifiers' voltage and current
+  feedback, which the speaker protection needs.
+- `fastrpc-downstream.c` connects the open FastRPC library to the vendor kernel.
+- `audio_pkt_dlkm` must load with gprbus `drivers_autoprobe` off and be bound once.
+  Unbinding it loses the DSP's replies until the phone restarts.
+- Without `hdmi_dlkm`, `machine_dlkm` waits forever and no sound card appears.
+- Calibration volume `a4000000` runs backwards: 0 is full and 15 is muted.
+
+**Never use the `TFA` calibration mixer controls, and never read
+`/proc/tfa98xx-*/R`.** Even reading that file starts a calibration that writes the
+amplifiers' permanent memory.
+
+The volume keys change the volume of the current output by 5% and repeat while
+held. `volume-key-monitor.py` runs as the phone user and shows the level in a
+notification. It ignores the keys while Power is held. `native-session.sh` lets that
+user read the three button devices only; the touchscreen stays private to root.
 
 Not confirmed on the phone yet:
 

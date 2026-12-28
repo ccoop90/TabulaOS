@@ -22,7 +22,7 @@ if ! readelf -h "$1" | grep -q 'Machine:.*AArch64'; then
     echo "error: expected an ARM64 binary" >&2
     exit 1
 fi
-for asset in scripts/native-app-host.py scripts/native-app-open.py scripts/hardware-settings.py scripts/clock-service.py \
+for asset in scripts/native-app-host.py scripts/native-app-open.py scripts/hardware-settings.py scripts/clock-service.py scripts/volume-key-monitor.py \
     os/oneplus12/mobile-os-clock.service \
     os/oneplus12/mobile-os-open.desktop os/oneplus12/mobileos-mimeapps.list \
     os/oneplus12/mobileos-portals.conf \
@@ -92,6 +92,8 @@ install -m 0644 "$ROOT/scripts/hardware-settings.py" \
     /usr/local/lib/mobile-os-shell/runtime/hardware-settings.py
 install -m 0644 "$ROOT/scripts/clock-service.py" \
     /usr/local/lib/mobile-os-shell/runtime/clock-service.py
+install -m 0644 "$ROOT/scripts/volume-key-monitor.py" \
+    /usr/local/lib/mobile-os-shell/runtime/volume-key-monitor.py
 install -m 0644 "$ROOT/os/oneplus12/mobile-os-clock.service" \
     /etc/systemd/system/mobile-os-clock.service
 systemctl daemon-reload
