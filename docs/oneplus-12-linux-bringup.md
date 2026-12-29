@@ -3613,10 +3613,10 @@ anything. The bundle holds what cannot be in this repository:
 | `etc/` | The phone's `acdb/` calibration, `card-defs.xml` and `tfa98xx.cnt` |
 | `lib/`, `bin/` | The AudioReach, FastRPC and tinyalsa libraries, `adsprpcd` and `tabula-speaker`, built for ARM64 |
 
-- `native-session.sh` runs `autostart-audio.sh` once Home is up. It waits until the
-  start of the phone is marked successful, and keeps a note on disk while the drivers
-  load. If that crashed the phone, the next start leaves sound out and the one after
-  tries again. The log is `/var/log/tabula-audio.log`.
+- `native-session.sh` runs `autostart.sh` once Home is up, first for sound and then for
+  the modem. It waits until the start of the phone is marked successful, and keeps a note
+  on disk while the drivers load. If that crashed the phone, the next start leaves that
+  part out and the one after tries again. The log is `/var/log/tabula-audio.log`.
 - `start-audio.sh` loads the audio modules, starts the DSP's file service and the
   player, and adds an output called "Speaker" to PulseAudio at 40%.
 - `speaker.c` builds the Qualcomm AudioReach playback graph with the phone's
@@ -3656,8 +3656,8 @@ packages is still a manual step.
 
 ### The modem: calls and texts over LTE
 
-**Texts and calls work, but calls have no sound yet and the modem does not start by itself.**
-Do not rely on this phone for emergency calls.
+**Texts and calls work, but calls have no sound yet.** Do not rely on this phone for
+emergency calls.
 
 On 2026-12-28 the modem ran under Tabula for about ten minutes without a crash and
 accepted the SIM card. It was registered on LTE for less than a minute, then had only
@@ -3683,6 +3683,10 @@ On the evening of 2026-12-28, on the owner's carrier:
   available again within 3 seconds.
 - The modem ran for 16 minutes without a crash or a kernel fault, and the partitions with
   the phone's identity were unchanged.
+- After a restart of the phone the modem started by itself, and calls were available 63
+  seconds after the start of the kernel.
+- The modem alone was stopped and started, as the kernel does after a crash. Calls were
+  available again after 19 seconds.
 
 What to expect:
 
@@ -3694,17 +3698,26 @@ What to expect:
 - The modem always answers 63 for the largest size of its data, whatever it is asked. The
   driver sets the real limit on the phone's end of the path, so `ims-service.py` does not
   look at that number.
-- ModemManager 1.23 cannot delete a text that came over LTE ("Couldn't delete 1 parts"),
-  because the modem never stored it. It lists the text until it stops. Courier compares
-  the sender, the words and the time, so that it does not save it twice.
+- ModemManager 1.23 fails at first to delete a text that came over LTE ("Couldn't delete
+  1 parts"), because the modem never stored it. The second try works, so Courier asks
+  twice. It also compares the sender, the words and the time, so that a text that stays
+  listed is not saved again.
+- ModemManager does not find the modem again after a crash of the modem. So `start-modem
+  watch`, which runs along, starts ModemManager again when `ims-service.py` reports that
+  the modem is ready.
+
+The modem starts with the phone, about 20 seconds after sound. If the phone crashes within
+a minute of that, the next start leaves the modem out and the one after tries again. The
+logs are `/var/log/tabula-modem.log`, `tabula-ims.log` and `tabula-modem-watch.log`. To
+keep the modem off, move `/usr/local/lib/tabula-modem/bin/start-modem` away.
 
 | File | Purpose |
 | --- | --- |
-| `start-modem.sh` | `start-modem start` or `stop`. Protects the storage, loads the driver, then starts the helpers, the modem and ModemManager |
+| `start-modem.sh` | `start-modem start` or `stop`. Protects the storage, loads the driver, then starts the helpers, the modem and ModemManager. Switches off a modem that crashes three times in ten minutes |
 | `ims-service.py` | Opens the calling connection for the modem, and logs whether calls and texts are available. It refuses internet connections and never logs addresses |
 | `build-helpers.sh` | Builds `rmtfs` and `tqftpserv`, which hand the modem its storage and files. Ubuntu 24.04's versions are too old: the modem crashed about ten times in a row |
 | `85-tabula-modem.rules` | Keeps NetworkManager and ModemManager away from the data path |
-| `install-modem.sh` | Installs all of it from a bundle with `bin/rmtfs`, `bin/tqftpserv` and `modules/ipanetm.ko`, which must match the phone's exact kernel |
+| `install-modem.sh` | Installs all of it from a bundle (`TABULA_MODEM=/path/to/bundle` for `install-native.sh`) with `bin/rmtfs`, `bin/tqftpserv` and `modules/ipanetm.ko`, which must match the phone's exact kernel |
 
 Rules that protect the phone:
 
@@ -3718,10 +3731,10 @@ Rules that protect the phone:
   `0x0006` or `0x0007`). With this phone's device tree they leave the size of the receive
   buffers at zero. `ims-service.py` uses the second version (`0x89FE`), as Android does.
 - The driver also stops the kernel when the modem answers its first message wrongly.
-  Try a new version by hand, not at the start of the phone.
+  Try a new version by hand before it starts with the phone.
 
-Still open: starting the modem with the phone, incoming calls, and the sound of a call,
-which needs its own path through the audio processor.
+Still open: incoming calls, and the sound of a call, which needs its own path through the
+audio processor.
 
 ## Device safety
 

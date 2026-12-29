@@ -115,8 +115,8 @@ local session bus and other desktop services.
 **Calls and texts:** Courier places and answers calls and sends and receives SMS
 through ModemManager. On the OnePlus 12 an outgoing call, and texts in both directions,
 worked over LTE on one carrier. Incoming and emergency calls passed with a simulated
-modem only, and calls have no sound yet. The OnePlus session does not start the modem by
-itself. Without a working modem Courier says that emergency calls cannot be made. With a
+modem only, and calls have no sound yet. The OnePlus session starts the modem about 40
+seconds after the phone. Without a working modem Courier says that emergency calls cannot be made. With a
 modem but no working SIM card it still tries emergency numbers. A call does not lose a text
 that was being written. RCS is
 not implemented, and texts are always sent as SMS. MMS (picture and group

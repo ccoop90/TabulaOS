@@ -50,6 +50,7 @@ CALL_AUDIO = "org.mobian_project.CallAudio"
 PROPERTIES = "org.freedesktop.DBus.Properties"
 SECRETS = "org.freedesktop.secrets"
 
+MODEM_ON = 6  # This state and those above it.
 CALL_STATES = {1: "dialing", 2: "ringing", 3: "incoming", 4: "active", 5: "held",
                6: "incoming", 7: "ended"}
 SMS_RECEIVED = 3
@@ -360,8 +361,7 @@ class Modem:
                         MM, interface, member, path, None, Gio.DBusSignalFlags.NONE,
                         lambda _b, _s, _p, _i, _m, values, handler=handler: handler(*values.unpack())))
         if path and changed:
-            if MESSAGING in features:
-                self.call(path, MESSAGING, "List", done=self.read_texts)
+            self.list_texts()
             if VOICE in features:
                 self.call(path, VOICE, "ListCalls",
                           done=lambda paths: [self.add_call(path) for path in paths])
@@ -369,7 +369,10 @@ class Modem:
 
     def modem_changed(self, interface, values, _):
         if interface == MODEM:
+            before = self.properties.get("State", 0)
             self.properties.update(values)
+            if before < MODEM_ON:
+                self.list_texts()
             self.courier.changed()
 
     def problem(self, feature=None):
@@ -394,6 +397,11 @@ class Modem:
 
     # Texts
 
+    def list_texts(self):
+        # ModemManager announces texts before the modem is on, but does not list or delete them.
+        if MESSAGING in self.properties["features"] and self.properties.get("State", 0) >= MODEM_ON:
+            self.call(self.path, MESSAGING, "List", done=self.read_texts)
+
     def read_texts(self, paths):
         for path in paths:
             self.read_text(path)
@@ -407,19 +415,26 @@ class Modem:
                     self.watch_text(path)
                 return
             self.receiving.discard(path)
-            if path in self.saved:  # Announced and listed at the same time.
-                return
-            try:
-                at = datetime.fromisoformat(values.get("Timestamp", "")).timestamp()
-            except ValueError:
-                at = time.time()
-            body = readable(values.get("Text"), bytes(values.get("Data", ())))
-            if body is not None:
-                self.courier.text_received(values.get("Number") or "Unknown", body, at)
-            self.saved.add(path)
+            if path not in self.saved:
+                self.save_text(values)
+                self.saved.add(path)
             # Only now, since a text that was not saved must stay on the modem.
-            self.call(self.path, MESSAGING, "Delete", GLib.Variant("(o)", (path,)))
+            self.delete_text(self.path, path)
         self.call(path, PROPERTIES, "GetAll", GLib.Variant("(s)", (SMS,)), read)
+
+    def save_text(self, values):
+        try:
+            at = datetime.fromisoformat(values.get("Timestamp", "")).timestamp()
+        except ValueError:
+            at = time.time()
+        body = readable(values.get("Text"), bytes(values.get("Data", ())))
+        if body is not None:
+            self.courier.text_received(values.get("Number") or "Unknown", body, at)
+
+    def delete_text(self, modem, path):
+        """ModemManager 1.23 fails at first if the text came over LTE: the modem never stored it."""
+        arguments = MESSAGING, "Delete", GLib.Variant("(o)", (path,))
+        self.call(modem, *arguments, failed=lambda _: self.call(modem, *arguments))
 
     def watch_text(self, path):
         def changed(_bus, _sender, _path, _interface, _member, values):
@@ -1197,7 +1212,7 @@ class Courier:
     # Calls and texts
 
     def text_received(self, number, body, at):
-        # ModemManager 1.23 cannot delete texts that came over LTE. It lists them until it stops.
+        # A text that could not be deleted is still listed after a restart.
         if self.store.has_text(number, body, at):
             return
         self.store.add_text(number, body, True, at, "received", False)

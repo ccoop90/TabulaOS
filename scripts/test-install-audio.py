@@ -43,7 +43,7 @@ class AudioInstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for name in self.files + ["modules/order"]:
             self.assertTrue((self.audio / name).is_file(), name)
-        for name in ("start-audio", "autostart-audio", "tabula-speaker", "adsprpcd"):
+        for name in ("start-audio", "tabula-speaker", "adsprpcd"):
             self.assertEqual((self.audio / "bin" / name).stat().st_mode & 0o777, 0o755)
         for name in ("etc/tabula-audio/card-defs.xml", "etc/tabula-audio/acdb/acdb_cal.acdb",
                      "etc/udev/rules.d/89-tabula-audio.rules",

@@ -21,7 +21,8 @@ COMMANDS = {
         [ ! -e "$T/fault" ] || echo "BUG: something broke" >> "$S/dev/kmsg"''',
     "dmesg": 'if [ "${1:-}" = -W ]; then exec tail -n +1 -f "$T/crashes"; else cat "$S/dev/kmsg"; fi',
     "stdbuf": 'shift; exec "$@"',
-    "udevadm": "", "ip": "", "pkill": "", "sync": "", "pgrep": "exit 1",
+    "pkill": 'old=$S/run/tabula-modem/modem-manager.pid; [ ! -s "$old" ] || kill -TERM "-$(cat "$old")"',
+    "udevadm": "", "ip": "", "sync": "", "pgrep": "exit 1",
     "ModemManager": "exec sleep 60",
 }
 HELPERS = {
@@ -202,6 +203,32 @@ class StartModemTests(unittest.TestCase):
         self.assertEqual(self.state(), "stop")
         self.assertIn("three times in ten minutes",
                       (self.system / "var/log/tabula-modem-watch.log").read_text())
+
+    def test_modem_manager_starts_again_when_the_modem_is_back(self):
+        def starts():
+            return len([line for line in self.calls() if line.startswith("ModemManager")])
+
+        def write(*lines):
+            with open(self.system / "var/log/tabula-ims.log", "a") as log:
+                log.write("".join(f"[2.0] ims: {line}\n" for line in lines))
+
+        connected = "the data path to the modem is ready", "calling system: registered"
+        self.run_script()
+        write(*connected)
+        time.sleep(0.4)
+        self.assertEqual(starts(), 1)
+        for times in (2, 3):
+            write("the modem stopped; its connections are gone", "the modem is ready", *connected)
+            for _ in range(50):
+                if starts() == times:
+                    break
+                time.sleep(0.1)
+            time.sleep(0.2)
+            self.assertEqual(starts(), times)
+            self.assertEqual(self.calls().count("pkill -TERM -x ModemManager"), times)
+            self.assertIn("modem-manager", self.alive())
+        self.run_script("stop")
+        self.assertEqual(self.alive(), ["modem-manager"])
 
     def test_starts_again_after_a_stop(self):
         self.run_script()

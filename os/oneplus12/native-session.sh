@@ -59,14 +59,17 @@ fi
         echo "error: the screen stays at 60 Hz" >&2
 ) &
 
-# The speaker needs Home's PulseAudio and the audio processor, so it comes last.
-audio=/usr/local/lib/tabula-audio/bin/autostart-audio
-if [ -x "$audio" ]; then
-    (
-        timeout 60 xdotool search --sync --onlyvisible --class '^mobile-os-shell$' >/dev/null
-        exec "$audio"
-    ) > /var/log/tabula-audio.log 2>&1 &
-fi
+# Sound and the modem load drivers, so they come last and one after the other: a crash
+# then shows which of them caused it. Sound also needs Home's PulseAudio.
+autostart() { # its name, how long a crash counts as its fault, its program, what it needs
+    [ ! -x "$3" ] || "$library/autostart.sh" "$@" > "/var/log/tabula-$1.log" 2>&1 || :
+}
+(
+    timeout 60 xdotool search --sync --onlyvisible --class '^mobile-os-shell$' >/dev/null || :
+    autostart audio 20 /usr/local/lib/tabula-audio/bin/start-audio \
+        /sys/class/power_supply/battery/capacity /sys/bus/gprbus
+    autostart modem 60 /usr/local/lib/tabula-modem/bin/start-modem /sys/module/ipam
+) &
 
 # Every toolkit has its own setting for the display scale. GSK_RENDERER avoids
 # Mesa's software renderer, which leaves part of a resized window undrawn here.

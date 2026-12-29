@@ -24,6 +24,7 @@ install -D -m 0644 "$SCRIPT_DIR/tabula-network.conf" \
 # Keep the name the Wi-Fi driver gives its device.
 mkdir -p "$ROOT/etc/udev/rules.d"
 ln -sf /dev/null "$ROOT/etc/udev/rules.d/80-net-setup-link.rules"
+install -D -m 0755 "$SCRIPT_DIR/autostart.sh" "$LIBRARY/autostart.sh"
 install -D -m 0755 "$SCRIPT_DIR/native-session.sh" "$LIBRARY/native-session.sh"
 install -D -m 0755 "$SCRIPT_DIR/native-xserver.sh" "$LIBRARY/native-xserver.sh"
 install -D -m 0755 "$SCRIPT_DIR/native-hardware.sh" "$LIBRARY/native-hardware.sh"
@@ -34,11 +35,16 @@ install -D -m 0755 "$SCRIPT_DIR/native-self-test.py" "$LIBRARY/native-self-test.
 if [ -n "${QBOOTCTL:-}" ]; then
     install -D -m 0755 "$QBOOTCTL" "$ROOT/usr/local/sbin/qbootctl"
 fi
-# The speaker needs files from the phone's maker, which are kept outside this repository.
+# Sound and the modem need files that are kept outside this repository.
 if [ -n "${TABULA_AUDIO:-}" ]; then
     sh "$SCRIPT_DIR/audio/install-audio.sh" "$ROOT" "$TABULA_AUDIO"
-elif [ ! -x "$ROOT/usr/local/lib/tabula-audio/bin/autostart-audio" ]; then
+elif [ ! -x "$ROOT/usr/local/lib/tabula-audio/bin/start-audio" ]; then
     echo "warning: no speaker files; set TABULA_AUDIO to the audio bundle for sound" >&2
+fi
+if [ -n "${TABULA_MODEM:-}" ]; then
+    sh "$SCRIPT_DIR/modem/install-modem.sh" "$ROOT" "$TABULA_MODEM"
+elif [ ! -x "$ROOT/usr/local/lib/tabula-modem/bin/start-modem" ]; then
+    echo "warning: no modem files; set TABULA_MODEM to the modem bundle for calls and texts" >&2
 fi
 "$CC" -s -O2 -Wall -Wextra -o "$LIBRARY/wifi-address" "$SCRIPT_DIR/wifi-address.c"
 "$CC" -shared -fPIC -s -O2 -Wall -Wextra -Wa,-I"$SCRIPT_DIR" \

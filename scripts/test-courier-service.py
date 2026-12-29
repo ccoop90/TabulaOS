@@ -57,7 +57,8 @@ class FakeModem:
     def __init__(self, bus, state=8):
         self.bus, self.state = bus, state
         self.objects, self.log, self.count = {}, [], 0
-        self.fail_send = self.fail_delete = False
+        self.fail_send = False
+        self.refuse_delete = 0  # How often it refuses for each text.
         self.node = Gio.DBusNodeInfo.new_for_xml(NODE)
         self.register("/org/freedesktop/ModemManager1", "org.freedesktop.DBus.ObjectManager")
         self.register(MODEM_PATH, courier.MESSAGING, courier.VOICE)
@@ -77,6 +78,11 @@ class FakeModem:
     def signal(self, path, interface, member, arguments):
         self.bus.emit_signal(None, path, interface, member, arguments)
 
+    def set_state(self, state):
+        self.state = state
+        self.signal(MODEM_PATH, courier.PROPERTIES, "PropertiesChanged", GLib.Variant(
+            "(sa{sv}as)", (courier.MODEM, {"State": GLib.Variant("i", state)}, [])))
+
     def set_call(self, path, state):
         old = self.objects[path]["State"].unpack()
         self.objects[path]["State"] = GLib.Variant("i", state)
@@ -89,11 +95,11 @@ class FakeModem:
         self.signal(MODEM_PATH, courier.VOICE, "CallAdded", GLib.Variant("(o)", (path,)))
         return path
 
-    def incoming_text(self, number, text, state=3, data=b"", second=0):
+    def incoming_text(self, number, text, state=3, data=b"", at="2026-12-20T10:00:00+00"):
         path = self.add("SMS", courier.SMS, {
             "Number": GLib.Variant("s", number), "Text": GLib.Variant("s", text),
             "Data": GLib.Variant("ay", data), "State": GLib.Variant("u", state),
-            "Timestamp": GLib.Variant("s", f"2026-12-20T10:00:{second:02}+00")})
+            "Timestamp": GLib.Variant("s", at)})
         self.signal(MODEM_PATH, courier.MESSAGING, "Added", GLib.Variant("(ob)", (path, True)))
         return path
 
@@ -105,10 +111,12 @@ class FakeModem:
             invocation.return_value(GLib.Variant("(a{oa{sa{sv}}})", ({MODEM_PATH: {
                 courier.MODEM: {"State": GLib.Variant("i", self.state)},
                 courier.MESSAGING: {}, courier.VOICE: {}}},)))
+        elif method in ("List", "Delete") and self.state < 6:
+            invocation.return_dbus_error(MM + ".Error.Core.WrongState", "modem in enabling state")
         elif method in ("List", "ListCalls"):
             kind = "/SMS/" if method == "List" else "/Call/"
             invocation.return_value(GLib.Variant("(ao)", ([one for one in self.objects if kind in one],)))
-        elif method == "Delete" and self.fail_delete:
+        elif method == "Delete" and self.log.count((method, *values)) <= self.refuse_delete:
             invocation.return_dbus_error(MM + ".Error.Core.Failed", "Couldn't delete 1 parts from this SMS")
         elif method in ("Delete", "DeleteCall"):
             self.objects.pop(values[0], None)
@@ -281,15 +289,51 @@ class ModemTests(unittest.TestCase):
                          [("Delete", path) for path in paths])
         self.assertEqual(self.modem.objects, {})
 
+    def test_a_text_that_came_over_lte_is_deleted_at_the_second_try(self):
+        self.modem.refuse_delete = 1
+        path = self.modem.incoming_text("+15550100100", "Hello")
+        self.wait(lambda e: e["event"] == "thread")
+        self.settle()
+        self.assertEqual(self.modem.log.count(("Delete", path)), 2)
+        self.assertEqual(self.modem.objects, {})
+
+    def test_a_text_that_came_while_the_modem_was_starting_is_deleted_later(self):
+        self.modem.set_state(5)
+        self.wait(lambda e: e["event"] == "state" and "starting" in e["text_problem"])
+        path = self.modem.incoming_text("+15550100100", "Hello")
+        self.wait(lambda e: e["event"] == "thread")
+        self.settle()
+        self.assertIn(path, self.modem.objects)
+        self.modem.set_state(8)
+        self.wait(lambda e: e["event"] == "state" and not e["text_problem"])
+        self.settle()
+        self.assertEqual(self.modem.objects, {})
+        self.ask(do="read_thread", number="+15550100100")
+        thread = self.wait(lambda e: e["event"] == "thread")
+        self.assertEqual([text["body"] for text in thread["texts"]], ["Hello"])
+
+    def test_a_text_without_a_time_is_saved_once(self):
+        self.modem.refuse_delete = 99
+        self.modem.incoming_text("+15550100100", "Hello", at="")
+        self.wait(lambda e: e["event"] == "thread")
+        # Courier lists the texts again when the modem comes back on.
+        for state in (5, 8):
+            self.modem.set_state(state)
+            self.settle()
+        self.assertEqual(sum(entry[0] == "List" for entry in self.modem.log), 2)
+        self.ask(do="read_thread", number="+15550100100")
+        thread = self.wait(lambda e: e["event"] == "thread")
+        self.assertEqual([text["body"] for text in thread["texts"]], ["Hello"])
+
     def test_texts_the_modem_keeps_are_not_saved_again(self):
-        self.modem.fail_delete = True
+        self.modem.refuse_delete = 99
         self.modem.incoming_text("+15550100100", "Same words")
         self.wait(lambda e: e["event"] == "thread")
         self.ask(do="read_thread", number="+15550100100")
         self.wait(lambda e: e["event"] == "state" and e["threads"] and not e["threads"][0]["unread"])
         self.stop()
         # This one came while Courier was not running, with the same words a second later.
-        self.modem.incoming_text("+15550100100", "Same words", second=1)
+        self.modem.incoming_text("+15550100100", "Same words", at="2026-12-20T10:00:01+00")
         self.start()
         self.wait(lambda e: e["event"] == "state" and e["threads"] and e["threads"][0]["unread"])
         self.settle()

@@ -13,6 +13,8 @@ run=$system/run/tabula-modem
 logs=$system/var/log
 settle=${TABULA_MODEM_SETTLE:-3}
 mark="tabula-modem: start $$"
+# What ims-service writes. "The data path to the modem is ready" is another message.
+ready="ims: the modem is ready"
 
 say() { echo "[$(cut -d' ' -f1 /proc/uptime)] tabula-modem: $*"; }
 die() { say "$*" >&2; exit 1; }
@@ -97,6 +99,30 @@ watch_for_crashes() {
     done
 }
 
+# ModemManager looks for modems only when it starts.
+start_modem_manager() {
+    pkill -TERM -x ModemManager
+    tries=0
+    while pgrep -x ModemManager > /dev/null && [ "$tries" -lt 50 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    helper modem-manager ModemManager
+}
+
+# So it has to start again when the kernel restarted the modem. start() sees to the
+# first time.
+watch_for_returns() {
+    tail -n +1 -f "$logs/tabula-ims.log" | grep --line-buffered "$ready" | {
+        read -r line
+        while read -r line; do
+            sleep "$settle"
+            start_modem_manager
+            say "the modem is back"
+        done
+    }
+}
+
 # This driver has to be there before the modem starts. Its interface, rmnet_ipa0,
 # goes away whenever the modem stops, and comes back by itself after a new start.
 load_data_path() {
@@ -142,25 +168,19 @@ start() {
     sync
     echo start > "$modem/state" || { stop; die "the modem did not start"; }
     tries=0
-    until grep -q "the modem is ready" "$logs/tabula-ims.log"; do
+    until grep -q "$ready" "$logs/tabula-ims.log"; do
         tries=$((tries + 1))
         [ "$tries" -le "${TABULA_MODEM_WAIT:-600}" ] || { stop; die "the modem gave no sign of life"; }
         sleep 0.1
     done
     sleep "$settle"
 
-    # ModemManager looks for modems only when it starts, and wants one to have a
-    # network interface. It must not touch the real one, so this stands in for it.
+    # ModemManager wants a modem to have a network interface. It must not touch the
+    # real one, so this stands in for it.
     ip link add modem-none type dummy
     udevadm trigger --action=add "$system/sys/class/net/modem-none"
     udevadm settle --timeout=5
-    pkill -TERM -x ModemManager
-    tries=0
-    while pgrep -x ModemManager > /dev/null && [ "$tries" -lt 50 ]; do
-        sleep 0.1
-        tries=$((tries + 1))
-    done
-    helper modem-manager ModemManager
+    start_modem_manager
     if kernel_fault; then
         say "the modem runs, but the kernel reported a fault" >&2
         exit 3
@@ -193,6 +213,6 @@ done
 case ${1:-start} in
     start) start ;;
     stop) stop ;;
-    watch) watch_for_crashes ;;
+    watch) watch_for_returns & watch_for_crashes ;;
     *) die "usage: start-modem [start|stop]" ;;
 esac

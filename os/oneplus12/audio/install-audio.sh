@@ -70,7 +70,6 @@ install -D -m 0644 "$SCRIPT_DIR/tabula-audio.pa" \
 mkdir -p "$ROOT/var/lib/tabula-audio"
 [ -e "$ROOT/var/lib/tabula-audio/acdb_cal.acdbdelta" ] ||
     : > "$ROOT/var/lib/tabula-audio/acdb_cal.acdbdelta"
-install -D -m 0755 "$SCRIPT_DIR/start-audio.sh" "$AUDIO/bin/start-audio"
 # Last, because its presence is what makes the phone start sound.
-install -D -m 0755 "$SCRIPT_DIR/autostart-audio.sh" "$AUDIO/bin/autostart-audio"
+install -D -m 0755 "$SCRIPT_DIR/start-audio.sh" "$AUDIO/bin/start-audio"
 echo "Speaker files installed; sound starts with the phone."
