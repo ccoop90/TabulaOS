@@ -57,7 +57,7 @@ class FakeModem:
     def __init__(self, bus, state=8):
         self.bus, self.state = bus, state
         self.objects, self.log, self.count = {}, [], 0
-        self.fail_send = False
+        self.fail_send = self.fail_delete = False
         self.node = Gio.DBusNodeInfo.new_for_xml(NODE)
         self.register("/org/freedesktop/ModemManager1", "org.freedesktop.DBus.ObjectManager")
         self.register(MODEM_PATH, courier.MESSAGING, courier.VOICE)
@@ -89,10 +89,11 @@ class FakeModem:
         self.signal(MODEM_PATH, courier.VOICE, "CallAdded", GLib.Variant("(o)", (path,)))
         return path
 
-    def incoming_text(self, number, text, state=3):
+    def incoming_text(self, number, text, state=3, data=b"", second=0):
         path = self.add("SMS", courier.SMS, {
             "Number": GLib.Variant("s", number), "Text": GLib.Variant("s", text),
-            "Timestamp": GLib.Variant("s", "2026-12-20T10:00:00+00"), "State": GLib.Variant("u", state)})
+            "Data": GLib.Variant("ay", data), "State": GLib.Variant("u", state),
+            "Timestamp": GLib.Variant("s", f"2026-12-20T10:00:{second:02}+00")})
         self.signal(MODEM_PATH, courier.MESSAGING, "Added", GLib.Variant("(ob)", (path, True)))
         return path
 
@@ -107,6 +108,8 @@ class FakeModem:
         elif method in ("List", "ListCalls"):
             kind = "/SMS/" if method == "List" else "/Call/"
             invocation.return_value(GLib.Variant("(ao)", ([one for one in self.objects if kind in one],)))
+        elif method == "Delete" and self.fail_delete:
+            invocation.return_dbus_error(MM + ".Error.Core.Failed", "Couldn't delete 1 parts from this SMS")
         elif method in ("Delete", "DeleteCall"):
             self.objects.pop(values[0], None)
             invocation.return_value(None)
@@ -277,6 +280,37 @@ class ModemTests(unittest.TestCase):
         self.assertEqual([entry for entry in self.modem.log if entry[0] == "Delete"],
                          [("Delete", path) for path in paths])
         self.assertEqual(self.modem.objects, {})
+
+    def test_texts_the_modem_keeps_are_not_saved_again(self):
+        self.modem.fail_delete = True
+        self.modem.incoming_text("+15550100100", "Same words")
+        self.wait(lambda e: e["event"] == "thread")
+        self.ask(do="read_thread", number="+15550100100")
+        self.wait(lambda e: e["event"] == "state" and e["threads"] and not e["threads"][0]["unread"])
+        self.stop()
+        # This one came while Courier was not running, with the same words a second later.
+        self.modem.incoming_text("+15550100100", "Same words", second=1)
+        self.start()
+        self.wait(lambda e: e["event"] == "state" and e["threads"] and e["threads"][0]["unread"])
+        self.settle()
+        self.ask(do="read_thread", number="+15550100100")
+        thread = self.wait(lambda e: e["event"] == "thread" and len(e["texts"]) != 1)
+        self.assertEqual([text["body"] for text in thread["texts"]], ["Same words"] * 2)
+        self.assertEqual(len(self.modem.objects), 2)
+
+    def test_messages_for_the_phones_software_are_not_shown_but_picture_messages_are(self):
+        # A network asks the phone to contact its device management, and nobody should see that.
+        managing = self.modem.incoming_text("+15550100101", "", data=b"\x01\x06\x03\xc4\xaf\x87" + bytes(39))
+        self.modem.incoming_text("+15550100100", "", data=b"\x02\x06\x07\xbe\xaf\x84\x8d\x01\x8c\x82")
+        thread = self.wait(lambda e: e["event"] == "thread")
+        self.assertEqual([text["body"] for text in thread["texts"]],
+                         ["[A picture message, which Courier cannot show]"])
+        self.settle()
+        self.assertIn(("Delete", managing), self.modem.log)
+        self.assertEqual(self.modem.objects, {})
+        self.ask(do="read_thread", number="+15550100100")
+        state = self.wait(lambda e: e["event"] == "state" and not e["threads"][0]["unread"])
+        self.assertEqual([thread["number"] for thread in state["threads"]], ["+15550100100"])
 
     def test_long_text_is_read_once_it_is_complete(self):
         path = self.modem.incoming_text("+15550100100", "Part", state=2)
@@ -529,6 +563,18 @@ class PlainTests(unittest.TestCase):
         self.assertEqual(courier.number_key("+1 (555) 010-0100"), courier.number_key("5550100100"))
         self.assertEqual(courier.number_key("MyBank"), "MYBANK")
         self.assertNotEqual(courier.number_key("12345"), courier.number_key("22345"))
+
+    def test_picture_messages_are_told_from_other_data(self):
+        shown = "[A picture message, which Courier cannot show]"
+        name = b"application/vnd.wap.mms-message\x00"
+        for start in (b"\x07\xbe", b"\x81\x07\xbe", b"\x07\x03\xbe\x83\x99", b"\x40" + name,
+                      b"\x40\x1f\x20" + name):
+            self.assertEqual(courier.readable("", b"\x0a\x06" + start + b"\xaf\x84"), shown, start)
+        for data in (b"\x01\x06\x03\xc4\xaf\x87\xbe", b"\x01\x07\x07\xbe", b"\x01\x06\x07\xae\xbe",
+                     b"\x01\x06", b"\x01", b"\xbe" * 45, b"BEGIN:VCARD"):
+            self.assertIsNone(courier.readable("", data), data)
+        self.assertEqual(courier.readable("Hi", b"\x01"), "Hi")
+        self.assertEqual(courier.readable("", b""), "[An empty text]")
 
     def test_dialable_rejects_what_is_not_a_number(self):
         self.assertEqual(courier.dialable("+44 20 7946 0000"), "+442079460000")

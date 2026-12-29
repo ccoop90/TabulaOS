@@ -95,6 +95,11 @@ Home has one Courier slate for all of these, and the app list has one COURIER ti
 shows a call in progress, missed calls, and new texts and email, and opens the Inbox, where calls,
 texts and email are listed together. Missed calls stay marked there until Courier is left.
 
+Home's Settings slate opens Settings. It shows the state of Wi-Fi, the mobile signal, mobile data,
+roaming, Bluetooth, NFC and airplane mode; what is on is bright. `hardware-settings.py watch` follows
+NetworkManager, ModemManager and BlueZ for it, and reports only changes. A radio that Linux does not
+offer is "Unavailable". There is no airplane mode switch yet: it counts as on when every radio is off.
+
 Courier uses the Evolution Data Server address book, which GNOME apps can use too. Native link
 and attachment handoff covers supported HTTP(S), email, SMS, geographic,
 folder and file requests; telephone, SMS and email links fill in a draft in Courier. App windows
@@ -108,15 +113,16 @@ not a claim of security isolation between applications: clients share the
 local session bus and other desktop services.
 
 **Calls and texts:** Courier places and answers calls and sends and receives SMS
-through ModemManager. This passed with a simulated modem only; calls, emergency
-calls, call audio and SMS are unverified on the OnePlus modem and on any carrier.
-The native OnePlus session does not start the modem yet, so neither calls nor texts work
-there. Without a working modem Courier says that emergency calls cannot be made. With a
+through ModemManager. On the OnePlus 12 an outgoing call, and texts in both directions,
+worked over LTE on one carrier. Incoming and emergency calls passed with a simulated
+modem only, and calls have no sound yet. The OnePlus session does not start the modem by
+itself. Without a working modem Courier says that emergency calls cannot be made. With a
 modem but no working SIM card it still tries emergency numbers. A call does not lose a text
 that was being written. RCS is
 not implemented, and texts are always sent as SMS. MMS (picture and group
-messages) is not supported. A text that fails stays in its conversation and is
-sent again with a tap. Conversations and the call list can be deleted.
+messages) is not supported: a note says that a picture message came. Messages that a
+network sends to the phone's software are not shown. A text that fails stays in its
+conversation and is sent again with a tap. Conversations and the call list can be deleted.
 
 An incoming call lights a blanked OnePlus screen, and a missed one blanks it
 again. `native-init.c` does this, so it needs a newly installed boot image; it is

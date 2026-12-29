@@ -2851,7 +2851,7 @@ the home-screen UI:
 | --- | --- | --- |
 | Wi-Fi | iwd D-Bus service, reusing the Makepad WM adapter where the WM is used | Not validated; requires a working kernel driver, matching firmware, and iwd on the device |
 | Bluetooth | BlueZ D-Bus service, with the matching kernel driver and firmware | Not validated; controller discovery and pairing must be tested on-device |
-| Calls and SMS | ModemManager D-Bus API, with the modem exposed through a supported Linux modem protocol/driver | The modem registers on LTE, but no call or text has worked yet; see [the modem](#the-modem-calls-and-texts-over-lte) |
+| Calls and SMS | ModemManager D-Bus API, with the modem exposed through a supported Linux modem protocol/driver | Texts and calls work over LTE, but calls have no sound yet; see [the modem](#the-modem-calls-and-texts-over-lte) |
 | NFC | Linux NFC/NCI kernel support plus a compatible userspace service/client | Unknown; device driver, firmware, and supported NFC operations must be established |
 | RCS | No generic Linux service can be assumed | Not implemented; requires a compatible carrier IMS/RCS stack and modem integration, which may be proprietary and region/carrier dependent |
 
@@ -3656,8 +3656,8 @@ packages is still a manual step.
 
 ### The modem: calls and texts over LTE
 
-**No call or text has worked yet, and the modem does not start by itself.** Do not rely
-on this phone for emergency calls.
+**Texts and calls work, but calls have no sound yet and the modem does not start by itself.**
+Do not rely on this phone for emergency calls.
 
 On 2026-12-28 the modem ran under Tabula for about ten minutes without a crash and
 accepted the SIM card. It was registered on LTE for less than a minute, then had only
@@ -3670,17 +3670,33 @@ limited service. Android's drivers and services showed two missing parts:
   has the calling system inside, but asks the phone to open the connection and to report
   its address. On Android `ims-dataservice-daemon` does this; here it is `ims-service.py`.
 
-The first trial with both, the same evening, ran for about six minutes without a crash or
-a kernel fault. The driver loaded, the modem registered on its home LTE network, and it
-asked service 770 for the `ims` connection every five seconds. The connection was not
-opened: `ims-service.py` rejected the modem's answer about the data format. The modem
-always answers 63 for the largest size, whatever it is asked. The driver sets the real
-limit on the phone's end of the path, so the service no longer looks at that number. The
-corrected version is tested on a PC only.
+With both, calls and texts are available about 20 seconds after `start-modem start`.
+On the evening of 2026-12-28, on the owner's carrier:
 
-The modem looks for service 770 once, when it starts. **After `ims-service.py` is
-restarted, the modem has to be stopped and started too**; turning the radio off and on is
-not enough.
+- The first call from Tabula rang after 2 seconds and was answered after 6. Tabula ended
+  it 6 seconds later, and Courier listed it.
+- A text was sent from Courier, and the answer arrived ten seconds later.
+- The network also sent messages without words, which ask the phone to contact the
+  carrier's device management. More come every few minutes because nothing answers.
+  Courier leaves them out.
+- After the radio was switched off and on in the way Settings does it, calls were
+  available again within 3 seconds.
+- The modem ran for 16 minutes without a crash or a kernel fault, and the partitions with
+  the phone's identity were unchanged.
+
+What to expect:
+
+- About ten seconds after the connection first opens it closes once, while ModemManager
+  sets up the modem. It is back about four seconds later.
+- The modem looks for service 770 once, when it starts. **After `ims-service.py` is
+  restarted, the modem has to be stopped and started too**; turning the radio off and on
+  is not enough.
+- The modem always answers 63 for the largest size of its data, whatever it is asked. The
+  driver sets the real limit on the phone's end of the path, so `ims-service.py` does not
+  look at that number.
+- ModemManager 1.23 cannot delete a text that came over LTE ("Couldn't delete 1 parts"),
+  because the modem never stored it. It lists the text until it stops. Courier compares
+  the sender, the words and the time, so that it does not save it twice.
 
 | File | Purpose |
 | --- | --- |
@@ -3704,9 +3720,8 @@ Rules that protect the phone:
 - The driver also stops the kernel when the modem answers its first message wrongly.
   Try a new version by hand, not at the start of the phone.
 
-Still open: opening the `ims` connection on the phone, starting the modem with the phone, sending texts over
-IMS with ModemManager, and the sound of a call, which needs its own path through the
-audio processor.
+Still open: starting the modem with the phone, incoming calls, and the sound of a call,
+which needs its own path through the audio processor.
 
 ## Device safety
 

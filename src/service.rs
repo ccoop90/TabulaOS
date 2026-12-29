@@ -1,9 +1,10 @@
-//! The connection to `courier-service.py`, which does the talking to modem and mail servers.
+//! The connection to a helper in `scripts/` that runs as long as the shell does. Both write
+//! lines of JSON.
 
 use makepad_widgets::SignalToUI;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -22,21 +23,19 @@ struct Running {
     events: Receiver<Value>,
 }
 
-fn program() -> PathBuf {
-    if let Some(path) = std::env::var_os("MOBILE_OS_COURIER_SERVICE") {
-        return PathBuf::from(path);
-    }
-    let installed = PathBuf::from("/usr/local/lib/mobile-os-shell/runtime/courier-service.py");
+/// Where a helper is installed or, in development, where its source is.
+pub fn helper(name: &str) -> PathBuf {
+    let installed = Path::new("/usr/local/lib/mobile-os-shell/runtime").join(name);
     if installed.is_file() {
         installed
     } else {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/courier-service.py")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts").join(name)
     }
 }
 
 impl Service {
-    /// Starts the service, or starts it again after it stopped. Incoming calls depend on it.
-    pub fn keep_running(&mut self) -> Result<(), String> {
+    /// Starts the service, or starts it again after it stopped.
+    pub fn keep_running(&mut self, name: &str, arguments: &[&str]) -> Result<(), String> {
         if self.running.is_some()
             || self.last_start.is_some_and(|start| start.elapsed() < RESTART_AFTER)
         {
@@ -44,17 +43,18 @@ impl Service {
         }
         self.last_start = Some(Instant::now());
         let mut process = Command::new("/usr/bin/python3")
-            .arg(program())
+            .arg(helper(name))
+            .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("Courier's service cannot start: {error}"))?;
+            .map_err(|error| format!("{name} cannot start: {error}"))?;
         let (Some(input), Some(output)) = (process.stdin.take(), process.stdout.take()) else {
-            return Err("Courier's service has no connection.".to_string());
+            return Err(format!("{name} has no connection."));
         };
         let (sender, events) = mpsc::channel();
         std::thread::Builder::new()
-            .name("courier-events".to_string())
+            .name("service-events".to_string())
             .spawn(move || {
                 for line in BufReader::new(output).lines().map_while(Result::ok) {
                     match serde_json::from_str(&line) {
@@ -63,14 +63,14 @@ impl Service {
                                 break;
                             }
                         }
-                        Err(error) => eprintln!("mobile-os-shell: Courier: bad event: {error}"),
+                        Err(error) => eprintln!("mobile-os-shell: bad event from a service: {error}"),
                     }
                     SignalToUI::set_ui_signal();
                 }
                 drop(sender);
                 SignalToUI::set_ui_signal();
             })
-            .map_err(|error| format!("Courier's service has no reader: {error}"))?;
+            .map_err(|error| format!("{name} has no reader: {error}"))?;
         self.running = Some(Running { process, input, events });
         Ok(())
     }
@@ -101,9 +101,9 @@ impl Service {
         let running = self
             .running
             .as_mut()
-            .ok_or("Courier's service is not running. It will be started again shortly.")?;
+            .ok_or("The service is not running. It will be started again shortly.")?;
         writeln!(running.input, "{request}")
             .and_then(|()| running.input.flush())
-            .map_err(|error| format!("Courier's service does not answer: {error}"))
+            .map_err(|error| format!("The service does not answer: {error}"))
     }
 }

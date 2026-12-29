@@ -18,6 +18,7 @@ mod power;
 use native_apps::NativeApps;
 mod battery;
 mod clock;
+mod service;
 mod settings;
 use settings::HardwareSettings;
 mod storage;
@@ -276,6 +277,19 @@ script_mod! {
                 sdf.fill(self.slate_ink)
                 return sdf.result
             }
+        }
+    }
+
+    // One of the states in the Settings slate.
+    let RadioState = View{
+        width: Fill height: Fit flow: Down spacing: 2
+        name := Label{
+            width: Fill height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis
+            draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+        }
+        state := Label{
+            width: Fill height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis text: "Unknown"
+            draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 11}}
         }
     }
 
@@ -1412,9 +1426,32 @@ script_mod! {
                                     }
                                 }
                                 slate_remus := SlateCommunication{height: 96 text: "REMUS"}
+                                View{
+                                    width: Fill height: 144 flow: Overlay
+                                    slate_settings := SlateTile{text: "SETTINGS"}
+                                    // Over the button, which still gets every tap.
+                                    View{
+                                        width: Fill height: Fill flow: Down spacing: 12
+                                        padding: Inset{left: 14 right: 14 top: 44 bottom: 0}
+                                        View{
+                                            width: Fill height: Fit flow: Right spacing: 8
+                                            radio_wifi := RadioState{name +: {text: "Wi-Fi"}}
+                                            radio_signal := RadioState{name +: {text: "Signal"}}
+                                            radio_data := RadioState{name +: {text: "Mobile data"}}
+                                            radio_roaming := RadioState{name +: {text: "Roaming"}}
+                                        }
+                                        View{
+                                            width: Fill height: Fit flow: Right spacing: 8
+                                            radio_bluetooth := RadioState{name +: {text: "Bluetooth"}}
+                                            radio_nfc := RadioState{name +: {text: "NFC"}}
+                                            radio_airplane := RadioState{name +: {text: "Airplane mode"}}
+                                            View{width: Fill height: 1}
+                                        }
+                                    }
+                                }
                                 slate_gallery := SlateGallery{height: 180 text: "GALLERY"}
                                 slate_all_apps := SlateTile{
-                                    height: 56 text: "SETTINGS & ALL APPS  →"
+                                    height: 56 text: "ALL APPS  →"
                                     draw_bg +: {
                                         color: uniform(SlatePassive)
                                         color_hover: uniform(SlatePassive)
@@ -1771,7 +1808,7 @@ impl App {
             .set_visible(cx, false);
         self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, false);
         self.ui.widget(cx, ids!(home_slates)).set_visible(cx, true);
-        self.ui.button(cx, ids!(slate_all_apps)).set_text(cx, "SETTINGS & ALL APPS  →");
+        self.ui.button(cx, ids!(slate_all_apps)).set_text(cx, "ALL APPS  →");
         self.apps_reveal = None;
         self.current_screen = AppScreen::Home;
         self.restore_shell_content(cx);
@@ -2838,6 +2875,33 @@ impl App {
             }
         }
     }
+
+    /// Home's Settings slate: what is on is bright, the rest is dim.
+    fn refresh_settings_slate(&mut self, cx: &mut Cx) {
+        let Some(radios) = self.hardware_settings.radios() else {
+            return;
+        };
+        for (name, id) in [
+            ("wifi", ids!(radio_wifi.state)),
+            ("signal", ids!(radio_signal.state)),
+            ("data", ids!(radio_data.state)),
+            ("roaming", ids!(radio_roaming.state)),
+            ("bluetooth", ids!(radio_bluetooth.state)),
+            ("nfc", ids!(radio_nfc.state)),
+            ("airplane", ids!(radio_airplane.state)),
+        ] {
+            let radio = &radios[name];
+            let ink = if radio["on"] == true {
+                shell_colors(cx).text
+            } else {
+                vec4(163.0 / 255.0, 168.0 / 255.0, 179.0 / 255.0, 1.0)
+            };
+            let mut label = self.ui.label(cx, id);
+            label.set_text(cx, radio["text"].as_str().unwrap_or("Unknown"));
+            script_apply_eval!(cx, label, {draw_text.color: #(ink)});
+        }
+    }
+
     fn update_battery_bar(&mut self, cx: &mut Cx) {
         let root = std::env::var_os("MOBILE_OS_BATTERY_PATH")
             .map(PathBuf::from)
@@ -3163,7 +3227,7 @@ impl MatchEvent for App {
             let expanded = !self.ui.widget(cx, ids!(app_tiles)).visible();
             self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, expanded);
             self.ui.button(cx, ids!(slate_all_apps)).set_text(cx,
-                if expanded { "HIDE ALL APPS  ↑" } else { "SETTINGS & ALL APPS  →" });
+                if expanded { "HIDE ALL APPS  ↑" } else { "ALL APPS  →" });
             self.apps_reveal = if expanded { self.start_apps_reveal(cx) } else { None };
         }
         if self.ui.button(cx, ids!(slate_remus)).clicked(actions) {
@@ -3173,6 +3237,7 @@ impl MatchEvent for App {
             (ids!(slate_courier), "Courier", "courier"),
             (ids!(slate_weather), "Weather", "weather"),
             (ids!(slate_audio), "Zephyr", "music"),
+            (ids!(slate_settings), "Settings", "settings"),
             (ids!(slate_gallery), "Gallery", "photos"),
         ] {
             if self.ui.button(cx, button).clicked(actions) {
@@ -3350,6 +3415,10 @@ impl AppMain for App {
             }
             self.poll_native_apps(cx);
             self.poll_hardware_settings(cx);
+            if let Err(error) = self.hardware_settings.watch_radios() {
+                log!("mobile-os-shell: {error}");
+            }
+            self.refresh_settings_slate(cx);
             self.poll_zephyr(cx);
             self.poll_courier(cx);
             self.courier.tick(cx, &self.ui, self.current_screen == AppScreen::Courier);
@@ -3366,6 +3435,7 @@ impl AppMain for App {
         if matches!(event, Event::Signal) {
             self.poll_native_apps(cx);
             self.poll_hardware_settings(cx);
+            self.refresh_settings_slate(cx);
             self.poll_zephyr(cx);
             self.poll_courier(cx);
         }

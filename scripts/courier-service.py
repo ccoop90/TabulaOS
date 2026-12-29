@@ -53,6 +53,11 @@ SECRETS = "org.freedesktop.secrets"
 CALL_STATES = {1: "dialing", 2: "ringing", 3: "incoming", 4: "active", 5: "held",
                6: "incoming", 7: "ended"}
 SMS_RECEIVED = 3
+# The start of a message that announces a picture message (MMS): a number, the kind "push", the
+# length of its headers, and its type, which is written as a registered number or as a name.
+PICTURE_NOTICE = re.compile(
+    rb".\x06[\x80-\xff]*[\x00-\x7f](?:[\x00-\x1e]|\x1f[\x80-\xff]*[\x00-\x7f])?"
+    rb"(?:\xbe|application/vnd\.wap\.mms-message\x00)", re.DOTALL)
 RING_SOUND = "/usr/share/sounds/freedesktop/stereo/phone-incoming-call.oga"
 
 LIST_LIMIT = 200
@@ -88,6 +93,15 @@ def number_key(number):
     if re.search(r"[A-Za-z]", number) or not digits:
         return number.strip().upper()
     return digits[-10:]
+
+
+def readable(text, data):
+    """What to show for a text, or None if it is meant for the phone's software."""
+    if text or not data:
+        return text or "[An empty text]"
+    # Networks send others without words, for example to manage the phone, and may repeat them
+    # every few minutes.
+    return "[A picture message, which Courier cannot show]" if PICTURE_NOTICE.match(data) else None
 
 
 def dialable(number):
@@ -211,6 +225,10 @@ class Store:
 
     def rows(self, statement, *values):
         return [dict(row) for row in self.db.execute(statement, values)]
+
+    def has_text(self, number, body, at):
+        return bool(self.rows("SELECT 1 FROM texts WHERE incoming AND number = ? AND body = ? AND at = ?",
+                              number, body, at))
 
     def add_text(self, number, body, incoming, at, status, seen):
         return self.run(
@@ -395,8 +413,9 @@ class Modem:
                 at = datetime.fromisoformat(values.get("Timestamp", "")).timestamp()
             except ValueError:
                 at = time.time()
-            body = values.get("Text") or "[A picture or data message, which Courier cannot show]"
-            self.courier.text_received(values.get("Number") or "Unknown", body, at)
+            body = readable(values.get("Text"), bytes(values.get("Data", ())))
+            if body is not None:
+                self.courier.text_received(values.get("Number") or "Unknown", body, at)
             self.saved.add(path)
             # Only now, since a text that was not saved must stay on the modem.
             self.call(self.path, MESSAGING, "Delete", GLib.Variant("(o)", (path,)))
@@ -1178,6 +1197,9 @@ class Courier:
     # Calls and texts
 
     def text_received(self, number, body, at):
+        # ModemManager 1.23 cannot delete texts that came over LTE. It lists them until it stops.
+        if self.store.has_text(number, body, at):
+            return
         self.store.add_text(number, body, True, at, "received", False)
         self.notify(self.name(number) or number, body)
         self.send_thread(number)

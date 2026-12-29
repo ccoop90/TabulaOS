@@ -96,7 +96,8 @@ installed separately as described below; the shell does not invoke an Android
 app.
 The Zephyr tile shows the current track. The Courier tile opens Tabula Courier for calls,
 texts, email and contacts, and shows a call in progress, missed calls, and new texts and
-email.
+email. The Settings tile opens Settings, and shows the state of Wi-Fi, the mobile signal,
+mobile data, roaming, Bluetooth, NFC and airplane mode.
 
 For the shell on a supported desktop with Rust and the platform dependencies:
 

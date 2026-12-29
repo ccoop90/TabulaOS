@@ -4,14 +4,13 @@
 //! the shell does, so that calls and texts arrive whatever is on screen.
 
 mod model;
-mod service;
 
 use crate::list::{pointer, Place, Pointer, Row, SlateList, Style};
+use crate::service::Service;
 use makepad_widgets::makepad_draw::text::selection::Cursor;
 use makepad_widgets::*;
 use model::{number_key, person, Person, State, Text, Thread};
 use serde_json::{json, Value};
-use service::Service;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -247,7 +246,8 @@ impl Courier {
                 self.show_frame(cx, ui);
             }
         }
-        if let Err(error) = self.service.keep_running() {
+        // Incoming calls depend on it.
+        if let Err(error) = self.service.keep_running("courier-service.py", &[]) {
             log!("mobile-os-shell: {error}");
             self.notice = error;
         }
