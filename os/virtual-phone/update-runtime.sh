@@ -54,7 +54,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     python3-gi python3-qrcode gir1.2-gtk-3.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-bad-1.0 \
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
     epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
-    callaudiod evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 libxi6 \
+    evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 libxi6 \
     xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk
 sh "$ROOT/os/oneplus12/update-userspace.sh" install "$1" "$2"
 # Preserve configured display names; repair the original nameless image account.

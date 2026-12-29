@@ -113,10 +113,11 @@ not a claim of security isolation between applications: clients share the
 local session bus and other desktop services.
 
 **Calls and texts:** Courier places and answers calls and sends and receives SMS
-through ModemManager. On the OnePlus 12 an outgoing call, and texts in both directions,
-worked over LTE on one carrier. Incoming and emergency calls passed with a simulated
-modem only, and calls have no sound yet. The OnePlus session starts the modem about 40
-seconds after the phone. Without a working modem Courier says that emergency calls cannot be made. With a
+through ModemManager. On the OnePlus 12 calls with sound, and texts, worked in both
+directions over LTE on one carrier. SPEAKER, MUTE and the volume keys work during a call.
+Every call starts at the earpiece, and music waits until it has ended. Nothing may be heard
+before the other person answers. Emergency calls passed with a simulated modem only. The
+OnePlus session starts the modem about 40 seconds after the phone. Without a working modem Courier says that emergency calls cannot be made. With a
 modem but no working SIM card it still tries emergency numbers. A call does not lose a text
 that was being written. RCS is
 not implemented, and texts are always sent as SMS. MMS (picture and group

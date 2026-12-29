@@ -3,6 +3,7 @@ from pathlib import Path
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -21,9 +22,14 @@ COMMANDS = {
         [ ! -e "$T/fault" ] || echo "BUG: something broke" >> "$S/dev/kmsg"''',
     "dmesg": 'if [ "${1:-}" = -W ]; then exec tail -n +1 -f "$T/crashes"; else cat "$S/dev/kmsg"; fi',
     "stdbuf": 'shift; exec "$@"',
-    "pkill": 'old=$S/run/tabula-modem/modem-manager.pid; [ ! -s "$old" ] || kill -TERM "-$(cat "$old")"',
-    "udevadm": "", "ip": "", "sync": "", "pgrep": "exit 1",
-    "ModemManager": "exec sleep 60",
+    "pkill": 'kill -TERM "$(cat "$T/manager")" 2> /dev/null',
+    "pgrep": 'kill -0 "$(cat "$T/manager")" 2> /dev/null',
+    "udevadm": "", "ip": "", "sync": "",
+    # Like the real one, it does not start next to another.
+    "ModemManager": '''! kill -0 "$(cat "$T/manager")" 2> /dev/null || exit 1
+        echo $$ > "$T/manager"
+        echo "$LD_PRELOAD" >> "$T/preloaded"
+        exec env -u LD_PRELOAD sleep 60''',
 }
 HELPERS = {
     "rmtfs": '[ ! -e "$T/no-rmtfs" ] || exit 1; exec sleep 60',
@@ -71,11 +77,17 @@ class StartModemTests(unittest.TestCase):
         self.addCleanup(self.end_everything)
 
     def end_everything(self):
-        for path in (self.system / "run/tabula-modem").glob("*.pid"):
-            if path.read_text().strip():
+        """Also ends helpers that a broken script has lost: without the stand-ins they would
+        go on with this computer's own programs, such as its ModemManager."""
+        mark, found = f"T={self.root}".encode(), True
+        while found:
+            found = False
+            for process in Path("/proc").glob("[0-9]*"):
                 try:
-                    os.killpg(int(path.read_text()), signal.SIGKILL)
-                except ProcessLookupError:
+                    if mark in (process / "environ").read_bytes().split(b"\0"):
+                        os.kill(int(process.name), signal.SIGKILL)
+                        found = True
+                except OSError:
                     pass
 
     def run_script(self, action="start"):
@@ -117,6 +129,7 @@ class StartModemTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.state(), "start")
         self.assertEqual((self.modem / "recovery").read_text(), "enabled\n")
+        self.wait_for_starts(1)
         # Every partition with the phone's identity is read-only before anything else runs.
         for link, name in STORAGE.items():
             device = (self.system / "run/tabula-modem/storage" / link).resolve()
@@ -136,8 +149,9 @@ class StartModemTests(unittest.TestCase):
         self.run_script()
         self.assertIn(f"rmtfs -r -o {self.system}/run/tabula-modem/storage", self.calls())
 
-    def test_stop_ends_everything_and_checks_the_identity(self):
+    def test_stop_ends_everything_else_and_checks_the_identity(self):
         self.run_script()
+        self.wait_for_starts(1)
         result = self.run_script("stop")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("identity partitions are unchanged", result.stdout)
@@ -145,6 +159,7 @@ class StartModemTests(unittest.TestCase):
         self.assertIn("ims-service ended with modem start", self.calls())
         self.assertIn("ip link delete modem-none", self.calls())
         self.assertEqual(self.alive(), ["modem-manager"])
+        self.wait_for_starts(1)
 
     def test_a_changed_identity_is_reported(self):
         self.run_script()
@@ -204,10 +219,49 @@ class StartModemTests(unittest.TestCase):
         self.assertIn("three times in ten minutes",
                       (self.system / "var/log/tabula-modem-watch.log").read_text())
 
-    def test_modem_manager_starts_again_when_the_modem_is_back(self):
-        def starts():
-            return len([line for line in self.calls() if line.startswith("ModemManager")])
+    def starts(self):
+        return len([line for line in self.calls() if line.startswith("ModemManager")])
 
+    def wait_for_starts(self, times):
+        for _ in range(100):
+            if self.starts() >= times:
+                break
+            time.sleep(0.1)
+        time.sleep(0.2)
+        self.assertEqual(self.starts(), times)
+        os.kill(int((self.root / "manager").read_text()), 0)
+
+    def test_modem_manager_starts_again_when_it_ends(self):
+        self.run_script()
+        self.wait_for_starts(1)
+        for times in (2, 3):
+            os.kill(int((self.root / "manager").read_text()), signal.SIGABRT)
+            self.wait_for_starts(times)
+        log = (self.system / "var/log/tabula-modem-manager.log").read_text()
+        self.assertEqual(log.count("ModemManager ended (134)"), 2)
+        library = f"{self.root}/files/lib/call-states.so\n"
+        self.assertEqual((self.root / "preloaded").read_text(), library * 3)
+
+    def test_there_is_only_one_modem_manager(self):
+        # D-Bus can start one too. That one lacks the library, and takes a while to end.
+        other = subprocess.Popen(["sh", "-c", "trap 'sleep 0.4; exit 7' TERM; while :; do sleep 0.1; done"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        (self.root / "manager").write_text(str(other.pid))
+        threading.Thread(target=other.wait, daemon=True).start()
+        self.run_script()
+        self.wait_for_starts(1)
+        self.assertEqual(other.returncode, 7)
+        first = int((self.root / "manager").read_text())
+        self.run_script("stop")
+        (self.modem / "state").write_text("offline\n")
+        self.assertEqual(self.run_script().returncode, 0)
+        self.wait_for_starts(2)
+        self.assertRaises(ProcessLookupError, os.kill, first, 0)
+        time.sleep(1.2)
+        self.wait_for_starts(2)
+
+    def test_modem_manager_starts_again_when_the_modem_is_back(self):
         def write(*lines):
             with open(self.system / "var/log/tabula-ims.log", "a") as log:
                 log.write("".join(f"[2.0] ims: {line}\n" for line in lines))
@@ -216,17 +270,14 @@ class StartModemTests(unittest.TestCase):
         self.run_script()
         write(*connected)
         time.sleep(0.4)
-        self.assertEqual(starts(), 1)
+        self.wait_for_starts(1)
+        watch = self.system / "var/log/tabula-modem-watch.log"
+        self.assertNotIn("the modem is back", watch.read_text())
         for times in (2, 3):
             write("the modem stopped; its connections are gone", "the modem is ready", *connected)
-            for _ in range(50):
-                if starts() == times:
-                    break
-                time.sleep(0.1)
-            time.sleep(0.2)
-            self.assertEqual(starts(), times)
-            self.assertEqual(self.calls().count("pkill -TERM -x ModemManager"), times)
-            self.assertIn("modem-manager", self.alive())
+            self.wait_for_starts(times)
+        time.sleep(1)
+        self.assertEqual(watch.read_text().count("the modem is back"), 2)
         self.run_script("stop")
         self.assertEqual(self.alive(), ["modem-manager"])
 
@@ -247,6 +298,7 @@ class StartModemTests(unittest.TestCase):
 
     def test_a_second_start_changes_nothing(self):
         self.run_script()
+        self.wait_for_starts(1)
         before = self.calls()
         result = self.run_script()
         self.assertEqual((result.returncode, self.calls()), (1, before))
@@ -254,7 +306,7 @@ class StartModemTests(unittest.TestCase):
 
 
 class InstallModemTests(unittest.TestCase):
-    FILES = "bin/rmtfs", "bin/tqftpserv", "modules/ipanetm.ko"
+    FILES = "bin/rmtfs", "bin/tqftpserv", "lib/call-states.so", "modules/ipanetm.ko"
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -275,7 +327,8 @@ class InstallModemTests(unittest.TestCase):
         files = self.target / "usr/local/lib/tabula-modem"
         for name in ("rmtfs", "tqftpserv", "ims-service", "start-modem"):
             self.assertEqual((files / "bin" / name).stat().st_mode & 0o777, 0o755)
-        self.assertTrue((files / "modules/ipanetm.ko").is_file())
+        for name in ("modules/ipanetm.ko", "lib/call-states.so"):
+            self.assertEqual((files / name).stat().st_mode & 0o777, 0o644)
         rules = (self.target / "etc/udev/rules.d/85-tabula-modem.rules").read_text()
         real = next(line for line in rules.splitlines() if '"rmnet_ipa*"' in line)
         self.assertIn('ENV{NM_UNMANAGED}="1"', real)

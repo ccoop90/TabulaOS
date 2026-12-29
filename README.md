@@ -550,7 +550,7 @@ On Ubuntu/Mint, install the Home clients with:
 
 ```sh
 sudo apt-get install thunar gnome-maps gnote gnome-calculator gthumb \
-  callaudiod cheese epiphany-browser evolution-data-server gnome-online-accounts \
+  cheese epiphany-browser evolution-data-server gnome-online-accounts \
   gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
   gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
 ```

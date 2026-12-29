@@ -2851,7 +2851,7 @@ the home-screen UI:
 | --- | --- | --- |
 | Wi-Fi | iwd D-Bus service, reusing the Makepad WM adapter where the WM is used | Not validated; requires a working kernel driver, matching firmware, and iwd on the device |
 | Bluetooth | BlueZ D-Bus service, with the matching kernel driver and firmware | Not validated; controller discovery and pairing must be tested on-device |
-| Calls and SMS | ModemManager D-Bus API, with the modem exposed through a supported Linux modem protocol/driver | Texts and calls work over LTE, but calls have no sound yet; see [the modem](#the-modem-calls-and-texts-over-lte) |
+| Calls and SMS | ModemManager D-Bus API, with the modem exposed through a supported Linux modem protocol/driver | Texts and calls work over LTE, with sound; see [the modem](#the-modem-calls-and-texts-over-lte) and [the sound of calls](#the-sound-of-calls) |
 | NFC | Linux NFC/NCI kernel support plus a compatible userspace service/client | Unknown; device driver, firmware, and supported NFC operations must be established |
 | RCS | No generic Linux service can be assumed | Not implemented; requires a compatible carrier IMS/RCS stack and modem integration, which may be proprietary and region/carrier dependent |
 
@@ -3621,7 +3621,8 @@ anything. The bundle holds what cannot be in this repository:
   player, and adds an output called "Speaker" to PulseAudio at 40%.
 - `speaker.c` builds the Qualcomm AudioReach playback graph with the phone's
   calibration. It refuses to play without the amplifiers' voltage and current
-  feedback, which the speaker protection needs.
+  feedback, which the speaker protection needs. `call.c` belongs to the same program;
+  see [the sound of calls](#the-sound-of-calls).
 - `fastrpc-downstream.c` connects the open FastRPC library to the vendor kernel.
 - `audio_pkt_dlkm` must load with gprbus `drivers_autoprobe` off and be bound once.
   Unbinding it loses the DSP's replies until the phone restarts.
@@ -3656,7 +3657,7 @@ packages is still a manual step.
 
 ### The modem: calls and texts over LTE
 
-**Texts and calls work, but calls have no sound yet.** Do not rely on this phone for
+**Calls, with sound, and texts work in both directions.** Do not rely on this phone for
 emergency calls.
 
 On 2026-12-28 the modem ran under Tabula for about ten minutes without a crash and
@@ -3688,6 +3689,9 @@ On the evening of 2026-12-28, on the owner's carrier:
 - The modem alone was stopped and started, as the kernel does after a crash. Calls were
   available again after 19 seconds.
 
+On 2026-12-29 an incoming call was shown, rang and was answered, and the owner made two
+calls.
+
 What to expect:
 
 - About ten seconds after the connection first opens it closes once, while ModemManager
@@ -3702,22 +3706,29 @@ What to expect:
   1 parts"), because the modem never stored it. The second try works, so Courier asks
   twice. It also compares the sender, the words and the time, so that a text that stays
   listed is not saved again.
-- ModemManager does not find the modem again after a crash of the modem. So `start-modem
-  watch`, which runs along, starts ModemManager again when `ims-service.py` reports that
-  the modem is ready.
+- The modem announces an incoming call with a state that libqmi 1.35 does not know (11).
+  ModemManager 1.23 ended at such a state, so the call was not shown and Settings said that
+  the modem was off. `call-states.c`, a small library loaded into ModemManager, now
+  replaces unknown states.
+- Without ModemManager there are no calls or texts, so `start-modem manager` starts it
+  again whenever it ends. ModemManager looks for the modem only when it starts. So after a
+  crash of the modem, `start-modem watch` ends it once `ims-service.py` reports that the
+  modem is ready.
 
 The modem starts with the phone, about 20 seconds after sound. If the phone crashes within
 a minute of that, the next start leaves the modem out and the one after tries again. The
-logs are `/var/log/tabula-modem.log`, `tabula-ims.log` and `tabula-modem-watch.log`. To
-keep the modem off, move `/usr/local/lib/tabula-modem/bin/start-modem` away.
+logs are `/var/log/tabula-modem.log`, `tabula-ims.log`, `tabula-modem-watch.log` and
+`tabula-modem-manager.log`, which lists the states of each call without its number. To keep
+the modem off, move `/usr/local/lib/tabula-modem/bin/start-modem` away.
 
 | File | Purpose |
 | --- | --- |
-| `start-modem.sh` | `start-modem start` or `stop`. Protects the storage, loads the driver, then starts the helpers, the modem and ModemManager. Switches off a modem that crashes three times in ten minutes |
+| `start-modem.sh` | `start-modem start` or `stop`. Protects the storage, loads the driver, then starts the helpers, the modem and ModemManager, and keeps ModemManager running. Switches off a modem that crashes three times in ten minutes |
 | `ims-service.py` | Opens the calling connection for the modem, and logs whether calls and texts are available. It refuses internet connections and never logs addresses |
-| `build-helpers.sh` | Builds `rmtfs` and `tqftpserv`, which hand the modem its storage and files. Ubuntu 24.04's versions are too old: the modem crashed about ten times in a row |
+| `build-helpers.sh` | Builds `rmtfs` and `tqftpserv`, which hand the modem its storage and files. Ubuntu 24.04's versions are too old: the modem crashed about ten times in a row. Also builds `call-states.so` |
+| `call-states.c` | Keeps an incoming call from ending ModemManager |
 | `85-tabula-modem.rules` | Keeps NetworkManager and ModemManager away from the data path |
-| `install-modem.sh` | Installs all of it from a bundle (`TABULA_MODEM=/path/to/bundle` for `install-native.sh`) with `bin/rmtfs`, `bin/tqftpserv` and `modules/ipanetm.ko`, which must match the phone's exact kernel |
+| `install-modem.sh` | Installs all of it from a bundle (`TABULA_MODEM=/path/to/bundle` for `install-native.sh`) with `bin/rmtfs`, `bin/tqftpserv`, `lib/call-states.so` and `modules/ipanetm.ko`, which must match the phone's exact kernel |
 
 Rules that protect the phone:
 
@@ -3733,8 +3744,41 @@ Rules that protect the phone:
 - The driver also stops the kernel when the modem answers its first message wrongly.
   Try a new version by hand before it starts with the phone.
 
-Still open: incoming calls, and the sound of a call, which needs its own path through the
-audio processor.
+Still open: the internet over the SIM card. `ims-service.py` refuses such connections, so
+Settings shows mobile data as off.
+
+### The sound of calls
+
+**Both sides hear each other.** On 2026-12-29 the owner confirmed that calls, SPEAKER,
+MUTE and the volume keys work.
+
+The modem and the audio processor pass the voices to each other. `os/oneplus12/audio/call.c`
+builds the two chains between them and the phone: from the modem to the earpiece or the
+loudspeakers, and from two microphones to the modem. It is part of `tabula-speaker`, which
+also plays music, because only one program at a time can use the audio library (AGM).
+
+- Courier's service connects to the socket `/run/tabula-audio/call` and sends `earpiece` or
+  `speaker`, with ` muted` after it to silence the microphones. The sound lasts as long as
+  the connection, so the microphones do not stay on if the service ends. While an incoming
+  call rings they are off.
+- Every call starts at the earpiece. The volume keys send `louder` or `quieter` over a
+  connection of their own. Music waits until the call has ended.
+- In a call the loudspeakers have the same protection as for music. If they cannot start,
+  Courier says so and goes back to the earpiece.
+- If a call gets no sound at all, Courier says that too, and tries five times.
+- `/run/tabula-speaker.log` tells when the sound goes on and off. The kernel logs "SWR CMD
+  Ignored" whenever the microphones start; they work all the same.
+- To try the sound without a call, connect to the socket as the phone's user and send
+  `earpiece muted`. The answer must be `ok`.
+- `call.c` uses the modem's first voice line, `0x11c05000`. Other lines, such as a second
+  SIM card's, have other numbers.
+
+Not there yet, or not tried:
+
+- The ringing before the other person answers. On LTE the phone often has to make this
+  tone itself, and Tabula does not.
+- The proximity sensor. The screen stays on at the ear, so a cheek can press a button.
+- Headphones and Bluetooth in a call, and callers who hide their number.
 
 ## Device safety
 

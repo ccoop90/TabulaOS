@@ -46,7 +46,6 @@ MM = "org.freedesktop.ModemManager1"
 MODEM, VOICE, MESSAGING = MM + ".Modem", MM + ".Modem.Voice", MM + ".Modem.Messaging"
 CALL, SMS = MM + ".Call", MM + ".Sms"
 GOA = "org.gnome.OnlineAccounts"
-CALL_AUDIO = "org.mobian_project.CallAudio"
 PROPERTIES = "org.freedesktop.DBus.Properties"
 SECRETS = "org.freedesktop.secrets"
 
@@ -60,6 +59,7 @@ PICTURE_NOTICE = re.compile(
     rb".\x06[\x80-\xff]*[\x00-\x7f](?:[\x00-\x1e]|\x1f[\x80-\xff]*[\x00-\x7f])?"
     rb"(?:\xbe|application/vnd\.wap\.mms-message\x00)", re.DOTALL)
 RING_SOUND = "/usr/share/sounds/freedesktop/stereo/phone-incoming-call.oga"
+CALL_SOUND = os.environ.get("TABULA_CALL_SOUND", "/run/tabula-audio/call")
 
 LIST_LIMIT = 200
 MAIL_LIMIT = 50
@@ -519,6 +519,99 @@ class Modem:
         """A new caller is shown before the call in progress."""
         calls = sorted(self.calls.values(), key=lambda call: call["state"] != "incoming")
         return calls[0] if calls else None
+
+
+class CallSound:
+    """Has the phone's sound program (os/oneplus12/audio/call.c) carry the sound of calls. It does
+    so for as long as this is connected, so the microphones never stay on without this service."""
+
+    def __init__(self, courier):
+        self.courier = courier
+        self.needed = self.on = False
+        self.link = self.watch = self.timer = None
+        self.forget()
+
+    def forget(self):
+        """Every call starts at the earpiece, with the microphones on."""
+        self.state = self.wanted = {"muted": False, "speaker": False}
+        self.asked, self.failures = None, 0
+
+    def follow(self, calls):
+        needed = any(call["state"] in ("dialing", "ringing", "active", "held") for call in calls)
+        if needed != self.needed:
+            self.needed = needed
+            self.close()
+            self.forget()
+            if needed:
+                self.open()
+
+    def open(self):
+        self.timer = None
+        self.link = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.link.settimeout(1)
+        try:
+            self.link.connect(CALL_SOUND)
+        except OSError as error:
+            self.failed(error)
+            return False
+        self.watch = GLib.io_add_watch(self.link.fileno(), GLib.PRIORITY_DEFAULT,
+                                       GLib.IOCondition.IN | GLib.IOCondition.HUP, self.answered)
+        self.ask()
+        return False
+
+    def close(self):
+        for source in filter(None, (self.watch, self.timer)):
+            GLib.source_remove(source)
+        if self.link:
+            self.link.close()
+        self.link = self.watch = self.timer = self.asked = None
+        self.on = False
+
+    def change(self, name, on):
+        if not self.link:
+            raise ValueError("This call has no sound.")
+        self.wanted = {**self.wanted, name: on}
+        if not self.asked:
+            self.ask()
+
+    def ask(self):
+        self.asked = self.wanted
+        words = "speaker" if self.asked["speaker"] else "earpiece"
+        if self.asked["muted"]:
+            words += " muted"
+        try:
+            self.link.send(words.encode())
+        except OSError as error:
+            self.failed(error)
+
+    def answered(self, *_):
+        try:
+            answer = self.link.recv(64)
+        except OSError:
+            answer = b""
+        if answer == b"ok":
+            self.state, self.asked, self.on, self.failures = self.asked, None, True, 0
+            self.courier.changed()
+            if self.wanted != self.state:
+                self.ask()
+        elif answer and self.on:
+            self.courier.failed("The phone's call audio could not be changed.")
+            # The call may be silent now, so ask for what worked before.
+            self.wanted, self.on = self.state, False
+            self.ask()
+        else:
+            self.failed("it could not start" if answer else "the sound program ended")
+        return self.link is not None
+
+    def failed(self, problem):
+        log(f"call sound: {problem}")
+        self.close()
+        self.failures += 1
+        # The sound program needs a few seconds if it has to start again.
+        if self.failures == 3:
+            self.courier.failed("This call has no sound.")
+        if self.failures < 5:
+            self.timer = GLib.timeout_add(2000, self.open)
 
 
 class PlainText(html.parser.HTMLParser):
@@ -1130,7 +1223,7 @@ class Courier:
         self.mail_problem, self.pending = "", False
         self.ring = None
         self.keyring_locked = False
-        self.muted = self.speaker = False
+        self.sound = CallSound(self)
         self.modem = self.mail = self.people = self.session = None
         try:
             self.modem = Modem(self, Gio.bus_get_sync(Gio.BusType.SYSTEM, None))
@@ -1182,8 +1275,7 @@ class Courier:
             "accounts": self.accounts,
             "call": call and {
                 "path": call["path"], "number": call["number"], "name": self.name(call["number"]),
-                "state": call["state"], "answered": call["answered"],
-                "muted": self.muted, "speaker": self.speaker},
+                "state": call["state"], "answered": call["answered"], **self.sound.state},
             "calls": [{**row, "name": self.name(row["number"]), "when": when(row["at"])}
                       for row in self.store.calls()],
             "threads": [{**row, "name": self.name(row["number"]), "when": when(row["at"])}
@@ -1222,7 +1314,7 @@ class Courier:
 
     def calls_changed(self):
         self.ring_if_needed()
-        self.route_audio()
+        self.sound.follow(self.modem.calls.values())
         self.changed()
 
     def call_ended(self, call):
@@ -1236,8 +1328,6 @@ class Courier:
             ask_screen("tabula-rest")
         if missed:
             self.notify("Missed call", self.name(call["number"]) or call["number"] or "Unknown number")
-        if not self.modem.calls:
-            self.muted = self.speaker = False
         self.calls_changed()
 
     def ring_if_needed(self):
@@ -1267,30 +1357,6 @@ class Courier:
                 # A sound that cannot play would otherwise be started again at once.
                 GLib.timeout_add(300 if status == 0 else 2000, lambda: self.ring_if_needed())
         GLib.child_watch_add(GLib.PRIORITY_DEFAULT, self.ring.pid, ended, self.ring)
-
-    def route_audio(self):
-        """Phones need their sound hardware switched to the call; callaudiod does that."""
-        in_call = any(call["state"] in ("active", "dialing", "ringing", "held")
-                      for call in self.modem.calls.values())
-        if in_call != getattr(self, "in_call", False):
-            self.in_call = in_call
-            self.call_audio("SelectMode", GLib.Variant("(u)", (1 if in_call else 0,)))
-
-    def call_audio(self, method, arguments, done=None):
-        def finished(bus, result):
-            try:
-                accepted = bus.call_finish(result).unpack()[0]
-            except GLib.Error as error:
-                Gio.DBusError.strip_remote_error(error)
-                log(f"call audio: {error.message}")
-                accepted = False
-            if done and accepted:
-                done()
-            elif done:
-                self.failed("The phone's call audio could not be changed.")
-        if self.session:
-            self.session.call(CALL_AUDIO, "/org/mobian_project/CallAudio", CALL_AUDIO, method,
-                              arguments, None, Gio.DBusCallFlags.NONE, 5000, None, finished)
 
     # Mail
 
@@ -1395,20 +1461,8 @@ class Courier:
             self.need_modem().dial(dialable(request["number"]))
         elif action in ("answer", "hang_up", "tone"):
             self.control_call(action, request)
-        elif action == "mute":
-            muted = bool(request["on"])
-
-            def done():
-                self.muted = muted
-                self.changed()
-            self.call_audio("MuteMic", GLib.Variant("(b)", (muted,)), done)
-        elif action == "speaker":
-            speaker = bool(request["on"])
-
-            def done():
-                self.speaker = speaker
-                self.changed()
-            self.call_audio("EnableSpeaker", GLib.Variant("(b)", (speaker,)), done)
+        elif action in ("mute", "speaker"):
+            self.sound.change("muted" if action == "mute" else "speaker", bool(request["on"]))
         elif action == "text":
             self.send_text(dialable(request["number"]), request["body"])
         elif action == "retry_text":

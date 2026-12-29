@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Change the sound volume with the phone's volume keys and show the level."""
+"""Change the volume of sounds or of a phone call with the volume keys and show the level."""
 import glob
 import os
 from pathlib import Path
 import re
 import select
+import socket
 import struct
 import subprocess
 import time
@@ -16,6 +17,7 @@ STEP = 5
 HOLD_DELAY, REPEAT_DELAY = 0.45, 0.12
 RESCAN_DELAY = 5
 SINK = "@DEFAULT_SINK@"
+CALL_SOUND = "/run/tabula-audio/call"
 
 
 def device_keys(capabilities):
@@ -68,7 +70,22 @@ def pactl(*arguments):
     ).stdout
 
 
+def change_call_volume(step):
+    """Asks the phone's sound program (call.c). Returns None if there is no call."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as link:
+        link.settimeout(1)
+        try:
+            link.connect(CALL_SOUND)
+            link.send(b"louder" if step > 0 else b"quieter")
+            return int(link.recv(64))
+        except (OSError, ValueError):
+            return None
+
+
 def change_volume(step):
+    level = change_call_volume(step)
+    if level is not None:
+        return level
     match = re.search(r"(\d+)%", pactl("get-sink-volume", SINK))
     if match is None:
         raise ValueError("PulseAudio did not report a volume")

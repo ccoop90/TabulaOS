@@ -99,26 +99,32 @@ watch_for_crashes() {
     done
 }
 
-# ModemManager looks for modems only when it starts.
-start_modem_manager() {
-    pkill -TERM -x ModemManager
-    tries=0
-    while pgrep -x ModemManager > /dev/null && [ "$tries" -lt 50 ]; do
-        sleep 0.1
-        tries=$((tries + 1))
+# Without ModemManager the phone has no calls, texts or data, so it starts again
+# whenever it ends. One that D-Bus started would lack the library.
+keep_modem_manager() {
+    while :; do
+        pkill -TERM -x ModemManager
+        tries=0
+        while pgrep -x ModemManager > /dev/null && [ "$tries" -lt 50 ]; do
+            sleep 0.1
+            tries=$((tries + 1))
+        done
+        say "starting ModemManager"
+        LD_PRELOAD="$files/lib/call-states.so" ModemManager
+        say "ModemManager ended ($?)"
+        sleep 1
     done
-    helper modem-manager ModemManager
 }
 
-# So it has to start again when the kernel restarted the modem. start() sees to the
-# first time.
+# ModemManager looks for modems only when it starts, so it has to end once when the
+# kernel restarted the modem. The first line is from the modem's first start.
 watch_for_returns() {
     tail -n +1 -f "$logs/tabula-ims.log" | grep --line-buffered "$ready" | {
         read -r line
         while read -r line; do
             sleep "$settle"
-            start_modem_manager
             say "the modem is back"
+            pkill -TERM -x ModemManager
         done
     }
 }
@@ -180,7 +186,8 @@ start() {
     ip link add modem-none type dummy
     udevadm trigger --action=add "$system/sys/class/net/modem-none"
     udevadm settle --timeout=5
-    start_modem_manager
+    quit modem-manager
+    helper modem-manager sh "$0" manager
     if kernel_fault; then
         say "the modem runs, but the kernel reported a fault" >&2
         exit 3
@@ -214,5 +221,6 @@ case ${1:-start} in
     start) start ;;
     stop) stop ;;
     watch) watch_for_returns & watch_for_crashes ;;
+    manager) keep_modem_manager ;;
     *) die "usage: start-modem [start|stop]" ;;
 esac

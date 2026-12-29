@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import gi
 gi.require_version("Gio", "2.0")
@@ -138,13 +138,47 @@ class FakeModem:
                 self.set_call(path, following)
 
 
+class FakeSound(threading.Thread):
+    """Stands in for the phone's sound program (os/oneplus12/audio/call.c)."""
+
+    def __init__(self, folder):
+        super().__init__(daemon=True)
+        self.heard, self.refuse, self.slow = [], set(), 0
+        self.path = Path(folder, "call")
+        self.path.unlink(missing_ok=True)
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.listener.bind(str(self.path))
+        self.listener.listen()
+        self.start()
+
+    def run(self):
+        while True:
+            try:
+                self.link, _ = self.listener.accept()
+            except OSError:
+                return
+            self.heard.append("on")
+            with self.link:
+                while text := self.link.recv(64).decode():
+                    self.heard.append(text)
+                    time.sleep(self.slow)
+                    self.link.send(b"failed" if text in self.refuse else b"ok")
+            self.heard.append("off")
+
+    def stop(self):
+        for one in (self.listener, self.link):
+            one.shutdown(socket.SHUT_RDWR)
+        self.join()
+        self.listener.close()
+
+
 def private_environment(folder):
     """Services started here must not find the accounts or contacts of whoever runs the tests."""
     kept = {name: os.environ[name] for name in ("PATH", "LANG", "TZ", "GI_TYPELIB_PATH") if name in os.environ}
     return {**kept, "HOME": folder, "XDG_RUNTIME_DIR": folder, "XDG_DATA_HOME": f"{folder}/data",
             "XDG_CONFIG_HOME": f"{folder}/config", "XDG_CACHE_HOME": f"{folder}/cache",
             "GSETTINGS_BACKEND": "memory", "GIO_USE_VFS": "local", "GVFS_DISABLE_FUSE": "1",
-            "MOBILE_OS_DATA_DIR": folder}
+            "MOBILE_OS_DATA_DIR": folder, "TABULA_CALL_SOUND": f"{folder}/call"}
 
 
 class Bus:
@@ -261,6 +295,110 @@ class ModemTests(unittest.TestCase):
         self.ask(do="dial", number="911")
         self.wait(lambda e: e["event"] == "problem" and "current call" in e["message"])
         self.assertEqual(sum(entry[0] == "Start" for entry in self.modem.log), 1)
+
+    def call_is(self, **wanted):
+        def matches(event):
+            call = event.get("call") or {}
+            return all(call.get(name) == value for name, value in wanted.items())
+        return self.wait(matches, f"call with {wanted}")
+
+    def dial(self):
+        self.ask(do="dial", number="5550100100")
+        return self.call_is(state="dialing", number="5550100100")["call"]["path"]
+
+    def hears(self, sound, *wanted):
+        """Waits for what the sound program is told next."""
+        deadline = time.monotonic() + 10
+        while len(sound.heard) < len(wanted) and time.monotonic() < deadline:
+            GLib.MainContext.default().iteration(False)
+            time.sleep(0.005)
+        self.settle()
+        self.assertEqual(sound.heard, list(wanted))
+        sound.heard.clear()
+
+    def test_a_call_has_sound_from_dialing_to_its_end(self):
+        sound = FakeSound(self.folder)
+        path = self.dial()
+        self.hears(sound, "on", "earpiece")
+        for state in (2, 4, 5, 4):  # Ringing, talking, on hold, talking.
+            self.modem.set_call(path, state)
+        self.call_is(state="active", muted=False, speaker=False)
+        self.hears(sound)
+        self.ask(do="mute", on=True)
+        self.call_is(muted=True, speaker=False)
+        self.ask(do="speaker", on=True)
+        self.call_is(muted=True, speaker=True)
+        self.ask(do="mute", on=False)
+        self.call_is(muted=False, speaker=True)
+        self.hears(sound, "earpiece muted", "speaker muted", "speaker")
+        self.ask(do="hang_up", path=path)
+        self.hears(sound, "off")
+
+    def test_the_microphones_are_off_until_a_call_is_answered(self):
+        sound = FakeSound(self.folder)
+        path = self.modem.incoming_call("+15550100100")
+        self.call_is(state="incoming")
+        self.hears(sound)
+        self.ask(do="answer", path=path)
+        self.hears(sound, "on", "earpiece")
+        self.ask(do="mute", on=True)
+        self.call_is(muted=True)
+        self.modem.set_call(path, 7)
+        self.hears(sound, "earpiece muted", "off")
+        # Nothing is left of it in the next call.
+        path = self.modem.incoming_call("+15550100101")
+        self.call_is(state="incoming", muted=False)
+        self.ask(do="answer", path=path)
+        self.call_is(state="active", muted=False)
+        self.hears(sound, "on", "earpiece")
+
+    def test_quick_taps_during_a_call_are_all_followed(self):
+        sound = FakeSound(self.folder)
+        sound.slow = 0.2
+        self.dial()
+        self.ask(do="speaker", on=True)
+        self.ask(do="mute", on=True)
+        self.call_is(muted=True, speaker=True)
+        self.hears(sound, "on", "earpiece", "speaker muted")
+
+    def test_a_failed_change_brings_back_what_worked(self):
+        sound = FakeSound(self.folder)
+        sound.refuse = {"speaker muted"}
+        self.dial()
+        self.ask(do="mute", on=True)
+        self.call_is(muted=True)
+        self.ask(do="speaker", on=True)
+        self.wait(lambda e: e["event"] == "problem" and "could not be changed" in e["message"])
+        self.call_is(muted=True, speaker=False)
+        self.hears(sound, "on", "earpiece", "earpiece muted", "speaker muted", "earpiece muted")
+
+    def test_sound_returns_when_the_sound_program_starts_again(self):
+        sound = FakeSound(self.folder)
+        self.dial()
+        self.ask(do="mute", on=True)
+        self.call_is(muted=True)
+        sound.stop()
+        sound = FakeSound(self.folder)
+        self.hears(sound, "on", "earpiece muted")
+        self.call_is(muted=True)
+        self.assertNotIn("problem", [event["event"] for event in self.seen])
+
+    def call_without_sound(self):
+        path = self.dial()
+        self.wait(lambda e: e["event"] == "problem" and e["message"] == "This call has no sound.")
+        self.ask(do="speaker", on=True)
+        self.wait(lambda e: e["event"] == "problem" and e["message"] == "This call has no sound.")
+        self.ask(do="hang_up", path=path)
+        self.wait(lambda e: e["event"] == "state" and not e["call"])
+
+    def test_a_call_without_a_sound_program_says_so(self):
+        self.call_without_sound()
+
+    def test_a_call_whose_sound_cannot_start_says_so(self):
+        sound = FakeSound(self.folder)
+        sound.refuse = {"earpiece"}
+        self.call_without_sound()
+        self.hears(sound, *["on", "earpiece", "off"] * 3)
 
     def test_texts_are_saved_before_they_leave_the_modem_and_survive_a_restart(self):
         path = self.modem.incoming_text("+15550100100", "Hello")
@@ -603,6 +741,19 @@ class MailTests(unittest.TestCase):
 
 
 class PlainTests(unittest.TestCase):
+    def test_a_call_gets_five_tries_for_its_sound(self):
+        user, tries = Mock(), 1
+        sound = courier.CallSound(user)
+        with patch.object(courier, "CALL_SOUND", "/nonexistent"), \
+                patch.object(courier.GLib, "timeout_add", return_value=0) as later, \
+                patch.object(courier, "log"):
+            sound.follow([{"state": "dialing"}])
+            while later.call_count == tries and tries < 20:
+                sound.open()
+                tries += 1
+        self.assertEqual(tries, 5)
+        user.failed.assert_called_once_with("This call has no sound.")
+
     def test_numbers_match_with_and_without_country_code(self):
         self.assertEqual(courier.number_key("+1 (555) 010-0100"), courier.number_key("5550100100"))
         self.assertEqual(courier.number_key("MyBank"), "MYBANK")

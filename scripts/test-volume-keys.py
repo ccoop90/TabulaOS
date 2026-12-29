@@ -1,7 +1,9 @@
 import importlib.util
 import os
 from pathlib import Path
+import socket
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -52,7 +54,7 @@ class VolumeKeyTests(unittest.TestCase):
             calls.append(arguments)
             return f"Volume: front-left: 1 / {level}% / -1 dB, front-right: 1 / {level}% / -1 dB"
 
-        with mock.patch.object(host, "pactl", pactl):
+        with mock.patch.multiple(host, pactl=pactl, CALL_SOUND="/nonexistent"):
             level = 98
             self.assertEqual(host.change_volume(5), 100)
             self.assertIn(("set-sink-mute", host.SINK, "0"), calls)
@@ -60,6 +62,32 @@ class VolumeKeyTests(unittest.TestCase):
             level = 3
             self.assertEqual(host.change_volume(-5), 0)
             self.assertEqual(calls[-1], ("set-sink-volume", host.SINK, "0%"))
+
+    def test_the_keys_change_the_volume_of_a_call(self):
+        answers, asked = [b"77", b"0", b"no call"], []
+
+        def serve():
+            for answer in answers:
+                link, _ = listener.accept()
+                with link:
+                    asked.append(link.recv(64))
+                    link.send(answer)
+
+        with tempfile.TemporaryDirectory() as root, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            path = str(Path(root, "call"))
+            listener.bind(path)
+            listener.listen()
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            pactl = mock.Mock(return_value="Volume: front-left: 1 / 50% / -1 dB")
+            with mock.patch.multiple(host, pactl=pactl, CALL_SOUND=path):
+                self.assertEqual(host.change_volume(5), 77)
+                self.assertEqual(host.change_volume(-5), 0)
+                pactl.assert_not_called()
+                self.assertEqual(host.change_volume(5), 55)
+            thread.join(5)
+        self.assertEqual(asked, [b"louder", b"quieter", b"louder"])
 
     def test_reads_presses_and_recovers_from_a_lost_device(self):
         with tempfile.TemporaryDirectory() as root:

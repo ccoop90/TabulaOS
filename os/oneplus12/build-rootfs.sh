@@ -117,7 +117,7 @@ chroot "$ROOTFS_DIR" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
     epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
     xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk \
     thunar gnome-maps gnote gnome-calculator gthumb \
-    callaudiod cheese \
+    cheese \
     evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
     libnss3 libnspr4 libgbm1 libx11-6 libxi6 libxcursor1 libwayland-client0 libwayland-egl1 \
     libxcomposite1 libxdamage1 libxrandr2 libxkbcommon0 $ABI_PACKAGES
