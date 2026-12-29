@@ -143,6 +143,8 @@ pub struct Courier {
     shown_call: Option<String>,
     /// The page to return to after the call.
     before_call: Page,
+    /// The Inbox, which lists missed calls too, has been on screen since Home was.
+    inbox_shown: bool,
 }
 
 fn now() -> f64 {
@@ -530,6 +532,8 @@ impl Courier {
             return;
         }
         if path.is_some() {
+            // The Inbox has not shown this call yet, and it may be missed.
+            self.inbox_shown = false;
             if self.page != Page::Call {
                 self.before_call = std::mem::replace(&mut self.page, Page::Call);
             }
@@ -577,35 +581,38 @@ impl Courier {
 
     // Home
 
-    /// Texts for Home's messages and phone slates.
-    pub fn slates(&self) -> (String, String) {
-        let slate = |title: &str, lines: Vec<Option<String>>| {
-            std::iter::once(title.to_string())
-                .chain(lines.into_iter().flatten())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        (
-            slate("MESSAGES", vec![
-                count(self.state.unread_texts(), "text", "texts"),
-                count(self.state.unread_mails() as u64, "email", "emails"),
-            ]),
-            slate("PHONE", vec![
-                self.state.call.as_ref().map(|_| "Call in progress".to_string()),
-                count(self.state.missed() as u64, "missed call", "missed calls"),
-            ]),
-        )
+    /// The text of Home's slate: what is new or, when nothing is, what Courier is for.
+    pub fn slate(&self) -> String {
+        let news: Vec<_> = [
+            self.state.call.as_ref().map(|_| "Call in progress".to_string()),
+            count(self.state.missed() as u64, "missed call", "missed calls"),
+            count(self.state.unread_texts(), "new text", "new texts"),
+            count(self.state.unread_mails() as u64, "new email", "new emails"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if news.is_empty() {
+            return "COURIER\nCalls, texts, email and contacts".to_string();
+        }
+        format!("COURIER\n{}", news.join("\n"))
+    }
+
+    /// Home is on screen again. Missed calls that the Inbox has shown are not news any more.
+    pub fn leave(&mut self) {
+        if std::mem::take(&mut self.inbox_shown) && self.state.missed() > 0 {
+            self.ask(json!({"do": "see_calls"}));
+        }
     }
 
     pub fn open(&mut self, cx: &mut Cx, ui: &WidgetRef, tab: Option<Tab>) {
         if let Some(tab) = tab {
             self.keep_unsent(cx, ui);
-            // A half-written contact is still there when Contacts is opened again.
-            let editing = matches!(self.page, Page::Edit(_)) && tab == Tab::People;
-            if self.page != Page::Call && !editing {
+            // A half-written contact is still there when Courier is opened again.
+            if !matches!(self.page, Page::Call | Page::Edit(_)) {
                 self.page = Page::Lists;
+                self.tab = tab;
             }
-            self.tab = tab;
             self.sure = None;
             self.stop_search(cx, ui);
             self.notice.clear();
@@ -1437,6 +1444,7 @@ impl Courier {
         .to_string();
         let rows: Vec<(f64, Row, Item)> = match &self.page {
             Page::Lists => {
+                self.inbox_shown |= self.tab == Tab::Inbox;
                 let mut rows = Vec::new();
                 if matches!(self.tab, Tab::Inbox | Tab::Calls) {
                     rows.extend(self.call_rows());
@@ -1612,16 +1620,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slates_name_only_what_is_new() {
+    fn the_slate_says_what_is_new_or_what_courier_is_for() {
         let mut courier = Courier::default();
-        assert_eq!(courier.slates(), ("MESSAGES".into(), "PHONE".into()));
+        assert_eq!(courier.slate(), "COURIER\nCalls, texts, email and contacts");
         courier.state = State::read(&json!({
             "calls": [{"seen": 0}], "threads": [{"unread": 2}], "mails": [{"seen": 0}]
         }));
-        assert_eq!(
-            courier.slates(),
-            ("MESSAGES\n2 texts\n1 email".into(), "PHONE\n1 missed call".into())
-        );
+        assert_eq!(courier.slate(), "COURIER\n1 missed call\n2 new texts\n1 new email");
+        courier.state = State::read(&json!({"call": {"path": "/1", "state": "active"}}));
+        assert_eq!(courier.slate(), "COURIER\nCall in progress");
+    }
+
+    #[test]
+    fn missed_calls_are_seen_once_the_inbox_that_showed_them_is_left() {
+        let mut courier = Courier::default();
+        courier.state = State::read(&json!({"calls": [{"seen": 0}]}));
+        // Without a running service, asking it for something leaves a notice.
+        courier.leave();
+        assert_eq!(courier.notice, "");
+        courier.inbox_shown = true;
+        courier.leave();
+        assert_ne!(courier.notice, "");
+        assert!(!courier.inbox_shown);
+        // A call that comes later is news again, even if a conversation covers the Inbox.
+        courier.notice.clear();
+        courier.inbox_shown = true;
+        courier.page = Page::Thread { key: "1".into(), number: "1".into(), name: String::new() };
+        for value in [json!({"call": {"path": "/1", "state": "incoming"}}), json!({"calls": [{"seen": 0}]})] {
+            courier.state = State::read(&value);
+            courier.follow_call();
+        }
+        courier.leave();
+        assert_eq!(courier.notice, "");
     }
 
     #[test]

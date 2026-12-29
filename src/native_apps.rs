@@ -459,7 +459,7 @@ mod tests {
         ] {
             assert!(client_for_app(app).is_some(), "{app} needs a client");
         }
-        for native in ["phone", "connectivity", "music", "courier", "contacts"] {
+        for native in ["phone", "connectivity", "music", "courier"] {
             assert_eq!(client_for_app(native), None);
         }
     }

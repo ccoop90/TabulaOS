@@ -1,0 +1,270 @@
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+MODEM = Path(__file__).resolve().parents[1] / "os/oneplus12/modem"
+ARM64 = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00\xb7\x00" + bytes(44)
+X86 = ARM64.replace(b"\xb7\x00", b"\x3e\x00")
+STORAGE = {"modem_fs1": "modemst1", "modem_fs2": "modemst2", "modem_fsg": "fsg",
+           "modem_fsc": "fsc", "oem_stanvbk": "oplusstanvbk_a", "oem_dycnvbk": "oplusdycnvbk"}
+# Stand-ins for the commands that would change this computer. $T is the test folder.
+COMMANDS = {
+    "blockdev": '''case $1 in
+        --setro) [ -e "$T/no-setro" ] || touch "$2.readonly" ;;
+        --getro) [ -e "$2.readonly" ] && echo 1 || echo 0 ;;
+    esac''',
+    "insmod": '''mkdir -p "$S/sys/module/ipanetm" "$S/sys/class/net/rmnet_ipa0"
+        [ ! -e "$T/fault" ] || echo "BUG: something broke" >> "$S/dev/kmsg"''',
+    "dmesg": 'if [ "${1:-}" = -W ]; then exec tail -n +1 -f "$T/crashes"; else cat "$S/dev/kmsg"; fi',
+    "stdbuf": 'shift; exec "$@"',
+    "udevadm": "", "ip": "", "pkill": "", "sync": "", "pgrep": "exit 1",
+    "ModemManager": "exec sleep 60",
+}
+HELPERS = {
+    "rmtfs": '[ ! -e "$T/no-rmtfs" ] || exit 1; exec sleep 60',
+    "tqftpserv": "exec sleep 60",
+    "ims-service": '''trap 'echo "ims-service ended with modem $(cat "$M/state")" >> "$T/calls"; exit' TERM
+        until [ "$(cat "$M/state")" = start ]; do sleep 0.02; done
+        [ -e "$T/silent" ] || echo "[1.0] ims: the modem is ready"
+        while :; do sleep 0.05; done''',
+}
+
+
+class StartModemTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.system = self.root / "system"
+        for path in ("dev", "lib/firmware", "proc", "run", "var/log", "sys/class/uio/uio0"):
+            (self.system / path).mkdir(parents=True)
+        (self.system / "proc/bootconfig").write_text('androidboot.slot_suffix = "_a"\n')
+        (self.system / "sys/class/uio/uio0/name").write_text("rmtfs\n")
+        for name in ("dev/uio0", "dev/kmsg"):
+            (self.system / name).touch()
+        (self.root / "crashes").touch()
+        for index, name in enumerate(["oplusstanvbk_b", *STORAGE.values()]):
+            entry = self.system / f"sys/class/block/sda{index}"
+            entry.mkdir(parents=True)
+            (entry / "uevent").write_text(f"MAJOR=8\nPARTNAME={name}\n")
+            (self.system / f"dev/sda{index}").write_text(f"contents of {name}")
+        for index, name in enumerate(("6800000.remoteproc-adsp", "4080000.remoteproc-mss",
+                                      "32300000.remoteproc-cdsp")):
+            processor = self.system / f"sys/class/remoteproc/remoteproc{index}"
+            processor.mkdir(parents=True)
+            (processor / "name").write_text(name + "\n")
+            (processor / "state").write_text("running\n")
+            (processor / "recovery").write_text("disabled\n")
+        self.modem = self.system / "sys/class/remoteproc/remoteproc1"
+        (self.modem / "state").write_text("offline\n")
+        for folder, programs in (("commands", COMMANDS), ("files/bin", HELPERS)):
+            (self.root / folder).mkdir(parents=True)
+            for name, body in programs.items():
+                path = self.root / folder / name
+                path.write_text(f'#!/bin/sh\necho "{name} $*" >> "$T/calls"\n{body}\n')
+                path.chmod(0o755)
+        self.addCleanup(self.end_everything)
+
+    def end_everything(self):
+        for path in (self.system / "run/tabula-modem").glob("*.pid"):
+            if path.read_text().strip():
+                try:
+                    os.killpg(int(path.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def run_script(self, action="start"):
+        return subprocess.run(
+            ["sh", MODEM / "start-modem.sh", action], capture_output=True, text=True, timeout=20,
+            env={**os.environ, "T": str(self.root), "S": str(self.system), "M": str(self.modem),
+                 "TABULA_MODEM_SYSTEM": str(self.system), "TABULA_MODEM_SETTLE": "0.1",
+                 "TABULA_MODEM_FILES": str(self.root / "files"), "TABULA_MODEM_WAIT": "10",
+                 "TABULA_MODEM_PATH": f"{self.root / 'commands'}:"})
+
+    def calls(self):
+        path = self.root / "calls"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def position(self, start):
+        return next(i for i, line in enumerate(self.calls()) if line.startswith(start))
+
+    def state(self):
+        return (self.modem / "state").read_text().strip()
+
+    def alive(self):
+        found = []
+        for path in (self.system / "run/tabula-modem").glob("*.pid"):
+            try:
+                os.killpg(int(path.read_text() or 0) or 2 ** 30, 0)
+                found.append(path.stem)
+            except ProcessLookupError:
+                pass
+        return sorted(found)
+
+    def assert_never_started(self, result, message):
+        self.assertIn(message, result.stderr)
+        self.assertNotIn("start", self.state())
+        self.assertNotIn("start", (self.system / "sys/class/remoteproc/remoteproc0/state").read_text())
+        self.assertEqual(self.alive(), [])
+
+    def test_starts_in_the_safe_order(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state(), "start")
+        self.assertEqual((self.modem / "recovery").read_text(), "enabled\n")
+        # Every partition with the phone's identity is read-only before anything else runs.
+        for link, name in STORAGE.items():
+            device = (self.system / "run/tabula-modem/storage" / link).resolve()
+            self.assertEqual(device.read_text(), f"contents of {name}")
+            self.assertTrue(Path(f"{device}.readonly").exists(), name)
+        calls = self.calls()
+        self.assertTrue(all(line.startswith("blockdev") for line in calls[:12]))
+        self.assertLess(self.position("udevadm control --reload"), self.position("insmod"))
+        self.assertLess(self.position("insmod"), self.position("rmtfs"))
+        self.assertLess(self.position("ims-service"), self.position("ip link add modem-none"))
+        self.assertLess(self.position("ip link add modem-none"), self.position("ModemManager"))
+        self.assertEqual(self.alive(), ["ims", "modem-manager", "modem-watch", "rmtfs", "tqftpserv"])
+        # Nothing may ever switch the data path off and on.
+        self.assertFalse([line for line in calls if "rmnet_ipa" in line])
+
+    def test_the_storage_helper_never_writes(self):
+        self.run_script()
+        self.assertIn(f"rmtfs -r -o {self.system}/run/tabula-modem/storage", self.calls())
+
+    def test_stop_ends_everything_and_checks_the_identity(self):
+        self.run_script()
+        result = self.run_script("stop")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("identity partitions are unchanged", result.stdout)
+        self.assertEqual(self.state(), "stop")
+        self.assertIn("ims-service ended with modem start", self.calls())
+        self.assertIn("ip link delete modem-none", self.calls())
+        self.assertEqual(self.alive(), ["modem-manager"])
+
+    def test_a_changed_identity_is_reported(self):
+        self.run_script()
+        (self.system / "dev/sda1").write_text("changed")
+        result = self.run_script("stop")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("WARNING: the phone's identity partitions changed", result.stderr)
+
+    def test_does_not_start_when_storage_stays_writable(self):
+        (self.root / "no-setro").touch()
+        self.assert_never_started(self.run_script(), "could not write-protect modemst1")
+        self.assertFalse([line for line in self.calls() if not line.startswith("blockdev")])
+
+    def test_does_not_start_without_every_partition(self):
+        (self.system / "sys/class/block/sda5/uevent").write_text("PARTNAME=other\n")
+        self.assert_never_started(self.run_script(), "partition oplusstanvbk_a is missing")
+
+    def test_does_not_start_after_a_driver_fault(self):
+        (self.root / "fault").touch()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 3)
+        self.assert_never_started(result, "reported a fault after ipanetm.ko")
+
+    def test_old_faults_do_not_count(self):
+        (self.system / "dev/kmsg").write_text("Oops: from before\n")
+        # The real /dev/kmsg keeps old lines, unlike this file.
+        (self.root / "commands/dmesg").write_text(
+            '#!/bin/sh\n[ "${1:-}" != -W ] || exec tail -f "$T/crashes"\n'
+            'echo "Oops: from before"; cat "$S/dev/kmsg"\n')
+        self.assertEqual(self.run_script().returncode, 0)
+
+    def test_does_not_start_when_a_helper_ends(self):
+        (self.root / "no-rmtfs").touch()
+        self.assert_never_started(self.run_script(), "rmtfs ended; see tabula-rmtfs.log")
+
+    def test_a_silent_modem_is_switched_off(self):
+        (self.root / "silent").touch()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 1)
+        self.assert_never_started(result, "no sign of life")
+        self.assertEqual(self.state(), "stop")
+
+    def test_a_modem_that_keeps_crashing_is_switched_off(self):
+        self.run_script()
+        line = "qcom_q6v5_pas 4080000.remoteproc-mss: fatal error received: rf.c:549\n"
+        with open(self.root / "crashes", "a") as log:
+            log.write(line * 2 + "remoteproc-adsp: fatal error received\n")
+        time.sleep(0.4)
+        self.assertEqual(self.state(), "start")
+        with open(self.root / "crashes", "a") as log:
+            log.write(line)
+        for _ in range(50):
+            if self.state() == "stop":
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.state(), "stop")
+        self.assertIn("three times in ten minutes",
+                      (self.system / "var/log/tabula-modem-watch.log").read_text())
+
+    def test_starts_again_after_a_stop(self):
+        self.run_script()
+        self.run_script("stop")
+        # As the kernel does: the data path is gone until the modem runs again.
+        (self.modem / "state").write_text("offline\n")
+        (self.system / "sys/class/net/rmnet_ipa0").rmdir()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state(), "start")
+        self.assertEqual(len([line for line in self.calls() if line.startswith("insmod")]), 1)
+
+    def test_needs_the_data_path(self):
+        (self.root / "commands/insmod").write_text("#!/bin/sh\n")
+        self.assert_never_started(self.run_script(), "the data path did not appear")
+
+    def test_a_second_start_changes_nothing(self):
+        self.run_script()
+        before = self.calls()
+        result = self.run_script()
+        self.assertEqual((result.returncode, self.calls()), (1, before))
+        self.assertIn("already runs", result.stderr)
+
+
+class InstallModemTests(unittest.TestCase):
+    FILES = "bin/rmtfs", "bin/tqftpserv", "modules/ipanetm.ko"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.bundle, self.target = Path(temporary.name, "bundle"), Path(temporary.name, "root")
+        for name in self.FILES:
+            path = self.bundle / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(ARM64)
+
+    def install(self):
+        return subprocess.run(["sh", MODEM / "install-modem.sh", self.target, self.bundle],
+                              capture_output=True, text=True)
+
+    def test_installs_everything(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = self.target / "usr/local/lib/tabula-modem"
+        for name in ("rmtfs", "tqftpserv", "ims-service", "start-modem"):
+            self.assertEqual((files / "bin" / name).stat().st_mode & 0o777, 0o755)
+        self.assertTrue((files / "modules/ipanetm.ko").is_file())
+        rules = (self.target / "etc/udev/rules.d/85-tabula-modem.rules").read_text()
+        real = next(line for line in rules.splitlines() if '"rmnet_ipa*"' in line)
+        self.assertIn('ENV{NM_UNMANAGED}="1"', real)
+        self.assertIn('ENV{ID_MM_CANDIDATE}="0"', real)
+
+    def test_a_bad_bundle_changes_nothing(self):
+        for name in self.FILES:
+            for content in (b"", X86):
+                with self.subTest(name=name, content=content[:4]):
+                    (self.bundle / name).write_bytes(content)
+                    result = self.install()
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(name, result.stderr)
+                    self.assertFalse(self.target.exists())
+                    (self.bundle / name).write_bytes(ARM64)
+
+
+if __name__ == "__main__":
+    unittest.main()

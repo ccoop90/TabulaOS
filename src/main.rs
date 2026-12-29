@@ -31,7 +31,7 @@ use storage::{DataStore, FileKind};
 
 app_main!(App);
 
-const HOME_APPS: [(&str, &str, &str); 14] = [
+const HOME_APPS: [(&str, &str, &str); 13] = [
     ("courier", "Courier", "COURIER"),
     ("browser", "Browser", "BROWSER"),
     ("camera", "Camera", "CAMERA"),
@@ -42,13 +42,12 @@ const HOME_APPS: [(&str, &str, &str); 14] = [
     ("clock", "Clock", "CLOCK"),
     ("weather", "Weather", "WEATHER"),
     ("files", "Files", "FILES"),
-    ("contacts", "Contacts", "CONTACTS"),
     ("notes", "Notes", "NOTES"),
     ("calculator", "Calculator", "CALCULATOR"),
     ("settings", "Settings", "SETTINGS"),
 ];
 
-fn home_app_slots() -> [&'static [LiveId]; 14] {
+fn home_app_slots() -> [&'static [LiveId]; 13] {
     [
         ids!(courier_button),
         ids!(browser_button),
@@ -60,7 +59,6 @@ fn home_app_slots() -> [&'static [LiveId]; 14] {
         ids!(clock_button),
         ids!(weather_button),
         ids!(files_button),
-        ids!(contacts_button),
         ids!(notes_button),
         ids!(calculator_button),
         ids!(settings_button),
@@ -1402,14 +1400,7 @@ script_mod! {
                             }
                             home_slates := View{
                                 width: Fill height: Fit flow: Down spacing: 8
-                                slate_communications := View{width: Fill height: 180 flow: Right spacing: 8
-                                    slate_messages := SlateCommunication{
-                                        text: "MESSAGES"
-                                    }
-                                    slate_phone := SlateCommunication{
-                                        text: "PHONE"
-                                    }
-                                }
+                                slate_courier := SlateCommunication{height: 180 text: "COURIER\nCalls, texts, email and contacts"}
                                 slate_ambient := View{width: Fill height: 180 flow: Right spacing: 8
                                     slate_weather := SlateTile{
                                         text: "WEATHER\nLoading..."
@@ -1515,13 +1506,13 @@ script_mod! {
                             }
                             View{width: Fill height: 68 flow: Right spacing: 12
                                 files_button := UtilityTile{text: "FILES"}
-                                contacts_button := UtilityTile{text: "CONTACTS"}
                                 notes_button := UtilityTile{text: "NOTES"}
+                                calculator_button := UtilityTile{text: "CALCULATOR"}
                             }
                             View{width: Fill height: 68 flow: Right spacing: 12
-                                calculator_button := UtilityTile{text: "CALCULATOR"}
                                 settings_button := UtilityTile{text: "SETTINGS"}
                                 connectivity_button := UtilityTile{text: "DEVICE STATUS"}
+                                View{width: Fill height: Fill}
                             }
                             Label{
                                 width: Fill height: Fit max_lines: 8
@@ -1796,7 +1787,8 @@ impl App {
         self.ui.widget(cx, ids!(zephyr_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(courier_panel)).set_visible(cx, false);
         self.refresh_zephyr_slate(cx);
-        self.refresh_courier_slates(cx);
+        self.courier.leave();
+        self.refresh_courier_slate(cx);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: true});
         scroll.set_scroll_pos(cx, dvec2(0.0, 0.0));
@@ -1918,9 +1910,8 @@ impl App {
 
     /// Without a tab, Courier shows the page that it has chosen itself.
     fn open_courier(&mut self, cx: &mut Cx, tab: Option<Tab>) {
-        if let Some(tab) = tab {
-            let app = if tab == Tab::People { "contacts" } else { "courier" };
-            if let Err(error) = self.record_app_usage(app) {
+        if tab.is_some() {
+            if let Err(error) = self.record_app_usage("courier") {
                 log!("mobile-os-shell: {error}");
             }
         }
@@ -1936,16 +1927,15 @@ impl App {
         self.ui.redraw(cx);
     }
 
-    fn refresh_courier_slates(&mut self, cx: &mut Cx) {
-        let (messages, phone) = self.courier.slates();
-        self.ui.button(cx, ids!(slate_messages)).set_text(cx, &messages);
-        self.ui.button(cx, ids!(slate_phone)).set_text(cx, &phone);
+    fn refresh_courier_slate(&mut self, cx: &mut Cx) {
+        let text = self.courier.slate();
+        self.ui.button(cx, ids!(slate_courier)).set_text(cx, &text);
     }
 
     fn poll_courier(&mut self, cx: &mut Cx) {
         let open = self.current_screen == AppScreen::Courier;
         if self.courier.poll(cx, &self.ui, open) {
-            self.refresh_courier_slates(cx);
+            self.refresh_courier_slate(cx);
         }
         self.grant_courier_wishes(cx);
     }
@@ -2611,12 +2601,10 @@ impl App {
             draw_text.text_style.font_size: #(64.0 * scale)
         });
         let slate_size = home_slate_size(size.x);
-        for id in [ids!(slate_communications), ids!(slate_ambient)] {
-            let mut row = self.ui.widget(cx, id);
-            script_apply_eval!(cx, row, {height: #(slate_size)});
+        for id in [ids!(slate_courier), ids!(slate_ambient), ids!(slate_gallery)] {
+            let mut slate = self.ui.widget(cx, id);
+            script_apply_eval!(cx, slate, {height: #(slate_size)});
         }
-        let mut gallery = self.ui.widget(cx, ids!(slate_gallery));
-        script_apply_eval!(cx, gallery, {height: #(slate_size)});
         let mut month = self.ui.widget(cx, ids!(calendar_month));
         script_apply_eval!(cx, month, {draw_text.text_style.font_size: #(16.0 * scale)});
         let mut events_title = self.ui.widget(cx, ids!(events_title));
@@ -2658,7 +2646,6 @@ impl App {
             (ids!(notes_button), 14.0),
             (ids!(calculator_button), 14.0),
             (ids!(browser_button), 14.0),
-            (ids!(contacts_button), 14.0),
             (ids!(connectivity_button), 14.0),
         ];
         for (id, base_size) in font_targets {
@@ -2685,7 +2672,6 @@ impl App {
             ids!(calculator_button),
             ids!(browser_button),
             ids!(settings_button),
-            ids!(contacts_button),
             ids!(connectivity_button),
         ] {
             let mut widget = self.ui.widget(cx, id);
@@ -2760,11 +2746,7 @@ impl App {
             return;
         }
         if app_id == "courier" {
-            self.open_courier(cx, Some(if name == "Phone" { Tab::Calls } else { Tab::Inbox }));
-            return;
-        }
-        if app_id == "contacts" {
-            self.open_courier(cx, Some(Tab::People));
+            self.open_courier(cx, Some(Tab::Inbox));
             return;
         }
         let status = match self.open_client_app(cx, app_id, AppScreen::Home) {
@@ -3188,8 +3170,7 @@ impl MatchEvent for App {
             self.activate_utility(cx, "Remus", "remus");
         }
         for (button, name, app_id) in [
-            (ids!(slate_messages), "Messages", "courier"),
-            (ids!(slate_phone), "Phone", "courier"),
+            (ids!(slate_courier), "Courier", "courier"),
             (ids!(slate_weather), "Weather", "weather"),
             (ids!(slate_audio), "Zephyr", "music"),
             (ids!(slate_gallery), "Gallery", "photos"),

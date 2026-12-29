@@ -105,7 +105,11 @@ class FakeModem:
                 courier.MODEM: {"State": GLib.Variant("i", self.state)},
                 courier.MESSAGING: {}, courier.VOICE: {}}},)))
         elif method in ("List", "ListCalls"):
-            invocation.return_value(GLib.Variant("(ao)", ([],)))
+            kind = "/SMS/" if method == "List" else "/Call/"
+            invocation.return_value(GLib.Variant("(ao)", ([one for one in self.objects if kind in one],)))
+        elif method in ("Delete", "DeleteCall"):
+            self.objects.pop(values[0], None)
+            invocation.return_value(None)
         elif method == "GetAll":
             invocation.return_value(GLib.Variant("(a{sv})", (self.objects[path],)))
         elif method == "Create":
@@ -262,6 +266,17 @@ class ModemTests(unittest.TestCase):
         self.assertEqual([text["body"] for text in thread["texts"]], ["Hello", "Hi back"])
         state = self.wait(lambda e: e["event"] == "state")
         self.assertEqual((len(state["threads"]), state["threads"][0]["unread"]), (1, 0))
+
+    def test_texts_that_came_while_courier_was_not_running_are_picked_up(self):
+        self.stop()
+        paths = [self.modem.incoming_text("+15550100100", body) for body in ("First", "Second")]
+        self.start()
+        state = self.wait(lambda e: e["event"] == "state" and e["threads"] and e["threads"][0]["unread"] == 2)
+        self.assertEqual(state["threads"][0]["body"], "Second")
+        self.settle()
+        self.assertEqual([entry for entry in self.modem.log if entry[0] == "Delete"],
+                         [("Delete", path) for path in paths])
+        self.assertEqual(self.modem.objects, {})
 
     def test_long_text_is_read_once_it_is_complete(self):
         path = self.modem.incoming_text("+15550100100", "Part", state=2)

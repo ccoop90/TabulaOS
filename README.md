@@ -94,9 +94,9 @@ with shortcuts to communications, music, gallery and the expandable app list.
 The Remus tile requests the native Linux `tabula-remus` client. It must be
 installed separately as described below; the shell does not invoke an Android
 app.
-The Zephyr tile shows the current track. The Messages and Phone tiles open Tabula
-Courier and show unread texts and email, missed calls and a call in progress. The
-Contacts tile opens its contacts.
+The Zephyr tile shows the current track. The Courier tile opens Tabula Courier for calls,
+texts, email and contacts, and shows a call in progress, missed calls, and new texts and
+email.
 
 For the shell on a supported desktop with Rust and the platform dependencies:
 

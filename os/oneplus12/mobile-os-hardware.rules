@@ -1,5 +1,7 @@
+// The phone has one user. Without a login manager, polkit never counts that user as
+// local or active there, so asking for either would refuse everything.
 polkit.addRule(function(action, subject) {
-    if (subject.user !== "mobile" || !subject.local || !subject.active) {
+    if (subject.user !== "mobile") {
         return;
     }
     var allowed = [

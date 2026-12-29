@@ -1,0 +1,5 @@
+# rmnet_ipa0 is the data path to the modem. Its driver crashes the phone when the
+# interface is taken down and brought up again, so no network service may use it.
+SUBSYSTEM=="net", KERNEL=="rmnet_ipa*", ENV{NM_UNMANAGED}="1", ENV{ID_MM_CANDIDATE}="0", ENV{ID_MM_PORT_IGNORE}="1"
+# ModemManager ignores a modem without a network interface. This empty one stands in.
+SUBSYSTEM=="net", KERNEL=="modem-none", ENV{NM_UNMANAGED}="1", ENV{ID_MM_CANDIDATE}="1", ENV{ID_MM_QCOM_SOC}="1", ENV{ID_MM_PHYSDEV_UID}="qcom-soc"

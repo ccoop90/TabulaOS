@@ -91,6 +91,10 @@ client reports an error instead of falling back to an Android app.
 | Settings | Tabula preferences and hardware controls, with a GNOME Settings button |
 | Device status | Built into the shell |
 
+Home has one Courier slate for all of these, and the app list has one COURIER tile. The slate
+shows a call in progress, missed calls, and new texts and email, and opens the Inbox, where calls,
+texts and email are listed together. Missed calls stay marked there until Courier is left.
+
 Courier uses the Evolution Data Server address book, which GNOME apps can use too. Native link
 and attachment handoff covers supported HTTP(S), email, SMS, geographic,
 folder and file requests; telephone, SMS and email links fill in a draft in Courier. App windows

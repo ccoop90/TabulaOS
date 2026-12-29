@@ -2333,7 +2333,7 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 
 | Home tile | Client id | Client (ARM64 Linux package) |
 |---|---|---|
-| COURIER, and the PHONE and MESSAGES slates | `courier` | Tabula Courier (built into the shell) |
+| COURIER, also a slate on Home | `courier` | Tabula Courier (built into the shell): calls, texts, email and contacts |
 | CAMERA | `camera` | Cheese (`cheese`) |
 | PHOTOS | `photos` | gThumb (`gthumb`) |
 | ZEPHYR | `music` | Tabula Zephyr (built into the shell) |
@@ -2343,7 +2343,6 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 | CALCULATOR | `calculator` | GNOME Calculator (`gnome-calculator`) |
 | BROWSER | `browser` | GNOME Web (`epiphany-browser`, executable `epiphany`) |
 | SETTINGS | `settings` | GNOME Settings (`gnome-control-center`) |
-| CONTACTS | `contacts` | Contacts in Tabula Courier (built into the shell) |
 | CALENDAR | `calendar` | GNOME Calendar (`gnome-calendar`) |
 | CLOCK | `clock` | GNOME Clocks (`gnome-clocks`) |
 | WEATHER | `weather` | GNOME Weather (`gnome-weather`) |
@@ -2852,7 +2851,7 @@ the home-screen UI:
 | --- | --- | --- |
 | Wi-Fi | iwd D-Bus service, reusing the Makepad WM adapter where the WM is used | Not validated; requires a working kernel driver, matching firmware, and iwd on the device |
 | Bluetooth | BlueZ D-Bus service, with the matching kernel driver and firmware | Not validated; controller discovery and pairing must be tested on-device |
-| SMS | ModemManager D-Bus API, with the modem exposed through a supported Linux modem protocol/driver | Unknown; device metadata alone does not establish that the cellular modem is usable from Linux |
+| Calls and SMS | ModemManager D-Bus API, with the modem exposed through a supported Linux modem protocol/driver | The modem registers on LTE, but no call or text has worked yet; see [the modem](#the-modem-calls-and-texts-over-lte) |
 | NFC | Linux NFC/NCI kernel support plus a compatible userspace service/client | Unknown; device driver, firmware, and supported NFC operations must be established |
 | RCS | No generic Linux service can be assumed | Not implemented; requires a compatible carrier IMS/RCS stack and modem integration, which may be proprietary and region/carrier dependent |
 
@@ -3654,6 +3653,60 @@ has no Wi-Fi and does not show faults in the timing of the real panel.
 Proprietary firmware, Wi-Fi drivers and calibration files come from the phone's
 own partitions and are not in this repository. Installing them and the extra
 packages is still a manual step.
+
+### The modem: calls and texts over LTE
+
+**No call or text has worked yet, and the modem does not start by itself.** Do not rely
+on this phone for emergency calls.
+
+On 2026-12-28 the modem ran under Tabula for about ten minutes without a crash and
+accepted the SIM card. It was registered on LTE for less than a minute, then had only
+limited service. Android's drivers and services showed two missing parts:
+
+- **The driver of the modem's data path, `ipanetm.ko`.** `ipam.ko`, which Wi-Fi also
+  needs, holds the code but only this small module starts it. Without it the modem gets
+  no answer about its data path.
+- **Service 770.** Many carriers offer calls and texts only over LTE (IMS). The modem
+  has the calling system inside, but asks the phone to open the connection and to report
+  its address. On Android `ims-dataservice-daemon` does this; here it is `ims-service.py`.
+
+The first trial with both, the same evening, ran for about six minutes without a crash or
+a kernel fault. The driver loaded, the modem registered on its home LTE network, and it
+asked service 770 for the `ims` connection every five seconds. The connection was not
+opened: `ims-service.py` rejected the modem's answer about the data format. The modem
+always answers 63 for the largest size, whatever it is asked. The driver sets the real
+limit on the phone's end of the path, so the service no longer looks at that number. The
+corrected version is tested on a PC only.
+
+The modem looks for service 770 once, when it starts. **After `ims-service.py` is
+restarted, the modem has to be stopped and started too**; turning the radio off and on is
+not enough.
+
+| File | Purpose |
+| --- | --- |
+| `start-modem.sh` | `start-modem start` or `stop`. Protects the storage, loads the driver, then starts the helpers, the modem and ModemManager |
+| `ims-service.py` | Opens the calling connection for the modem, and logs whether calls and texts are available. It refuses internet connections and never logs addresses |
+| `build-helpers.sh` | Builds `rmtfs` and `tqftpserv`, which hand the modem its storage and files. Ubuntu 24.04's versions are too old: the modem crashed about ten times in a row |
+| `85-tabula-modem.rules` | Keeps NetworkManager and ModemManager away from the data path |
+| `install-modem.sh` | Installs all of it from a bundle with `bin/rmtfs`, `bin/tqftpserv` and `modules/ipanetm.ko`, which must match the phone's exact kernel |
+
+Rules that protect the phone:
+
+- **Never let anything write `modemst1`, `modemst2`, `fsg`, `fsc`, `oplusstanvbk_*` or
+  `oplusdycnvbk`.** They hold the phone's identity (IMEI) and calibration, and Android
+  uses them too. `start-modem.sh` makes them read-only, runs `rmtfs` with `-r`, and
+  compares them when the modem stops.
+- **Never take `rmnet_ipa0` down and up again.** The driver enables its receive queue
+  twice and the kernel stops.
+- **Never use the first version of the driver's data format commands** (`0x89FD` with
+  `0x0006` or `0x0007`). With this phone's device tree they leave the size of the receive
+  buffers at zero. `ims-service.py` uses the second version (`0x89FE`), as Android does.
+- The driver also stops the kernel when the modem answers its first message wrongly.
+  Try a new version by hand, not at the start of the phone.
+
+Still open: opening the `ims` connection on the phone, starting the modem with the phone, sending texts over
+IMS with ModemManager, and the sound of a call, which needs its own path through the
+audio processor.
 
 ## Device safety
 
