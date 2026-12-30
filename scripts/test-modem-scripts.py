@@ -25,7 +25,9 @@ COMMANDS = {
     "stdbuf": 'shift; exec "$@"',
     "pkill": 'kill -TERM "$(cat "$T/manager")" 2> /dev/null',
     "pgrep": 'kill -0 "$(cat "$T/manager")" 2> /dev/null',
-    "udevadm": "", "ip": "", "sync": "",
+    "udevadm": "", "sync": "",
+    # With $T/kernel the modem's state reads as it does on the phone once the modem has stopped.
+    "ip": '[ ! -e "$T/kernel" ] || [ "$2" != delete ] || echo offline > "$M/state"',
     # Like the real one, it does not start next to another.
     "ModemManager": '''! kill -0 "$(cat "$T/manager")" 2> /dev/null || exit 1
         echo $$ > "$T/manager"
@@ -33,13 +35,25 @@ COMMANDS = {
         exec env -u LD_PRELOAD sleep 60''',
 }
 HELPERS = {
-    "rmtfs": '[ ! -e "$T/no-rmtfs" ] || exit 1; exec sleep 60',
+    "rmtfs": '''[ ! -e "$T/no-rmtfs" ] || exit 1
+        [ ! -e "$T/writes" ] || echo changed > "$S/dev/sda1"
+        exec sleep 60''',
     "tqftpserv": "exec sleep 60",
     "ims-service": '''trap 'echo "ims-service ended with modem $(cat "$M/state")" >> "$T/calls"; exit' TERM
         until [ "$(cat "$M/state")" = start ]; do sleep 0.02; done
         [ -e "$T/silent" ] || echo "[1.0] ims: the modem is ready"
         while :; do sleep 0.05; done''',
+    # $T/sim holds what it finds at each start of the modem, a line each: the result, then the
+    # words. The last line stays.
+    "sim-status": '''[ -s "$T/sim" ] || { echo "in use (ready)"; exit 0; }
+        read -r result words < "$T/sim"
+        [ "$(wc -l < "$T/sim")" -le 1 ] || sed -i 1d "$T/sim"
+        [ "$result" != hang ] || exec sleep 60
+        echo "$words"
+        exit "$result"''',
 }
+LEFT_OUT = "2 there, but the modem has not taken it into use"
+EVERYTHING = ["ims", "modem-manager", "modem-watch", "rmtfs", "tqftpserv"]
 
 
 class StartModemTests(unittest.TestCase):
@@ -140,9 +154,11 @@ class StartModemTests(unittest.TestCase):
         self.assertTrue(all(line.startswith("blockdev") for line in calls[:12]))
         self.assertLess(self.position("udevadm control --reload"), self.position("insmod"))
         self.assertLess(self.position("insmod"), self.position("rmtfs"))
-        self.assertLess(self.position("ims-service"), self.position("ip link add modem-none"))
+        self.assertLess(self.position("ims-service"), self.position("sim-status 10"))
+        self.assertLess(self.position("sim-status 10"), self.position("ip link add modem-none"))
         self.assertLess(self.position("ip link add modem-none"), self.position("ModemManager"))
-        self.assertEqual(self.alive(), ["ims", "modem-manager", "modem-watch", "rmtfs", "tqftpserv"])
+        self.assertEqual(self.alive(), EVERYTHING)
+        self.assertEqual(self.said(result), ["starting the modem", "SIM: in use (ready)", "the modem runs"])
         # Nothing may ever switch the data path off and on.
         self.assertFalse([line for line in calls if "rmnet_ipa" in line])
 
@@ -161,6 +177,7 @@ class StartModemTests(unittest.TestCase):
         self.assertIn("ip link delete modem-none", self.calls())
         self.assertEqual(self.alive(), ["modem-manager"])
         self.wait_for_starts(1)
+        self.assertEqual(self.modem_starts(), 1)
 
     def test_a_changed_identity_is_reported(self):
         self.run_script()
@@ -219,6 +236,100 @@ class StartModemTests(unittest.TestCase):
         self.assertEqual(self.state(), "stop")
         self.assertIn("three times in ten minutes",
                       (self.system / "var/log/tabula-modem-watch.log").read_text())
+
+    def sim(self, *found):
+        """What sim-status finds at each start of the modem. A stop then ends as it does on the phone."""
+        (self.root / "sim").write_text("".join(f"{line}\n" for line in found))
+        (self.root / "kernel").touch()
+
+    @staticmethod
+    def said(result):
+        return [line.split("] tabula-modem: ", 1)[1] for line in result.stdout.splitlines()]
+
+    def modem_starts(self):
+        return len([line for line in self.calls() if line.startswith("rmtfs ")])
+
+    def test_a_modem_that_left_the_sim_out_starts_once_more(self):
+        self.sim(LEFT_OUT, "0 in use (ready)")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.said(result), [
+            "starting the modem",
+            "SIM: there, but the modem has not taken it into use",
+            "the modem starts once more, because it left the SIM out",
+            "stopped; the phone's identity partitions are unchanged",
+            "starting the modem",
+            "SIM: in use (ready)",
+            "the modem runs"])
+        self.assertEqual((self.state(), self.modem_starts()), ("start", 2))
+        # ModemManager never saw the modem of the first start.
+        self.wait_for_starts(1)
+        self.assertEqual(self.alive(), EVERYTHING)
+        # The first start ended in the order of every stop, and whole, before the second began.
+        calls = self.calls()
+        ended, gone = calls.index("ims-service ended with modem start"), calls.index("ip link delete modem-none")
+        second = [at for at, line in enumerate(calls) if line.startswith("rmtfs ")][1]
+        self.assertLess(ended, gone)
+        self.assertLess(gone, second)
+        for once in ("insmod", "ip link add modem-none"):
+            self.assertEqual(len([line for line in calls if line.startswith(once)]), 1, once)
+        self.assertFalse([line for line in calls if "rmnet_ipa" in line])
+
+    def test_a_sim_that_stays_left_out_does_not_keep_the_modem_starting(self):
+        self.sim(LEFT_OUT)
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.said(result)[-3:], [
+            "SIM: there, but the modem has not taken it into use",
+            "the modem left the SIM out again, and stays as it is",
+            "the modem runs"])
+        self.assertEqual((self.state(), self.modem_starts()), ("start", 2))
+        self.wait_for_starts(1)
+        self.assertEqual(self.alive(), EVERYTHING)
+
+    def assert_one_start(self, found, said):
+        self.sim(found)
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.said(result)[1:], [said, "the modem runs"])
+        self.assertEqual((self.state(), self.modem_starts()), ("start", 1))
+        self.wait_for_starts(1)
+        self.assertEqual(self.alive(), EVERYTHING)
+
+    def test_no_sim_is_no_reason_to_start_again(self):
+        self.assert_one_start("0 none in the phone", "SIM: none in the phone")
+
+    def test_a_modem_that_did_not_say_is_no_reason_to_start_again(self):
+        self.assert_one_start("1 the modem did not say (it offers no SIM service)",
+                              "SIM: the modem did not say (it offers no SIM service)")
+
+    def test_a_question_without_an_end_is_ended(self):
+        self.assert_one_start("hang", "SIM: no answer (124)")
+
+    def test_a_missing_question_is_no_reason_to_start_again(self):
+        (self.root / "files/bin/sim-status").unlink()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No such file", self.said(result)[1])
+        self.assertEqual((self.state(), self.modem_starts()), ("start", 1))
+        self.wait_for_starts(1)
+
+    def test_does_not_start_again_when_the_identity_changed(self):
+        (self.root / "writes").touch()
+        self.sim(LEFT_OUT)
+        result = self.run_script()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("WARNING: the phone's identity partitions changed", result.stderr)
+        self.assertEqual((self.state(), self.modem_starts(), self.starts()), ("offline", 1, 0))
+        self.assertEqual(self.alive(), [])
+
+    def test_does_not_start_again_while_the_modem_has_not_stopped(self):
+        self.sim(LEFT_OUT)
+        (self.root / "kernel").unlink()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the modem already runs", result.stderr)
+        self.assertEqual((self.modem_starts(), self.starts()), (1, 0))
 
     def starts(self):
         return len([line for line in self.calls() if line.startswith("ModemManager")])
@@ -326,14 +437,16 @@ class InstallModemTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         files = self.target / "usr/local/lib/tabula-modem"
-        for name in ("rmtfs", "tqftpserv", "data-path", "ims-service", "start-modem"):
+        for name in ("rmtfs", "tqftpserv", "data-path", "ims-service", "sim-status", "start-modem"):
             self.assertEqual((files / "bin" / name).stat().st_mode & 0o777, 0o755)
-        # The service finds its modules next to it. It has no other place to look.
-        found = subprocess.run(
-            [sys.executable, "-c", "import runpy, sys; sys.path[0] = sys.argv[1]; "
-             "print(runpy.run_path(sys.argv[1] + '/ims-service')['MobileData'].__module__)", files / "bin"],
-            cwd="/", capture_output=True, text=True)
-        self.assertEqual((found.stdout, found.stderr), ("mobile_data\n", ""))
+        # The programs find their modules next to them. They have no other place to look.
+        for program, part, module in (("ims-service", "MobileData", "mobile_data"),
+                                      ("sim-status", "Client", "qmi")):
+            found = subprocess.run(
+                [sys.executable, "-c", "import runpy, sys; sys.path[0] = sys.argv[1]; "
+                 "print(runpy.run_path(sys.argv[1] + '/' + sys.argv[2])[sys.argv[3]].__module__)",
+                 files / "bin", program, part], cwd="/", capture_output=True, text=True)
+            self.assertEqual((found.stdout, found.stderr), (module + "\n", ""))
         for name in ("modules/ipanetm.ko", "lib/call-states.so"):
             self.assertEqual((files / name).stat().st_mode & 0o777, 0o644)
         rules = (self.target / "etc/udev/rules.d/85-tabula-modem.rules").read_text()

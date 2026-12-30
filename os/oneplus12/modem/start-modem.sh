@@ -15,6 +15,7 @@ settle=${TABULA_MODEM_SETTLE:-3}
 mark="tabula-modem: start $$"
 # What ims-service writes. "The data path to the modem is ready" is another message.
 ready="ims: the modem is ready"
+again=
 
 say() { echo "[$(cut -d' ' -f1 /proc/uptime)] tabula-modem: $*"; }
 die() { say "$*" >&2; exit 1; }
@@ -145,6 +146,16 @@ load_data_path() {
     fi
 }
 
+# Now and then the modem comes up with the card read, but without taking the SIM into use.
+# It stays that way: no network, and ModemManager says that the SIM is missing.
+# sim-status returns 2 for this and for nothing else.
+sim_left_out() {
+    found=$(timeout "$((${TABULA_MODEM_WAIT:-300} / 10))" "$files/bin/sim-status" 10 2>&1)
+    result=$?
+    say "SIM: ${found:-no answer ($result)}"
+    [ "$result" = 2 ]
+}
+
 start() {
     [ "$(cat "$modem/state")" = offline ] || die "the modem already runs"
     mkdir -p "$run/storage" "$system/var/lib/tqftpserv"
@@ -180,6 +191,18 @@ start() {
         sleep 0.1
     done
     sleep "$settle"
+    # A new start has cured a SIM that was left out, so there is one, once.
+    if sim_left_out; then
+        if [ -z "$again" ]; then
+            again=1
+            say "the modem starts once more, because it left the SIM out"
+            stop
+            sleep "$settle"
+            start
+            return
+        fi
+        say "the modem left the SIM out again, and stays as it is"
+    fi
 
     # ModemManager wants a modem to have a network interface. It must not touch the
     # real one, so this stands in for it.

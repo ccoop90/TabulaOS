@@ -34,6 +34,7 @@ for name in qmi.py mobile_data.py; do
     install -D -m 0644 "$SCRIPT_DIR/$name" "$MODEM/bin/$name"
 done
 install -D -m 0755 "$SCRIPT_DIR/ims-service.py" "$MODEM/bin/ims-service"
+install -D -m 0755 "$SCRIPT_DIR/sim-status.py" "$MODEM/bin/sim-status"
 install -D -m 0644 "$SCRIPT_DIR/85-tabula-modem.rules" \
     "$ROOT/etc/udev/rules.d/85-tabula-modem.rules"
 # Last, because its presence is what makes the phone start the modem.

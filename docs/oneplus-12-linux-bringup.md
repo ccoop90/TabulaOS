@@ -3800,13 +3800,34 @@ had removed its note. A phone that was restarted twice within a minute came up w
 modem. `autostart.sh` now ignores the hang-up and removes the note as soon as the phone's
 start program asks it to end.
 
+A start can also end with the modem running and the SIM left out. That happened once, on
+2026-12-29, when the modem was started by hand 54 minutes after the phone. The modem had
+read the card and found its two applications, but had opened no main session on it.
+ModemManager then reports the SIM as missing ("GW primary session index unknown",
+`sim-missing`) and never asks again, so the phone has no network. The logs of the helpers
+show nothing unusual up to that point, and the cause inside the modem is not known.
+Stopping the modem and starting it again cured it. So before it starts ModemManager,
+`start-modem.sh` now asks the modem whether the SIM is in use, and writes the answer to
+`/var/log/tabula-modem.log`. `sim-status.py` asks for the card status of the modem's SIM
+service (QMI service 11, message 0x2F). If a card with applications is there and has no
+main session after ten seconds, the modem is stopped and started once more, and only
+once. No card, a card that cannot be read, and a question without an answer are no
+reasons for that. In a good start the session is there within a second after the modem's
+services appear; in its first moment the modem can still report no card at all. On the
+phone the check has run in two good starts so far, both on 2026-12-30: a start of the modem
+by hand, and a start of the whole phone. Each time the log said "SIM: in use (ready)" five
+seconds after "starting the modem", and the phone was back on the network as before. The
+stop and the second start have run against a simulated modem only, because the fault has
+not come back.
+
 The logs are `/var/log/tabula-modem.log`, `tabula-ims.log`, `tabula-modem-watch.log` and
 `tabula-modem-manager.log`, which lists the states of each call without its number. To keep
 the modem off, move `/usr/local/lib/tabula-modem/bin/start-modem` away.
 
 | File | Purpose |
 | --- | --- |
-| `start-modem.sh` | `start-modem start` or `stop`. Protects the storage, loads the driver, then starts the helpers, the modem and ModemManager, and keeps ModemManager running. Switches off a modem that crashes three times in ten minutes |
+| `start-modem.sh` | `start-modem start` or `stop`. Protects the storage, loads the driver, then starts the helpers, the modem and ModemManager, and keeps ModemManager running. Starts the modem once more if it left the SIM out. Switches off a modem that crashes three times in ten minutes |
+| `sim-status.py` | Tells `start-modem.sh` whether the modem has taken the SIM into use. It asks one question and prints states only, never the numbers of a card or of a subscriber |
 | `ims-service.py` | Opens the calling connection for the modem, and logs whether calls and texts are available. It gives the modem no internet connection and never logs addresses. It also asks for the ringing tone, and runs `mobile_data.py` |
 | `qmi.py` | The modem's messages (QMI), for both of these |
 | `mobile_data.py`, `data-path.c` | The internet over the SIM card, see below |
