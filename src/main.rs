@@ -88,6 +88,16 @@ fn home_app_slots() -> [&'static [LiveId]; 13] {
     ]
 }
 
+/// The pictures on the slates: how much of the line's colour each point has.
+fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 4] {
+    [
+        (ids!(courier_icon), include_bytes!("icons/courier.png")),
+        (ids!(remus_icon), include_bytes!("icons/remus.png")),
+        (ids!(vision_icon), include_bytes!("icons/vision.png")),
+        (ids!(zephyr_icon), include_bytes!("icons/zephyr.png")),
+    ]
+}
+
 #[derive(Clone, Default)]
 struct AppUsage(BTreeMap<String, u64>);
 
@@ -142,6 +152,7 @@ script_mod! {
     let ShellToolbar = #(shell_colors().toolbar)
     let SlateGraphite = #x1b1e24
     let SlateAmber = #xd49a42
+    let SlateGold = #xdfb334
     let SlateSteel = #x283645
     let SlateIndigo = #x243b55
     let SlatePassive = #x15171c
@@ -246,29 +257,34 @@ script_mod! {
         }
     }
 
-    let SlateGallery = SlateTile{
+    let PassiveSlate = SlateTile{
         draw_bg +: {
-            slate_surface: uniform(SlatePassive)
-            slate_line: uniform(SlatePassiveLine)
-            slate_ink: uniform(ShellText)
+            color: uniform(SlatePassive)
+            color_hover: uniform(SlatePassive)
+            color_down: uniform(SlatePassive)
+            color_focus: uniform(SlatePassive)
+            border_color: uniform(SlatePassiveLine)
+        }
+    }
+
+    // An app's own picture on its slate: golden lines, with the slate between them.
+    let SlateIcon = Image{
+        width: 150 height: 150
+        draw_bg +: {
+            ink: uniform(SlateGold)
+            strength: uniform(1.0)
             pixel: fn() {
-                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
-                sdf.fill(self.slate_surface)
-                sdf.rect(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0)
-                sdf.stroke(mix(self.slate_line, self.slate_ink, max(max(self.hover, self.focus), self.down)), 1.0)
-                let x = self.rect_size.x - 42.0
-                sdf.rect(x, 16.0, 24.0, 18.0)
-                sdf.stroke(self.slate_ink, 1.0)
-                sdf.circle(x + 17.0, 21.0, 2.0)
-                sdf.fill(self.slate_ink)
-                sdf.rect(x + 4.0, 27.0, 6.0, 3.0)
-                sdf.fill(self.slate_ink)
-                sdf.rect(x + 10.0, 25.0, 5.0, 5.0)
-                sdf.fill(self.slate_ink)
-                return sdf.result
+                let line = self.image_texture.sample_as_bgra(self.pos).x
+                return Pal.premul(vec4(self.ink.xyz, line * self.strength))
             }
         }
+    }
+
+    // Over the button of the slate, which still gets every tap.
+    let IconPlace = View{
+        width: Fill height: Fill
+        align: Align{x: 1.0 y: 0.5}
+        padding: Inset{right: 14}
     }
 
     // Settings answers right below the buttons that were pressed.
@@ -1497,18 +1513,30 @@ script_mod! {
                             }
                             home_slates := View{
                                 width: Fill height: Fit flow: Down spacing: 8
-                                slate_courier := SlateCommunication{height: 180 text: "COURIER\nCalls, texts, email and contacts"}
+                                courier_slate := View{width: Fill height: 180 flow: Overlay
+                                    slate_courier := SlateCommunication{text: "COURIER\nCalls, texts,\nemail and contacts"}
+                                    IconPlace{courier_icon := SlateIcon{}}
+                                }
                                 slate_ambient := View{width: Fill height: 180 flow: Right spacing: 8
                                     slate_weather := SlateTile{
                                         text: "WEATHER\nLoading..."
                                         draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
                                     }
-                                    slate_audio := SlateTile{
-                                        text: "ZEPHYR\nMusic"
-                                        draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
+                                    View{width: Fill height: Fill flow: Overlay
+                                        slate_audio := SlateTile{
+                                            text: "ZEPHYR\nMusic"
+                                            draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
+                                        }
+                                        IconPlace{
+                                            align: Align{x: 1.0 y: 1.0} padding: Inset{right: 10 bottom: 6}
+                                            zephyr_icon := SlateIcon{width: 116 height: 116}
+                                        }
                                     }
                                 }
-                                slate_remus := SlateCommunication{height: 96 text: "REMUS"}
+                                View{width: Fill height: 96 flow: Overlay
+                                    slate_remus := SlateCommunication{text: "REMUS"}
+                                    IconPlace{remus_icon := SlateIcon{width: 80 height: 80}}
+                                }
                                 View{
                                     width: Fill height: 144 flow: Overlay
                                     slate_settings := SlateTile{text: "SETTINGS"}
@@ -1532,17 +1560,11 @@ script_mod! {
                                         }
                                     }
                                 }
-                                slate_gallery := SlateGallery{height: 180 text: "VISION\nPhotos & videos"}
-                                slate_all_apps := SlateTile{
-                                    height: 56 text: "ALL APPS  →"
-                                    draw_bg +: {
-                                        color: uniform(SlatePassive)
-                                        color_hover: uniform(SlatePassive)
-                                        color_down: uniform(SlatePassive)
-                                        color_focus: uniform(SlatePassive)
-                                        border_color: uniform(SlatePassiveLine)
-                                    }
+                                vision_slate := View{width: Fill height: 180 flow: Overlay
+                                    slate_gallery := PassiveSlate{text: "VISION\nPhotos & videos"}
+                                    IconPlace{vision_icon := SlateIcon{}}
                                 }
+                                slate_all_apps := PassiveSlate{height: 56 text: "ALL APPS  →"}
                             }
                                 power_settings := View{
                                     visible: false
@@ -2101,6 +2123,9 @@ impl App {
 
     fn refresh_zephyr_slate(&mut self, cx: &mut Cx) {
         let text = self.zephyr.slate();
+        // The name of a song needs the room of the picture.
+        let strength = if text.lines().count() > 2 { 0.3 } else { 1.0 };
+        self.ui.image(cx, ids!(zephyr_icon)).set_uniform(cx, live_id!(strength), &[strength]);
         self.ui.button(cx, ids!(slate_audio)).set_text(cx, &text);
     }
 
@@ -2767,7 +2792,7 @@ impl App {
             draw_text.text_style.font_size: #(64.0 * scale)
         });
         let slate_size = home_slate_size(size.x);
-        for id in [ids!(slate_courier), ids!(slate_ambient), ids!(slate_gallery)] {
+        for id in [ids!(courier_slate), ids!(slate_ambient), ids!(vision_slate)] {
             let mut slate = self.ui.widget(cx, id);
             script_apply_eval!(cx, slate, {height: #(slate_size)});
         }
@@ -3017,6 +3042,11 @@ impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
         set_base_theme(cx, BaseTheme::Dark);
         draw_plain_letters(cx);
+        for (id, data) in slate_icons() {
+            if let Err(error) = self.ui.image(cx, id).load_png_from_data(cx, data) {
+                log!("mobile-os-shell: Cannot show an icon: {error:?}");
+            }
+        }
         #[cfg(target_os = "linux")]
         if let Some(request) = read_power_key_request() {
             self.power_key_request = request;
@@ -4083,10 +4113,11 @@ mod tests {
         battery_percentage_setting, format_clock_time, format_home_clock, format_slate_weather,
         home_slate_size,
         ical_event_as_legacy_text, observation, parse_local_event, settings_buttons, shell_colors,
-        upcoming_local_events, valid_alarm_time, valid_zip, weather_answer, weather_due, zip_place,
-        AppUsage, LocalEvent, Value, Vec4, HOME_APPS, SETTINGS_APPS,
+        slate_icons, upcoming_local_events, valid_alarm_time, valid_zip, weather_answer,
+        weather_due, zip_place, AppUsage, LocalEvent, Value, Vec4, HOME_APPS, SETTINGS_APPS,
     };
     use makepad_civil_time::LocalDateTime;
+    use makepad_widgets::image_cache::ImageBuffer;
     use serde_json::json;
 
     #[test]
@@ -4100,6 +4131,19 @@ mod tests {
         let restored = AppUsage::from_state(Some(&serialized)).unwrap();
         let ids: Vec<_> = restored.ordered().iter().map(|app| app.0).collect();
         assert_eq!(&ids[..4], &["settings", "calendar", "courier", "browser"]);
+    }
+
+    #[test]
+    fn every_slate_icon_is_a_picture_with_lines_on_black() {
+        for (id, data) in slate_icons() {
+            let image = ImageBuffer::from_png(data).unwrap();
+            assert_eq!((image.width, image.height), (576, 576), "{id:?}");
+            // The slate takes the brightness for how much gold a point gets.
+            let gold = image.data.iter().filter(|point| *point & 0xff > 0x80).count();
+            let share = gold as f64 / image.data.len() as f64;
+            assert!((0.02..0.5).contains(&share), "{id:?}: {share}");
+            assert_eq!(image.data[0] & 0xff, 0, "{id:?}");
+        }
     }
 
     #[test]

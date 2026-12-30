@@ -96,6 +96,10 @@ Home has one Courier slate for all of these, and the app list has one COURIER ti
 shows a call in progress, missed calls, and new texts and email, and opens the Inbox, where calls,
 texts and email are listed together. Missed calls stay marked there until Courier is left.
 
+The slates of Tabula's own apps carry their icons in gold lines: a raven with a letter for Courier, a
+wolf for Remus, a hawk for Zephyr and an eye for Vision. The pictures in `src/icons/` are grey: a
+point's brightness says how much gold it gets, so the colour stays in the shell.
+
 Home's Settings slate opens Settings. It shows the state of Wi-Fi, the mobile signal, mobile data,
 roaming, Bluetooth, NFC and airplane mode; what is on is bright. `hardware-settings.py watch` follows
 NetworkManager, ModemManager and BlueZ for it, and reports only changes. A radio that Linux does not

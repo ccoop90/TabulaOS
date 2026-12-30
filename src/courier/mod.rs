@@ -706,7 +706,7 @@ impl Courier {
         .flatten()
         .collect();
         if news.is_empty() {
-            return "COURIER\nCalls, texts, email and contacts".to_string();
+            return "COURIER\nCalls, texts,\nemail and contacts".to_string();
         }
         format!("COURIER\n{}", news.join("\n"))
     }
@@ -1773,7 +1773,7 @@ mod tests {
     #[test]
     fn the_slate_says_what_is_new_or_what_courier_is_for() {
         let mut courier = Courier::default();
-        assert_eq!(courier.slate(), "COURIER\nCalls, texts, email and contacts");
+        assert_eq!(courier.slate(), "COURIER\nCalls, texts,\nemail and contacts");
         courier.state = State::read(&json!({
             "calls": [{"seen": 0}], "threads": [{"unread": 2}], "mails": [{"seen": 0}]
         }));
