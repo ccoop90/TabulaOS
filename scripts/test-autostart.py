@@ -26,11 +26,14 @@ class AutostartTests(unittest.TestCase):
         # Fails unless the note is on disk while the drivers load.
         start.write_text(f'#!/bin/sh\necho x >> "{self.started}"\n[ -e "{self.note}" ] || exit 9\n{body}\n')
         start.chmod(0o755)
-        return subprocess.Popen(
+        process = subprocess.Popen(
             ["sh", SCRIPT, "radio", seconds, start, "/sys/module/driver"], start_new_session=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={
                 **os.environ, "TABULA_AUTOSTART_SYSTEM": str(self.root), "TABULA_AUTOSTART_LIMIT": "1",
                 "TABULA_PRIMARY": "0", **extra})
+        # A test that fails must not leave anything running.
+        self.addCleanup(self.kill, self.members(process))
+        return process
 
     def run_script(self, *arguments, **extra):
         process = self.begin(*arguments, **extra)
@@ -50,14 +53,43 @@ class AutostartTests(unittest.TestCase):
     def starts(self):
         return len(self.started.read_text().split()) if self.started.exists() else 0
 
-    def end(self, process, how):
-        """Ends the script and all it started, as the end of the phone's session does."""
-        for path in Path("/proc").glob("[0-9]*"):
+    @staticmethod
+    def members(process):
+        """A function that lists the script and all it has started by then."""
+        def find():
+            found = []
+            for path in Path("/proc").glob("[0-9]*"):
+                try:
+                    if os.getsid(int(path.name)) == process.pid:
+                        found.append(int(path.name))
+                except ProcessLookupError:
+                    pass
+            return found
+        return find
+
+    @staticmethod
+    def kill(members, how=signal.SIGKILL):
+        for member in members():
             try:
-                if os.getsid(int(path.name)) == process.pid:
-                    os.kill(int(path.name), how)
+                os.kill(member, how)
             except ProcessLookupError:
                 pass
+
+    def end(self, process, how, hang_up=False):
+        """Ends the script and all it started, as the phone's start program does at a restart.
+
+        With hang_up, the script's own group is hung up on right after, as xinit does to the
+        session when it is asked to end.
+        """
+        members = self.members(process)
+        self.kill(members, how)
+        if hang_up:
+            os.killpg(process.pid, signal.SIGHUP)
+        try:
+            process.wait(timeout=10)
+        finally:
+            # Two seconds later the start program ends whatever is left.
+            self.kill(members)
         process.communicate(timeout=60)
 
     def test_good_start_leaves_no_note(self):
@@ -86,6 +118,38 @@ class AutostartTests(unittest.TestCase):
                 self.assertTrue(self.note.exists())
                 self.end(process, signal.SIGTERM)
                 self.assertFalse(self.note.exists())
+
+    def test_the_end_of_the_session_is_no_crash(self):
+        # xinit hangs up on the session when it ends: just after the start program asked everything to end
+        # (a restart with the power button), or before it (Restart in Settings, where the desktop ends first).
+        for body, seconds in (("sleep 90", "0"), ("exit 0", "90")):
+            for first in ("the request to end", "the hang-up"):
+                with self.subTest(body=body, first=first):
+                    for left in (self.started, self.note):
+                        left.unlink(missing_ok=True)
+                    process = self.begin_and_wait(body, seconds)
+                    self.assertTrue(self.note.exists())
+                    if first == "the hang-up":
+                        os.killpg(process.pid, signal.SIGHUP)
+                        time.sleep(0.3)
+                        self.assertIsNone(process.poll(), "the hang-up ended the script")
+                        self.end(process, signal.SIGTERM)
+                    else:
+                        self.end(process, signal.SIGTERM, hang_up=True)
+                    self.assertFalse(self.note.exists())
+
+    def test_a_part_that_cannot_be_ended_at_once_is_no_crash_either(self):
+        # While the modem's processor starts, its program cannot be interrupted for seconds.
+        process = self.begin_and_wait("trap '' TERM; sleep 90")
+        self.end(process, signal.SIGTERM, hang_up=True)
+        self.assertEqual(process.returncode, 143)
+        self.assertFalse(self.note.exists())
+
+    @unittest.skipIf(signal.getsignal(signal.SIGHUP) == signal.SIG_IGN, "this test itself cannot be hung up on")
+    def test_the_part_itself_can_still_be_hung_up_on(self):
+        ignored = self.root / "ignored"
+        self.assertEqual(self.run_script(f"awk '/^SigIgn/ {{ print $2 }}' /proc/$$/status > \"{ignored}\""), 0)
+        self.assertEqual(int(ignored.read_text(), 16) & 1, 0)
 
     def test_kernel_fault_skips_the_next_start_but_a_plain_error_does_not(self):
         self.assertEqual(self.run_script("exit 1"), 1)

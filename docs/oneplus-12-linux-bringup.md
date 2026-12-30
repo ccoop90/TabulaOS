@@ -3793,8 +3793,14 @@ What to expect:
   modem is ready.
 
 The modem starts with the phone, about 20 seconds after sound. If the phone crashes within
-a minute of that, the next start leaves the modem out and the one after tries again. The
-logs are `/var/log/tabula-modem.log`, `tabula-ims.log`, `tabula-modem-watch.log` and
+a minute of that, the next start leaves the modem out and the one after tries again. A
+restart or a shut-down in that minute is no crash. Until 2026-12-29 it counted as one: when
+the session ends, xinit hangs up on its processes, and that ended `autostart.sh` before it
+had removed its note. A phone that was restarted twice within a minute came up without the
+modem. `autostart.sh` now ignores the hang-up and removes the note as soon as the phone's
+start program asks it to end.
+
+The logs are `/var/log/tabula-modem.log`, `tabula-ims.log`, `tabula-modem-watch.log` and
 `tabula-modem-manager.log`, which lists the states of each call without its number. To keep
 the modem off, move `/usr/local/lib/tabula-modem/bin/start-modem` away.
 

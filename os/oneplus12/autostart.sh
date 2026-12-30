@@ -40,14 +40,21 @@ until ready "$@"; do
     sleep 1
     waited=$((waited + 1))
 done
-# Switching the phone off meanwhile is not a crash.
+# Switching the phone off or restarting it meanwhile is not a crash. Two signals come then:
+# the phone's start program asks every process to end, and xinit hangs up on the session.
+# The hang-up must not end this script, or the rm below, before the note is gone. And the
+# note goes at once: "wait" lets the request through even while the part cannot be ended,
+# as when the modem's processor is just starting.
+trap '' HUP
 trap 'rm -f "$note"; exit 143' TERM
 if ! mkdir -p "$state" || ! touch "$note"; then
     say "could not write $note"
     exit 1
 fi
 sync
-timeout "$limit" "$start"
+# The part itself can be hung up on as before.
+(trap - HUP; exec timeout "$limit" "$start") &
+wait $!
 result=$?
 say "${start##*/} returned $result"
 if [ "$result" = 3 ]; then
@@ -55,7 +62,8 @@ if [ "$result" = 3 ]; then
     exit 3
 fi
 # Some faults show only a little later.
-sleep "$settle"
+sleep "$settle" &
+wait $!
 rm -f "$note"
 sync
 exit "$result"
