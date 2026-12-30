@@ -28,7 +28,7 @@ EOF
 }
 
 files() { # each with its mode and its place
-    for name in native-app-host native-app-open power-key-monitor volume-key-monitor \
+    for name in native-app-host native-app-open volume-key-monitor \
         hardware-settings clock-service courier-service vision-service; do
         echo "0644 scripts/$name.py $RUNTIME/$name.py"
     done
@@ -49,7 +49,6 @@ files() { # each with its mode and its place
 0644 os/oneplus12/org.gnome.Settings.service $DEST/usr/local/share/dbus-1/services/org.gnome.Settings.service
 0644 os/oneplus12/60-mobile-os-webkit-sandbox.conf $DEST/etc/sysctl.d/60-mobile-os-webkit-sandbox.conf
 0644 os/oneplus12/60_mobile-os-apps.gschema.override $DEST/usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override
-0644 os/oneplus12/mobile-os-power-keys.service $DEST/etc/systemd/system/mobile-os-power-keys.service
 0644 os/oneplus12/mobile-os-clock.service $DEST/etc/systemd/system/mobile-os-clock.service
 0644 os/oneplus12/mobile-os-power.rules $DEST/etc/polkit-1/rules.d/50-mobile-os-power.rules
 0644 os/oneplus12/mobile-os-hardware.rules $DEST/etc/polkit-1/rules.d/50-mobile-os-hardware.rules

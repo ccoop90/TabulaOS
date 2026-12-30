@@ -58,10 +58,10 @@ included in this source repository.
 - `apps/remus-native/`: experimental native Linux Remus interface.
 - `crates/remus-android/`: native Android bridge to the Remus core.
 - `apps/remus-android/`: experimental Android local-Wi-Fi messaging and calling app.
-- `scripts/`: native-app host, handoff, hardware helpers, QA and VM launchers.
+- `scripts/`: native-app host, handoff, hardware helpers and the virtual-phone launcher.
 - `os/virtual-phone/`: ARM64 virtual-phone image and session tooling.
-- `os/oneplus12/`: pinned native compiler, kernel, device-tree, module and
-  rootfs preparation.
+- `os/oneplus12/`: the phone's start, session and installers, and the preparation
+  of its pinned sources, kernel, boot image and rootfs.
 - `makepad/`: Makepad source snapshot, including the local integration changes.
   Upstream base: `https://github.com/makepad/makepad`,
   revision `71c9ddcbb9c01dd208f99621fdd71024a5d35c65`.
@@ -609,17 +609,19 @@ launching an existing bundle does not update its shell. Native desktop testing
 does not validate ARM64 execution or OnePlus hardware.
 
 On a Linux host, `scripts/virtual-phone.sh` launches an existing virtual-phone
-boot bundle (default `~/mobile-os-qemu`); the PowerShell launchers remain for
-Windows hosts. The bundle itself can be rebuilt on a Linux x86_64 host with
+boot bundle (default `~/mobile-os-qemu`). The bundle itself can be rebuilt on a
+Linux x86_64 host with
 the `os/virtual-phone` scripts `provision-build-root.sh`,
 `build-shell-arm64.sh` and `build-bundle-linux.sh`; see the bring-up
 documentation for the procedure and its limits. The image builder checks
 the RTC driver directly in uncompressed CPIO initramfs files, falling back
 to `lsinitramfs` for other formats.
 
-Handset kernel and module build scripts currently require an ARM64 Linux host.
-Pinned handset sources can be fetched on Linux x86_64 or ARM64, and the
-diagnostic initramfs can also be cross-built on x86_64 Linux.
+The phone's kernel is built on a Linux x86_64 host with
+`os/oneplus12/build-kernel.sh`, from the pinned sources that
+`os/oneplus12/fetch-sources.py` fetches. The driver modules for the phone's
+hardware are the ones that LineageOS ships. The boot ramdisk is cross-built on
+the same host with `os/oneplus12/build-native-initramfs.sh`.
 Read the bring-up documentation before running them. Rootfs archives and
 unsigned offline reference reconstructions are not installable handset images.
 The existing-system userspace installer selects available legacy or `t64`

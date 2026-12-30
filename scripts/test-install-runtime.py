@@ -208,20 +208,19 @@ mount() {
             script = (ROOT / name).read_text()
             creation = next(line for line in script.splitlines() if "useradd " in line)
             self.assertIn('--comment "Mobile User"', creation, name)
-        for name in ("os/oneplus12/install-userspace.sh", "os/virtual-phone/update-runtime.sh"):
-            script = (ROOT / name).read_text()
-            start = script.index('case "$(getent passwd mobile')
-            migration = script[start:script.index("esac", start) + len("esac")]
-            for existing in ("", "Unknown", ",,,", "Configured Name", "Configured Name,,,"):
-                with self.subTest(script=name, display_name=existing):
-                    environment = dict(os.environ, QA_NAME=existing)
-                    result = subprocess.run(["sh", "-eu", "-c",
-                        'getent() { printf "mobile:x:1000:1000:%s:/home/mobile:/bin/sh\\n" "$QA_NAME"; }\n'
-                        'usermod() { printf "%s\\n" "$*"; }\n' + migration],
-                        env=environment, capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    expected = "--comment Mobile User mobile\n" if existing in ("", "Unknown", ",,,") else ""
-                    self.assertEqual(result.stdout, expected)
+        script = (ROOT / "os/oneplus12/install-userspace.sh").read_text()
+        start = script.index('case "$(getent passwd mobile')
+        migration = script[start:script.index("esac", start) + len("esac")]
+        for existing in ("", "Unknown", ",,,", "Configured Name", "Configured Name,,,"):
+            with self.subTest(display_name=existing):
+                environment = dict(os.environ, QA_NAME=existing)
+                result = subprocess.run(["sh", "-eu", "-c",
+                    'getent() { printf "mobile:x:1000:1000:%s:/home/mobile:/bin/sh\\n" "$QA_NAME"; }\n'
+                    'usermod() { printf "%s\\n" "$*"; }\n' + migration],
+                    env=environment, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = "--comment Mobile User mobile\n" if existing in ("", "Unknown", ",,,") else ""
+                self.assertEqual(result.stdout, expected)
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -266,7 +265,6 @@ mount() {
                      f"{library}/runtime/keyboard/Gboard.colors",
                      f"{library}/openbox.xml", f"{library}/dunstrc",
                      f"{library}/assets/makepad_widgets/resources/font.ttf",
-                     "etc/systemd/system/mobile-os-power-keys.service",
                      "etc/systemd/system/mobile-os-clock.service",
                      "etc/polkit-1/rules.d/50-mobile-os-power.rules",
                      "etc/polkit-1/rules.d/50-mobile-os-hardware.rules",
@@ -334,7 +332,7 @@ mount() {
         for name in packages:
             self.assertRegex(name, r"^[a-z0-9][a-z0-9.+-]+$")
         for name in ("oneplus12/install-userspace.sh", "oneplus12/build-rootfs.sh",
-                     "virtual-phone/provision-build-root.sh", "virtual-phone/update-runtime.sh"):
+                     "virtual-phone/provision-build-root.sh"):
             self.assertIn('install-runtime.sh" "" --packages)', (ROOT / "os" / name).read_text())
 
     def test_missing_assets_rejected_before_writing(self):

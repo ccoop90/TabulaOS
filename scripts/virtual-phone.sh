@@ -1,6 +1,5 @@
 #!/bin/bash
 # Standalone Mobile OS ARM64 virtual phone; not a Snapdragon hardware emulator.
-# Linux equivalent of virtual-phone.ps1 / mobile-os-qemu.ps1.
 # Boots the packaged disk directly, without the old Ubuntu desktop/build VM.
 # Shut down the guest before checkpoint or restore. SSH is public-key only.
 set -euo pipefail

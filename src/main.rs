@@ -1628,7 +1628,6 @@ script_mod! {
                                     }
                                     display_answer := SettingsAnswer{}
                                     Label{width: Fill height: Fit text: "DEVICE POWER"}
-                                    power_keys_hint := Label{visible: false width: Fill height: Fit text: "Hold Power + Volume Up for 2 seconds, or Ctrl+Alt+P."}
                                     View{width: Fill height: 84 flow: Right spacing: 8
                                         restart_device := UtilityTile{text: "Restart"}
                                         shutdown_device := UtilityTile{text: "Shut down"}
@@ -1739,9 +1738,6 @@ pub struct App {
     #[rust]
     pending_power: Option<power::PowerAction>,
     #[rust]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    power_key_request: String,
-    #[rust]
     clock_tick: Option<Timer>,
     #[rust]
     keyboard: InputState,
@@ -1834,9 +1830,6 @@ impl AppScreen {
 
 /// How long a contained app may take to close until it seems to have refused.
 const CLOSE_NOTICE: Duration = Duration::from_secs(5);
-/// The service that watches the power keys has this folder while it runs. Phones without
-/// systemd do not have the service.
-const POWER_KEYS: &str = "/run/mobile-os-power";
 
 /// Makepad would also compute a second picture of each letter, which its shader does not use.
 /// It takes a helper thread long, and most of the room that the letters have.
@@ -1874,24 +1867,6 @@ fn format_clock_time(hour: u32, minute: u32) -> String {
 
 fn format_home_clock(hour: u32, minute: u32) -> String {
     format!("{}:{minute:02}", twelve_hours(hour).0)
-}
-
-/// The last request of the power keys, if their service runs.
-#[cfg(target_os = "linux")]
-fn read_power_key_request() -> Option<String> {
-    let folder = Path::new(POWER_KEYS);
-    if !folder.is_dir() {
-        return None;
-    }
-    match fs::read_to_string(folder.join("request")) {
-        Ok(request) => Some(request),
-        Err(error) => {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                log!("mobile-os-shell: cannot read power-key request: {error}");
-            }
-            None
-        }
-    }
 }
 
 fn home_slate_size(width: f64) -> f64 {
@@ -2923,9 +2898,6 @@ impl App {
             cx,
             "Choose Restart or Shut down, then Confirm. Unsaved work may be lost.",
         );
-        self.ui
-            .widget(cx, ids!(power_keys_hint))
-            .set_visible(cx, Path::new(POWER_KEYS).is_dir());
         for (_, _, _, answer) in settings_buttons() {
             self.ui.widget(cx, answer).set_visible(cx, answer == ids!(settings_result));
         }
@@ -3046,10 +3018,6 @@ impl MatchEvent for App {
             if let Err(error) = self.ui.image(cx, id).load_png_from_data(cx, data) {
                 log!("mobile-os-shell: Cannot show an icon: {error:?}");
             }
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(request) = read_power_key_request() {
-            self.power_key_request = request;
         }
         self.keyboard_tick = Some(cx.start_interval(0.15));
         self.keyboard_layout(cx);
@@ -3416,13 +3384,6 @@ impl AppMain for App {
             if self.battery_ticks >= 2 {
                 self.battery_ticks = 0;
                 self.update_battery_bar(cx);
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(request) = read_power_key_request() {
-                if request != self.power_key_request {
-                    self.power_key_request = request;
-                    self.open_power_settings(cx);
-                }
             }
             #[cfg(target_os = "linux")]
             if let Some(store) = &self.store {

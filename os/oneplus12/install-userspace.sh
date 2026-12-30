@@ -121,7 +121,6 @@ systemctl enable NetworkManager.service
 systemctl enable bluetooth.service
 systemctl enable ModemManager.service
 systemctl enable mobile-os-shell.service
-systemctl enable mobile-os-power-keys.service
 systemctl enable mobile-os-clock.service
 systemctl set-default graphical.target
 

@@ -20,7 +20,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 if [ ! -x "$ROOT_DIR/target/$TARGET/release/mobile-os-shell" ]; then
-    echo "error: build the ARM64 shell first with os/oneplus12/build-arm64.sh" >&2
+    echo "error: build the ARM64 shell first with os/virtual-phone/build-shell-arm64.sh --release" >&2
     exit 1
 fi
 for tool in debootstrap chroot tar pigz systemctl readelf mount umount mountpoint; do
@@ -133,7 +133,6 @@ systemctl --root="$ROOTFS_DIR" enable NetworkManager.service
 systemctl --root="$ROOTFS_DIR" enable bluetooth.service
 systemctl --root="$ROOTFS_DIR" enable ModemManager.service
 systemctl --root="$ROOTFS_DIR" enable mobile-os-shell.service
-systemctl --root="$ROOTFS_DIR" enable mobile-os-power-keys.service
 systemctl --root="$ROOTFS_DIR" enable mobile-os-clock.service
 systemctl --root="$ROOTFS_DIR" set-default graphical.target
 

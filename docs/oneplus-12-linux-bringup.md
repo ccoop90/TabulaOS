@@ -1,5 +1,22 @@
 # OnePlus 12 Linux bring-up
 
+This is a log: older entries stay as they were written. Some of them name tools that were
+removed from the repository on 2026-12-29:
+
+- the diagnostic init (`diagnostic-init.c`) and `build-diagnostic-initramfs.sh`;
+- the scripts that built the compiler, the kernel, the vendor modules and the device trees
+  on an ARM64 host: `build-native-clang.py`, `build-native-kernel.py`,
+  `build-external-modules.py`, `build-device-tree.py`, `build-kernel-dt.sh`,
+  `build-native-dt-tools.sh`, `merge-kernel-dt.py` and `compare-device-trees.py`;
+- `build-arm64.sh`, and `build-shell.sh`, `run-shell.sh`, `install-session.sh` and
+  `update-runtime.sh` of the virtual phone;
+- the power-key monitor with its service, and the PowerShell launchers;
+- the tests of all of these.
+
+They are in the git history up to commit `1453b3a`. The phone's kernel is now built with
+`os/oneplus12/build-kernel.sh`, and the shell for ARM64 with
+`os/virtual-phone/build-shell-arm64.sh`.
+
 ## Target and platform boundary
 
 **Recovery objective:** make the test phone usable again, not necessarily
@@ -2130,14 +2147,21 @@ without claiming the handset is ready to flash.
 ## Repository status
 
 This repository contains the shell with its apps, the Makepad checkout, and the
-OnePlus 12 port: the first process, the kernel module, device-tree and boot image
+OnePlus 12 port: the first process, the kernel, kernel module and boot image
 builds, and the display, sound and modem support. Finished images, proprietary
 firmware and calibration data are not in it. "Native boot status" below says what
-works on the phone. The rest of this section describes the Linux userspace, which
+works on the phone. `os/oneplus12/build-kernel.sh` builds the phone's kernel on Linux
+x86_64 from the pinned sources that `os/oneplus12/fetch-sources.py` fetches; the head of
+the script names the tools it needs. The phone starts with the device tree and the driver
+modules that LineageOS ships. The one kernel module of the port is `display-compat.c`: it
+supplies what the display driver asks of drivers that TabulaOS does not load, and
+`patch-module-abi.py` gives its exported symbols the version numbers that this driver expects.
+
+The rest of this section describes the Linux userspace, which
 also runs without the port; its first parts are in `os/oneplus12/`:
 
-- `build-arm64.sh` cross-compiles the Makepad shell, which hosts its apps in a
-  single window, for AArch64 Linux.
+- `build-shell-arm64.sh`, in `os/virtual-phone/`, cross-compiles the Makepad shell, which
+  hosts its apps in a single window, for AArch64 Linux on an x86_64 host.
 - `build-rootfs.sh` assembles a Debian ARM64 root-filesystem directory and tar
   archive with the shell, its X11/Openbox session, and standard Linux service
   packages.
@@ -2154,7 +2178,7 @@ The primary Calendar, Clock and Weather entry points launch GNOME
 clients, and Settings opens Tabula's own page, with a button for GNOME Settings.
 The old Tabula Calendar, Clock and Weather
 remain explicitly accessible on Home during the transition; they are not
-automatic fallbacks. Home, navigation and power-key handling
+automatic fallbacks. Home, navigation and the power controls
 remain shell features. There is no built-in keyboard fallback.
 
 ```sh
@@ -2184,7 +2208,7 @@ and data are separate. GNOME Clocks does not manage existing Tabula alarms;
 use Old Clock to view, change or stop them. Its own alarms ring only while it runs:
 Back hides it, and the shell starts it behind Home if one of its alarms is on. When it
 rings while hidden, only its sound and a notification tell. All four replacement apps'
-handset integration remains unverified. GNOME Settings does not replace the retained Tabula power-key and
+handset integration remains unverified. GNOME Settings does not replace Tabula's own power and
 hardware controls. See `docs/ui-prototype.html` for a non-production interface
 mockup. The shell implements the reorganized Home, bottom navigation and a
 persisted light/dark palette. Home app tiles are ordered by confirmed launches
@@ -2215,25 +2239,29 @@ Contained clients require an **X11 session**. Without one, client tiles report
 "<name> unavailable: <error>", and no on-screen keyboard appears. Hardware typing
 remains available for shell fields.
 
-Use an ARM64 Linux build environment, such as the ARM64 QEMU build guest.
-Both build scripts reject non-ARM64 hosts; enabling QEMU binfmt on an x86
-host does not remove that requirement. Install the native C compiler and
-rootfs tools:
+The shell is cross-compiled on a Linux x86_64 host. Install Rust stable there, and
+prepare the cross compiler and the ARM64 sysroot with the first two commands of
+"Rebuilding the boot bundle on a Linux x86_64 host" below. Then build the shell:
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+bash os/virtual-phone/build-shell-arm64.sh --release
+```
+
+The rootfs builder takes the shell from `target/aarch64-unknown-linux-gnu/release/`,
+where that command leaves it. It needs an ARM64 Linux build environment and rejects
+other hosts; enabling QEMU binfmt on an x86 host does not remove that requirement.
+Install the rootfs tools there:
 
 ```sh
 sudo apt-get update
-sudo apt-get install build-essential debootstrap pigz \
-  libx11-dev libxcursor-dev libasound2-dev libpulse-dev libssl-dev \
-  libxkbcommon-dev libwayland-dev
+sudo apt-get install debootstrap pigz binutils
 ```
 
-Install Rust stable and its AArch64 target, then build the shell and rootfs.
 The rootfs builder defaults to Debian Trixie; set `DEBIAN_SUITE=bookworm`
 explicitly when a Bookworm rootfs is required:
 
 ```sh
-rustup target add aarch64-unknown-linux-gnu
-sh os/oneplus12/build-arm64.sh
 sudo sh os/oneplus12/build-rootfs.sh
 ```
 
@@ -2247,12 +2275,10 @@ also does not implement SMS, RCS, NFC, or radio-control UI.
 
 ### Userspace build and install on an existing Linux system
 
-In an ARM64 Linux build environment, install Rust stable, its AArch64 target,
-and a native C compiler, then build the shell:
+Build the shell for ARM64 as described above:
 
 ```sh
-rustup target add aarch64-unknown-linux-gnu
-sh os/oneplus12/build-arm64.sh
+bash os/virtual-phone/build-shell-arm64.sh --release
 ```
 
 The alternative `install-userspace.sh` path can provision a **separately
@@ -2274,8 +2300,8 @@ X11/Openbox session, and enables NetworkManager, BlueZ, and ModemManager. This
 is a system configuration change, but it does not write partitions. Keep a
 working recovery path; the command is not applicable to OxygenOS or Android.
 
-Both deployment paths install the native-app host, power-key helper,
-Onboard theme and power service/policy assets under
+Both deployment paths install the native-app host with the other helpers,
+the Onboard theme and the power policy under
 `/usr/local/lib/mobile-os-shell/runtime` and the relevant system directories.
 There is no CEF library download, distribution argument, resource copy or
 `MAKEPAD_CEF_DIST_DIR` environment variable. The runtime installer's `--check`
@@ -2477,11 +2503,10 @@ There is no Ubuntu desktop, LightDM login, cloud-init seed server or source
 checkout required at runtime. Linux remains the kernel and system-service
 foundation; Mobile OS is the default graphical system session.
 
-Start with `.\scripts\virtual-phone.ps1 -Action run`, or the copied
-`Start-Mobile-OS.ps1` inside the bundle. `-Action check` verifies boot assets;
-`-Action ssh` uses the local private key with a dedicated known-hosts file.
-On a Linux host, `scripts/virtual-phone.sh` provides the same `run`, `check`,
-`ssh`, `checkpoint` and `restore` actions (see `-h` for options); it selects
+Start with `bash scripts/virtual-phone.sh run` on a Linux host. `check` verifies boot
+assets; `ssh` uses the local private key with a dedicated known-hosts file;
+`checkpoint` and `restore` are described under "Safe checkpoints" below (see `-h`
+for options). The launcher selects
 a PipeWire or PulseAudio audio backend and a GTK display window, and
 `scripts/test-virtual-phone.sh` covers its validation and snapshot behavior.
 The GTK window uses zoom-to-fit, preserving the guest's portrait aspect ratio
@@ -2679,17 +2704,17 @@ apps; it is not the proposed Debian/Cage phone rootfs or a OnePlus boot image.
 Shut down the guest cleanly (`sudo poweroff` over SSH), wait for QEMU to
 exit, then:
 
-```powershell
-.\scripts\virtual-phone.ps1 -Action checkpoint -CheckpointName known-good
-.\scripts\virtual-phone.ps1 -Action restore -CheckpointName known-good
-.\scripts\virtual-phone.ps1 -Action run
+```sh
+bash scripts/virtual-phone.sh checkpoint -n known-good
+bash scripts/virtual-phone.sh restore -n known-good
+bash scripts/virtual-phone.sh run
 ```
 
 Restore discards guest-disk changes since that checkpoint, including guest
 files and app data. These are disk-only offline checkpoints, not suspended
 CPU/device-state snapshots. Both operations reject a locked/running disk.
 Use a new checkpoint name for each baseline. Run launcher regression tests
-with `.\scripts\test-virtual-phone.ps1`; they verify actual byte restoration
+with `bash scripts/test-virtual-phone.sh`; they verify actual byte restoration
 on a scratch qcow2 disk and reject locked disks/invalid names.
 
 ### Scope of the evidence
@@ -2870,20 +2895,8 @@ program and the phone's kernel switched off, or restarted after **Restart** and 
 the desktop. Neither button has been tried on the phone yet. With a charger connected, the
 phone may start again after it was switched off.
 
-The rest of this section is about systems with systemd. The virtual phone's image
-contains the service described here, but does not start it.
-There, hold **Power + Volume Up for two seconds** to
-open the same controls. The installed `mobile-os-power-keys.service` observes
-Linux evdev codes KEY_POWER (116) and KEY_VOLUMEUP (115), including buttons
-exposed by separate input devices. It emits one request per hold and resets
-when either button is released. It does not grab or suppress volume events.
-While running, it inhibits logind's default power-key handling so a short
-power press does not bypass confirmation. Firmware emergency long-press
-behavior is outside this service's control.
-
-The service runs as root only to read input devices and publish an atomic
-request under `/run/mobile-os-power`; the shell remains unprivileged.
-Confirmed actions call systemd/logind. A narrowly scoped Polkit rule allows
+The rest of this section is about systems with systemd. There the shell remains
+unprivileged, and confirmed actions call systemd/logind. A narrowly scoped Polkit rule allows
 only the local, active `mobile` user session to request ordinary restart or
 power-off; it does not bypass inhibitors or grant general administrative
 access. Denials are displayed and logged. This is not an unsaved-document
@@ -2891,16 +2904,18 @@ shutdown coordinator.
 If a contained reader is open, the menu requests its normal close first and
 waits for any unsaved-document dialog before showing power controls.
 
-Both Linux deployment paths install and enable the key monitor and permission
-rule. The mapping must be verified on the actual OnePlus Linux input driver;
-no physical-phone button test or shutdown was performed. These controls do
-not modify LineageOS or the Android power menu. Hardware-trigger requests
-require the shell to be running; systemd power management still works outside
-the shell via administrative tools.
-Validation included two physical-combination threshold/release tests, four
-runtime deployment tests, Linux compile/build, shell syntax, service
-verification, and live keyboard-menu rendering. No real restart or power-off
-was executed during validation.
+Both Linux deployment paths install the permission rule. These controls do
+not modify LineageOS or the Android power menu; systemd power management still works
+outside the shell via administrative tools.
+Validation included four runtime deployment tests, Linux compile/build, shell syntax,
+and live keyboard-menu rendering. No real restart or power-off was executed during
+validation.
+
+Until 2026-12-29, `mobile-os-power-keys.service` also opened these controls when Power
+and Volume Up were held for two seconds. It was removed together with its monitor: the
+phone has no systemd that could start it, and the virtual phone's image contained it
+without starting it. On the phone, `native-init.c` reads the Power key itself; see
+"Native boot status" below.
 
 ### Updating the Linux userspace
 
@@ -3083,6 +3098,9 @@ before considering a device boot experiment.
 
 ### Diagnostic initramfs prototype (2026-10-31)
 
+The diagnostic init and this builder were removed on 2026-12-29. `native-init.c` and
+`os/oneplus12/build-native-initramfs.sh` took their place.
+
 `os/oneplus12/build-diagnostic-initramfs.sh` builds a static AArch64 `/init`
 from `diagnostic-init.c`, a root-owned newc archive, a gzip copy, and SHA256
 checksums in a new output directory. It refuses to overwrite existing output.
@@ -3212,6 +3230,13 @@ This passed under `out/waffle-baseline`: `init/main.o` is an AArch64 relocatable
 ELF, and the generated kernel release is `6.1.177-g311084c0cf6d`. That is a
 **core-object build**, not a complete kernel, module build, or bootable image.
 
+Since 2026-12-29, `os/oneplus12/build-kernel.sh KERNEL_SOURCES NEW_OUTPUT` does these
+configuration steps, merges `os/oneplus12/diagnostic-kernel.config` last, and builds
+the kernel and its modules. With `--configure-only` it stops after the configuration.
+On 2026-12-29 that configuration was the same, byte for byte, as the one the phone's
+kernel was built with. The build itself was not repeated with this script; its `make`
+command is the one that built the phone's kernel.
+
 The installed kernel's embedded configuration was extracted from the verified
 LineageOS boot image, without reading or writing the handset. It is retained
 as `out/lineage-reference.config`, SHA256
@@ -3315,7 +3340,8 @@ were verified, and `out/EXTERNAL-SHA256SUMS` was generated and reread.
 76 Oplus recovery entries. Filename availability is not a dependency-load,
 firmware, hardware, or boot test.
 
-The reusable host command is:
+The host command was the following. The script was removed on 2026-12-29: the phone
+loads the driver modules that LineageOS ships.
 
 ```sh
 python3 ~/mobile_os_shell/os/oneplus12/build-external-modules.py ~/oneplus12-build

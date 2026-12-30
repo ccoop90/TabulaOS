@@ -26,7 +26,7 @@ cargo build --offline --release --bin mobile-os-shell                # host
 bash os/virtual-phone/build-shell-arm64.sh --release --offline       # phone (ARM64), and Remus' transport
 cargo test --offline
 /usr/bin/python3 scripts/test-native-app-host.py                     # run each scripts/test-*.py directly
-gcc -Wall -Wextra -o /tmp/test scripts/test-native-init-screen.c && /tmp/test   # test-diagnostic-init.c too
+gcc -Wall -Wextra -o /tmp/test scripts/test-native-init-screen.c && /tmp/test
 (cd apps/remus-native && /usr/bin/python3 -m unittest test_client)
 git -c core.whitespace=cr-at-eol diff --check
 ```
