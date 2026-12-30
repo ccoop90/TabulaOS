@@ -18,6 +18,7 @@ pub fn seal(sender: &Identity, recipient: [u8; 32], plaintext: &[u8]) -> Result<
     if plaintext.len() > MAX_PLAINTEXT {
         return Err(Error::MessageTooLarge);
     }
+    // Only refuses a weak key; the handshake derives its own secrets.
     let _shared = Zeroizing::new(sender.agree(recipient)?);
     let mut handshake = Builder::new(PATTERN.parse()?)
         .prologue(PROLOGUE)?
@@ -44,6 +45,7 @@ pub fn open(
     if ciphertext.len() < OVERHEAD {
         return Err(snow::Error::Input.into());
     }
+    // Only refuses a weak key; the handshake derives its own secrets.
     let _shared = Zeroizing::new(recipient.agree(expected_sender)?);
     let mut handshake = Builder::new(PATTERN.parse()?)
         .prologue(PROLOGUE)?

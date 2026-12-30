@@ -1,8 +1,9 @@
 #!/usr/bin/python3
-"""Experimental native Remus client for live messages and feed posts."""
+"""Experimental native Remus client for messages, feed posts and calls."""
 
 import asyncio
 import base64
+from collections import Counter
 import fcntl
 from datetime import datetime
 import hmac
@@ -11,6 +12,7 @@ import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
+import queue
 import re
 import secrets
 import socket
@@ -33,17 +35,21 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from voice_call import CallFailure, VoiceCall
 
 MAX_STATE_BYTES = 512 * 1024
+# For the message history, the feed and both outboxes.
 MAX_HISTORY_BYTES = 256 * 1024
 MAX_HISTORY_MESSAGES = 500
+MAX_CONTACTS = 500
 MAX_MESSAGE_BYTES = 4096
+# For our own posts; earlier Linux versions accept no more.
 MAX_SOCIAL_TEXT_BYTES = 4000
 SOCIAL_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 SOCIAL_CLOCK_SKEW_MS = 30_000
 MESSAGE_RETENTION_MS = 24 * 60 * 60 * 1000
 RECEIPT_RETENTION_MS = 30 * MESSAGE_RETENTION_MS
-MAX_OUTBOX_BYTES = 256 * 1024
-MAX_OUTBOX_ENTRIES = 500
-MAX_OFFLINE_CIPHERTEXT_BYTES = MAX_SOCIAL_TEXT_BYTES + 127
+RETRY_SECONDS = 15
+MAX_ITEMS_UNDER_WAY = 8
+CALL_SETUP_SECONDS = 45
+OFFER_INTERVAL_SECONDS = 3
 OFFLINE_PAYLOAD_MAGIC = 0x524D5131
 OFFLINE_SOCIAL_TYPE = 6
 OFFLINE_MESSAGE_TYPE = 1
@@ -209,79 +215,46 @@ class RelayBridge:
             local_writer.close()
             if remote_writer is not None:
                 remote_writer.close()
-            await local_writer.wait_closed()
-            if remote_writer is not None:
-                await asyncio.wait_for(remote_writer.wait_closed(), timeout=2)
+                # Waiting for the relay's answer could be interrupted, which would leave the socket open.
+                remote_writer.transport.abort()
 
 
-def encode_message_payload(item_id, timestamp, body, kind):
-    if not isinstance(item_id, str) or not re.fullmatch(r"[0-9a-f]{32}", item_id):
-        raise ValueError("Invalid delivery ID.")
-    if type(timestamp) is not int or not 0 < timestamp < 2**63:
-        raise ValueError("Invalid delivery timestamp.")
-    if kind == OFFLINE_MESSAGE_TYPE:
-        if not isinstance(body, str) or not body or "\0" in body:
-            raise ValueError("Enter a nonempty message.")
-        data = body.encode("utf-8")
-        if len(data) > MAX_MESSAGE_BYTES:
-            raise ValueError("Message exceeds 4096 UTF-8 bytes.")
-    elif kind == OFFLINE_RECEIPT_TYPE:
-        if not isinstance(body, str) or not re.fullmatch(r"[0-9a-f]{32}", body):
-            raise ValueError("Invalid receipt reference.")
-        data = bytes.fromhex(body)
+def printable(text):
+    """The text with a space for every control character except tabs and line breaks."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", " ", text)
+
+
+def check_text(text, limit=MAX_MESSAGE_BYTES):
+    if not text.strip() or len(text.encode("utf-8")) > limit:
+        raise ValueError(f"Enter a text of at most {limit} bytes.")
+
+
+def encode_payload(kind, item_id, timestamp, content):
+    """The content is the text of a message or post, or the ID of the message that a receipt confirms."""
+    if kind == OFFLINE_RECEIPT_TYPE:
+        data = bytes.fromhex(content)
     else:
-        raise ValueError("Invalid message delivery type.")
+        check_text(content, MAX_SOCIAL_TEXT_BYTES if kind == OFFLINE_SOCIAL_TYPE else MAX_MESSAGE_BYTES)
+        data = content.encode("utf-8")
     return struct.pack(">IB16sQH", OFFLINE_PAYLOAD_MAGIC, kind, bytes.fromhex(item_id),
                        timestamp, len(data)) + data
 
 
-def decode_message_payload(plaintext, expected_id):
+def decode_payload(plaintext, expected_id):
+    """Return the kind, the timestamp and the content as for encode_payload()."""
     try:
-        if not 31 <= len(plaintext) <= 31 + MAX_MESSAGE_BYTES:
-            raise ValueError
         magic, kind, item_id, timestamp, length = struct.unpack(">IB16sQH", plaintext[:31])
-        body = plaintext[31:]
-        if (magic != OFFLINE_PAYLOAD_MAGIC or item_id.hex() != expected_id
-                or not 0 < timestamp < 2**63 or length != len(body)):
+        data = plaintext[31:]
+        if (magic != OFFLINE_PAYLOAD_MAGIC or item_id.hex() != expected_id or not 0 < timestamp < 2**63
+                or length != len(data) or not 0 < length <= MAX_MESSAGE_BYTES):
             raise ValueError
-        if kind == OFFLINE_MESSAGE_TYPE:
-            text = body.decode("utf-8", errors="strict")
-            if not text or "\0" in text:
-                raise ValueError
-            return kind, timestamp, text
-        if kind in (OFFLINE_RECEIPT_TYPE, OFFLINE_READ_TYPE) and len(body) == 16:
-            return kind, timestamp, body.hex()
+        if kind in (OFFLINE_MESSAGE_TYPE, OFFLINE_SOCIAL_TYPE):
+            return kind, timestamp, data.decode("utf-8")
+        if kind in (OFFLINE_RECEIPT_TYPE, OFFLINE_READ_TYPE) and length == 16:
+            return kind, timestamp, data.hex()
         raise ValueError
-    except (UnicodeDecodeError, struct.error, ValueError) as error:
-        raise ValueError("The contact sent an invalid message delivery.") from error
-
-
-def encode_social_payload(item_id, timestamp, text):
-    item_key = bytes.fromhex(item_id)
-    body = text.encode("utf-8")
-    if len(item_key) != 16 or not 0 < timestamp < 2**64:
-        raise ValueError("The social delivery metadata is invalid.")
-    if not IdentityStore._valid_social_text(text) or not text.strip() or len(body) > MAX_SOCIAL_TEXT_BYTES:
-        raise ValueError("The social post must be nonempty and at most 4000 printable UTF-8 bytes.")
-    return struct.pack(">IB16sQH", OFFLINE_PAYLOAD_MAGIC, OFFLINE_SOCIAL_TYPE,
-                       item_key, timestamp, len(body)) + body
-
-
-def decode_social_payload(plaintext, expected_id):
-    try:
-        if not 31 <= len(plaintext) <= 31 + MAX_SOCIAL_TEXT_BYTES:
-            raise ValueError
-        magic, kind, item_id, timestamp, length = struct.unpack(">IB16sQH", plaintext[:31])
-        body = plaintext[31:]
-        if (magic != OFFLINE_PAYLOAD_MAGIC or kind != OFFLINE_SOCIAL_TYPE
-                or item_id.hex() != expected_id or length != len(body) or timestamp == 0):
-            raise ValueError
-        text = body.decode("utf-8", errors="strict")
-    except (UnicodeDecodeError, struct.error, ValueError) as error:
-        raise ValueError("The contact sent an invalid offline social post.") from error
-    if not IdentityStore._valid_social_text(text) or not text.strip():
-        raise ValueError("The contact sent an invalid offline social post.")
-    return timestamp, text
+    except (struct.error, ValueError) as error:
+        raise ValueError("The contact sent an invalid delivery.") from error
 
 
 class IdentityStore:
@@ -338,8 +311,7 @@ class IdentityStore:
                 or set(state) != fields[version]
                 or not isinstance(state["private_key"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", state["private_key"])
-                or not isinstance(state["contacts"], list)
-                or len(state["contacts"]) > MAX_HISTORY_MESSAGES):
+                or not isinstance(state["contacts"], list)):
             raise ValueError("The stored identity and contacts are invalid; they were not replaced.")
         if version == 1:
             state = {**state, "version": 2, "history": []}
@@ -388,74 +360,58 @@ class IdentityStore:
                     or set(post) != {"author", "text", "timestamp"}
                     or not isinstance(post["author"], str)
                     or not re.fullmatch(r"[0-9a-f]{64}", post["author"])
-                    or not IdentityStore._valid_social_text(post["text"])
-                    or len(post["text"].encode("utf-8")) > MAX_SOCIAL_TEXT_BYTES
+                    or not self._valid_post(post["text"])
                     or type(post["timestamp"]) is not int
                     or post["timestamp"] <= 0):
                 raise ValueError("The stored social feed is invalid; it was not replaced.")
         if len(json.dumps(state["social_posts"], ensure_ascii=True).encode("utf-8")) > MAX_HISTORY_BYTES:
             raise ValueError("The stored social feed exceeds its size limit; it was not replaced.")
-        if not isinstance(state["outbox"], list) or len(state["outbox"]) > MAX_OUTBOX_ENTRIES:
-            raise ValueError("The stored social outbox is invalid; it was not replaced.")
-        outgoing_ids = set()
-        for item in state["outbox"]:
-            if (not isinstance(item, dict)
-                    or set(item) != {"id", "recipient", "created", "ciphertext"}
-                    or not isinstance(item["id"], str)
-                    or not re.fullmatch(r"[0-9a-f]{32}", item["id"])
-                    or not isinstance(item["recipient"], str)
-                    or item["recipient"] not in seen
-                    or type(item["created"]) is not int
-                    or item["created"] <= 0
-                    or not isinstance(item["ciphertext"], str)):
-                raise ValueError("The stored social outbox is invalid; it was not replaced.")
-            try:
-                ciphertext = base64.b64decode(item["ciphertext"], validate=True)
-            except (ValueError, base64.binascii.Error) as error:
-                raise ValueError("The stored social outbox is invalid; it was not replaced.") from error
-            if (not 96 <= len(ciphertext) <= MAX_OFFLINE_CIPHERTEXT_BYTES
-                    or base64.b64encode(ciphertext).decode("ascii") != item["ciphertext"]):
-                raise ValueError("The stored social outbox is invalid; it was not replaced.")
-            marker = (item["recipient"], item["id"])
-            if marker in outgoing_ids:
-                raise ValueError("The stored social outbox contains duplicate items.")
-            outgoing_ids.add(marker)
-        if len(json.dumps(state["outbox"], ensure_ascii=True).encode("utf-8")) > MAX_OUTBOX_BYTES:
-            raise ValueError("The stored social outbox exceeds its size limit; it was not replaced.")
+        self._validate_outbox(state["outbox"], seen)
         self._validate_message_queue(state, seen)
         return state
 
     @staticmethod
-    def _validate_message_queue(state, contacts):
-        outbox = state["message_outbox"]
-        received = state["received_messages"]
-        if (not isinstance(outbox, list) or len(outbox) > MAX_OUTBOX_ENTRIES
-                or not isinstance(received, list) or len(received) > MAX_HISTORY_MESSAGES):
-            raise ValueError("The stored message delivery data is invalid.")
+    def _oversized(items):
+        return len(items) > MAX_HISTORY_MESSAGES or len(json.dumps(items)) > MAX_HISTORY_BYTES
+
+    @staticmethod
+    def _validate_outbox(outbox, contacts, *fields):
+        """Every item must be sealed for a saved contact and have its own ID."""
+        if not isinstance(outbox, list) or IdentityStore._oversized(outbox):
+            raise ValueError("The stored outbox is invalid.")
         seen = set()
         for item in outbox:
             if (not isinstance(item, dict)
-                    or set(item) != {"id", "recipient", "created", "ciphertext", "kind", "reference"}
+                    or set(item) != {"id", "recipient", "created", "ciphertext", *fields}
                     or not isinstance(item["id"], str)
                     or not re.fullmatch(r"[0-9a-f]{32}", item["id"])
                     or not isinstance(item["recipient"], str) or item["recipient"] not in contacts
                     or type(item["created"]) is not int or item["created"] <= 0
-                    or item["kind"] not in ("message", "receipt")
-                    or not isinstance(item["reference"], str)
-                    or (item["reference"] != "" if item["kind"] == "message"
-                        else not re.fullmatch(r"[0-9a-f]{32}", item["reference"]))
-                    or not isinstance(item["ciphertext"], str)):
-                raise ValueError("The stored message outbox is invalid.")
+                    or not isinstance(item["ciphertext"], str)
+                    or (item["recipient"], item["id"]) in seen):
+                raise ValueError("The stored outbox is invalid.")
             try:
                 ciphertext = base64.b64decode(item["ciphertext"], validate=True)
-            except (ValueError, base64.binascii.Error) as error:
-                raise ValueError("The stored message outbox is invalid.") from error
+            except ValueError as error:
+                raise ValueError("The stored outbox is invalid.") from error
             if (not 96 <= len(ciphertext) <= MAX_MESSAGE_BYTES + 127
-                    or base64.b64encode(ciphertext).decode("ascii") != item["ciphertext"]
-                    or (item["recipient"], item["id"]) in seen):
-                raise ValueError("The stored message outbox is invalid.")
+                    or base64.b64encode(ciphertext).decode("ascii") != item["ciphertext"]):
+                raise ValueError("The stored outbox is invalid.")
             seen.add((item["recipient"], item["id"]))
-        seen.clear()
+
+    @staticmethod
+    def _validate_message_queue(state, contacts):
+        IdentityStore._validate_outbox(state["message_outbox"], contacts, "kind", "reference")
+        for item in state["message_outbox"]:
+            if (item["kind"] not in ("message", "receipt")
+                    or not isinstance(item["reference"], str)
+                    or (item["reference"] != "" if item["kind"] == "message"
+                        else not re.fullmatch(r"[0-9a-f]{32}", item["reference"]))):
+                raise ValueError("The stored message outbox is invalid.")
+        received = state["received_messages"]
+        if not isinstance(received, list) or len(received) > MAX_HISTORY_MESSAGES:
+            raise ValueError("The stored received-message records are invalid.")
+        seen = set()
         for item in received:
             if (not isinstance(item, dict) or set(item) != {"peer", "id", "created"}
                     or not isinstance(item["peer"], str) or item["peer"] not in contacts
@@ -464,8 +420,6 @@ class IdentityStore:
                     or (item["peer"], item["id"]) in seen):
                 raise ValueError("The stored received-message records are invalid.")
             seen.add((item["peer"], item["id"]))
-        if len(json.dumps(outbox, ensure_ascii=True).encode("utf-8")) > MAX_OUTBOX_BYTES:
-            raise ValueError("The stored message outbox exceeds its size limit.")
 
     @staticmethod
     def _validate_contact(name, key):
@@ -476,9 +430,9 @@ class IdentityStore:
             raise ValueError("Enter a verified 64-character contact identity code.")
 
     @staticmethod
-    def _valid_social_text(text):
-        return (isinstance(text, str) and bool(text)
-                and all(character.isprintable() or character in "\r\n\t" for character in text))
+    def _valid_post(text):
+        return (isinstance(text, str) and bool(text.strip()) and printable(text) == text
+                and len(text.encode("utf-8")) <= MAX_MESSAGE_BYTES)
 
     @contextmanager
     def _locked(self):
@@ -498,9 +452,17 @@ class IdentityStore:
             os.close(descriptor)
 
     def _save_state(self, state):
-        encoded = json.dumps(state, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        if len(encoded.encode("utf-8")) > MAX_STATE_BYTES:
-            raise OSError("Remus data exceeds the keyring size limit.")
+        while True:
+            encoded = json.dumps(state, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            if len(encoded) <= MAX_STATE_BYTES:
+                break
+            # Each list has its own limit, but all of them together can still be too much.
+            longest, owner = max((state["history"], "peer"), (state["social_posts"], "author"),
+                                 key=lambda choice: len(json.dumps(choice[0])))
+            if not longest:
+                raise OSError("Remus data exceeds the keyring size limit.")
+            for _ in range(len(longest) // 10 + 1):
+                self._drop_oldest(longest, owner)
         if not Secret.password_store_sync(
                 self.schema, self.attributes, Secret.COLLECTION_DEFAULT,
                 "Tabula Remus identity and contacts", encoded, None):
@@ -530,6 +492,8 @@ class IdentityStore:
                     contact["name"] = name
                     break
             else:
+                if len(contacts) >= MAX_CONTACTS:
+                    raise ValueError(f"Remus can save {MAX_CONTACTS} contacts at most.")
                 contacts.append({"name": name, "key": key})
             self._save_state(state)
 
@@ -539,15 +503,17 @@ class IdentityStore:
         state = self._load_state()
         if state is None:
             raise ValueError("The identity is unavailable; message history cannot be loaded.")
-        return [item.copy() for item in state["history"] if item["peer"] == peer]
+        items = [item.copy() for item in state["history"] if item["peer"] == peer]
+        for item in items:
+            # Saved as expired only with the next change of the queue.
+            if (item.get("delivery") == "queued"
+                    and item["timestamp"] <= time.time() - MESSAGE_RETENTION_MS / 1000):
+                item["delivery"] = "expired"
+        return items
 
     def add_message(self, peer, sent, text, timestamp=None):
         if not isinstance(peer, str) or not re.fullmatch(r"[0-9a-f]{64}", peer):
             raise ValueError("Message history requires a valid contact identity.")
-        if type(sent) is not bool or not isinstance(text, str) or not text:
-            raise ValueError("Message history received an invalid message.")
-        if len(text.encode("utf-8")) > MAX_MESSAGE_BYTES:
-            raise ValueError("Message exceeds the 4096-byte history limit.")
         if timestamp is None:
             timestamp = int(time.time())
         if type(timestamp) is not int or timestamp <= 0:
@@ -561,14 +527,37 @@ class IdentityStore:
 
     @staticmethod
     def _append_history(state, peer, sent, text, timestamp, delivery_id=None):
+        if not text or len(text.encode("utf-8")) > MAX_MESSAGE_BYTES:
+            raise ValueError("A saved message must have 1 to 4096 bytes.")
         entry = {"peer": peer, "sent": sent, "text": text, "timestamp": timestamp}
         if delivery_id is not None:
             entry.update({"delivery_id": delivery_id, "delivery": "queued"})
         state["history"].append(entry)
-        while (len(state["history"]) > MAX_HISTORY_MESSAGES
-               or len(json.dumps(state["history"], ensure_ascii=True).encode("utf-8"))
-               > MAX_HISTORY_BYTES):
-            state["history"].pop(0)
+        IdentityStore._trim(state["history"], "peer")
+
+    @staticmethod
+    def _drop_oldest(items, owner, among=None):
+        """Drop the oldest one of whoever fills the most, so that no contact pushes out the others'."""
+        among = items if among is None else among
+        sizes = Counter()
+        for item in among:
+            sizes[item[owner]] += len(json.dumps(item))
+        most = max(sizes, key=sizes.get)
+        items.remove(next(item for item in among if item[owner] == most))
+
+    @staticmethod
+    def _trim(items, owner):
+        while IdentityStore._oversized(items):
+            IdentityStore._drop_oldest(items, owner)
+
+    @staticmethod
+    def _make_room(outbox):
+        """Drop receipts if needed. A contact that misses one repeats its message and gets another."""
+        while IdentityStore._oversized(outbox):
+            receipts = [item for item in outbox if item["kind"] == "receipt"]
+            if not receipts:
+                raise ValueError("Too many messages are waiting for delivery.")
+            IdentityStore._drop_oldest(outbox, "recipient", receipts)
 
     @staticmethod
     def _prune_message_queue(state, now, prune_messages=False):
@@ -596,7 +585,6 @@ class IdentityStore:
 
     def queue_message(self, peer, text, outgoing):
         now = int(time.time() * 1000)
-        encode_message_payload(outgoing["id"], outgoing["created"], text, OFFLINE_MESSAGE_TYPE)
         if outgoing["recipient"] != peer or outgoing["kind"] != "message" or outgoing["reference"] != "":
             raise ValueError("Invalid queued message.")
         if outgoing["created"] > now + SOCIAL_CLOCK_SKEW_MS or outgoing["created"] <= now - MESSAGE_RETENTION_MS:
@@ -608,6 +596,7 @@ class IdentityStore:
             contacts = {contact["key"] for contact in state["contacts"]}
             expired = self._prune_message_queue(state, now, prune_messages=True)
             state["message_outbox"].append(dict(outgoing))
+            self._make_room(state["message_outbox"])
             self._validate_message_queue(state, contacts)
             self._append_history(state, peer, True, text, max(1, outgoing["created"] // 1000),
                                  outgoing["id"])
@@ -616,9 +605,8 @@ class IdentityStore:
 
     def accept_queued_message(self, peer, item_id, text, timestamp, receipt):
         now = int(time.time() * 1000)
-        encode_message_payload(item_id, timestamp, text, OFFLINE_MESSAGE_TYPE)
-        if timestamp > now + SOCIAL_CLOCK_SKEW_MS or timestamp <= now - MESSAGE_RETENTION_MS:
-            raise ValueError("The queued message is expired or has an invalid timestamp.")
+        if timestamp <= now - MESSAGE_RETENTION_MS:
+            raise ValueError("The queued message is expired.")
         if (receipt["recipient"] != peer or receipt["kind"] != "receipt"
                 or receipt["reference"] != item_id):
             raise ValueError("Invalid message receipt.")
@@ -627,15 +615,19 @@ class IdentityStore:
             if state is None:
                 raise ValueError("The identity is unavailable; the message was not saved.")
             contacts = {contact["key"] for contact in state["contacts"]}
+            if any(item["recipient"] == peer and item["reference"] == item_id
+                   for item in state["message_outbox"]):
+                return False
             self._prune_message_queue(state, now)
             duplicate = any(item["peer"] == peer and item["id"] == item_id
                             for item in state["received_messages"])
             if not duplicate:
                 state["received_messages"].append({"peer": peer, "id": item_id, "created": now})
-                self._append_history(state, peer, False, text, max(1, timestamp // 1000))
-            if not any(item["recipient"] == peer and item["kind"] == "receipt"
-                       and item["reference"] == item_id for item in state["message_outbox"]):
-                state["message_outbox"].append(dict(receipt))
+                self._trim(state["received_messages"], "peer")
+                # The contact's clock may be ahead of ours.
+                self._append_history(state, peer, False, text, max(1, min(timestamp, now) // 1000))
+            state["message_outbox"].append(dict(receipt))
+            self._make_room(state["message_outbox"])
             self._validate_message_queue(state, contacts)
             self._save_state(state)
             return not duplicate
@@ -683,113 +675,58 @@ class IdentityStore:
             self._save_state(state)
             return True
 
-    @staticmethod
-    def _prune_social(posts, now):
-        earliest = now - SOCIAL_RETENTION_MS
-        latest = now + SOCIAL_CLOCK_SKEW_MS
-        return [post for post in posts
-                if earliest < post["timestamp"] <= latest][-MAX_HISTORY_MESSAGES:]
-
     def social_feed(self, now=None):
         if now is None:
             now = int(time.time() * 1000)
-        if type(now) is not int or now <= 0:
-            raise ValueError("The social feed clock is invalid.")
-        with self._locked():
-            state = self._load_state()
-            if state is None:
-                raise ValueError("The identity is unavailable; the social feed cannot be loaded.")
-            posts = self._prune_social(state["social_posts"], now)
-            if posts != state["social_posts"]:
-                state["social_posts"] = posts
-                self._save_state(state)
-            return [post.copy() for post in sorted(posts, key=lambda item: item["timestamp"])]
+        state = self._load_state()
+        if state is None:
+            raise ValueError("The identity is unavailable; the social feed cannot be loaded.")
+        # If our clock was set back, later posts are only hidden until it is right again.
+        return sorted((post.copy() for post in self._current_posts(state, now)
+                       if post["timestamp"] <= now + SOCIAL_CLOCK_SKEW_MS),
+                      key=lambda post: post["timestamp"])
 
-    def add_social(self, author, text, timestamp=None, now=None):
+    @staticmethod
+    def _current_posts(state, now):
+        return [post for post in state["social_posts"] if post["timestamp"] > now - SOCIAL_RETENTION_MS]
+
+    def _append_post(self, state, author, text, timestamp, now):
         if not isinstance(author, str) or not re.fullmatch(r"[0-9a-f]{64}", author):
-            raise ValueError("Social posts require a valid contact identity.")
-        if (not IdentityStore._valid_social_text(text) or not text.strip()
-                or len(text.encode("utf-8")) > MAX_SOCIAL_TEXT_BYTES):
-            raise ValueError("Enter a nonempty social post of at most 4000 printable UTF-8 bytes.")
-        if timestamp is None:
-            timestamp = int(time.time() * 1000)
-        if now is None:
-            now = int(time.time() * 1000)
-        if type(timestamp) is not int or type(now) is not int or now <= 0:
-            raise ValueError("The social post timestamp is invalid.")
-        if timestamp <= now - SOCIAL_RETENTION_MS or timestamp > now + SOCIAL_CLOCK_SKEW_MS:
-            raise ValueError("The social post is expired or has an invalid future timestamp.")
+            raise ValueError("Social posts require a valid identity.")
+        if not self._valid_post(text):
+            raise ValueError("The social post is empty, too long or not printable.")
+        if not now - SOCIAL_RETENTION_MS < timestamp <= now + SOCIAL_CLOCK_SKEW_MS:
+            raise ValueError("The post is not from the last seven days; check the clock of this device.")
+        state["social_posts"] = self._current_posts(state, now)
+        post = {"author": author, "text": text, "timestamp": timestamp}
+        if post not in state["social_posts"]:
+            state["social_posts"].append(post)
+        self._trim(state["social_posts"], "author")
+
+    def add_social(self, author, text, timestamp, now=None):
         with self._locked():
             state = self._load_state()
             if state is None:
                 raise ValueError("The identity is unavailable; the social post was not saved.")
-            posts = self._prune_social(state["social_posts"], now)
-            new_post = {"author": author, "text": text, "timestamp": timestamp}
-            if new_post not in posts:
-                posts.append(new_post)
-            while (len(posts) > MAX_HISTORY_MESSAGES
-                   or len(json.dumps(posts, ensure_ascii=True).encode("utf-8")) > MAX_HISTORY_BYTES):
-                posts.pop(0)
-            state["social_posts"] = posts
+            self._append_post(state, author, text, timestamp, now or int(time.time() * 1000))
             self._save_state(state)
 
     def publish_social(self, author, text, timestamp, outgoing):
-        if not isinstance(author, str) or not re.fullmatch(r"[0-9a-f]{64}", author):
-            raise ValueError("Social posts require a valid identity.")
-        if (not IdentityStore._valid_social_text(text) or not text.strip()
-                or len(text.encode("utf-8")) > MAX_SOCIAL_TEXT_BYTES):
-            raise ValueError("Enter a nonempty social post of at most 4000 printable UTF-8 bytes.")
-        now = int(time.time() * 1000)
-        if (type(timestamp) is not int or now <= 0 or timestamp <= now - SOCIAL_RETENTION_MS
-                or timestamp > now + SOCIAL_CLOCK_SKEW_MS):
-            raise ValueError("The social post timestamp is invalid or expired.")
-        if not isinstance(outgoing, list) or not outgoing or len(outgoing) > MAX_HISTORY_MESSAGES:
+        if not outgoing:
             raise ValueError("Add at least one saved contact before posting.")
+        now = int(time.time() * 1000)
         with self._locked():
             state = self._load_state()
             if state is None:
                 raise ValueError("The identity is unavailable; the social post was not saved.")
-            contacts = {contact["key"] for contact in state["contacts"]}
-            seen = {(item["recipient"], item["id"]) for item in state["outbox"]}
-            for item in outgoing:
-                if (not isinstance(item, dict)
-                        or set(item) != {"id", "recipient", "created", "ciphertext"}
-                        or not isinstance(item["id"], str)
-                        or not re.fullmatch(r"[0-9a-f]{32}", item["id"])
-                        or not isinstance(item["recipient"], str)
-                        or item["recipient"] not in contacts
-                        or item["recipient"] == author
-                        or type(item["created"]) is not int
-                        or item["created"] != timestamp
-                        or not isinstance(item["ciphertext"], str)):
-                    raise ValueError("The social delivery snapshot is invalid.")
-                try:
-                    ciphertext = base64.b64decode(item["ciphertext"], validate=True)
-                except (ValueError, base64.binascii.Error) as error:
-                    raise ValueError("The social delivery ciphertext is invalid.") from error
-                if (not 96 <= len(ciphertext) <= MAX_OFFLINE_CIPHERTEXT_BYTES
-                        or base64.b64encode(ciphertext).decode("ascii") != item["ciphertext"]):
-                    raise ValueError("The social delivery ciphertext is invalid.")
-                marker = (item["recipient"], item["id"])
-                if marker in seen:
-                    raise ValueError("The social delivery snapshot contains duplicates.")
-                seen.add(marker)
-            posts = self._prune_social(state["social_posts"], now)
-            post = {"author": author, "text": text, "timestamp": timestamp}
-            if post not in posts:
-                posts.append(post)
-            while (len(posts) > MAX_HISTORY_MESSAGES
-                   or len(json.dumps(posts, ensure_ascii=True).encode("utf-8")) > MAX_HISTORY_BYTES):
-                posts.pop(0)
-            state["social_posts"] = posts
+            self._append_post(state, author, text, timestamp, now)
             state["outbox"] = [
                 item for item in state["outbox"]
                 if item["created"] > now - SOCIAL_RETENTION_MS]
             state["outbox"].extend(dict(item) for item in outgoing)
-            if len(state["outbox"]) > MAX_OUTBOX_ENTRIES:
+            if self._oversized(state["outbox"]):
                 raise OSError("The social outbox is full; queued posts were not changed.")
-            if len(json.dumps(state["outbox"], ensure_ascii=True).encode("utf-8")) > MAX_OUTBOX_BYTES:
-                raise OSError("The social outbox is full; queued posts were not changed.")
+            self._validate_outbox(state["outbox"], {contact["key"] for contact in state["contacts"]})
             self._save_state(state)
 
     def pending_social(self, recipient, now=None):
@@ -803,12 +740,11 @@ class IdentityStore:
             state = self._load_state()
             if state is None:
                 raise ValueError("The identity is unavailable; queued posts cannot be loaded.")
-            contacts = {contact["key"] for contact in state["contacts"]}
+            posts = self._current_posts(state, now)
             retained = [
-                item for item in state["outbox"]
-                if item["recipient"] in contacts and item["created"] > now - SOCIAL_RETENTION_MS]
-            if retained != state["outbox"]:
-                state["outbox"] = retained
+                item for item in state["outbox"] if item["created"] > now - SOCIAL_RETENTION_MS]
+            if len(posts) != len(state["social_posts"]) or len(retained) != len(state["outbox"]):
+                state["social_posts"], state["outbox"] = posts, retained
                 self._save_state(state)
             return [dict(item) for item in retained if item["recipient"] == recipient]
 
@@ -860,18 +796,19 @@ class RemusWindow(Gtk.Window):
         self.process = None
         self.relay_bridge = None
         self.connected = False
-        self.delivery_ready = False
-        self.sent_delivery_ids = set()
-        self.delivery_retry_source = None
+        self.contact_version = 0  # 0 until the contact announces queued deliveries
+        self.deliveries = None
+        self.worker = None
         self.command_lock = threading.Lock()
         self.can_create = False
         self.reported_error = False
         self.listening_address = None
-        self.active_peer = None
         self.connection_info = None
+        self.active_call_id = None  # set while a call rings, connects or runs
         self.voice_call = None
-        self.active_call_id = None
-        self.outgoing_call = False
+        self.call_question = None
+        self.call_offer = None
+        self.call_deadline = None
         self.active_view = "contacts"
         self.contact_names = {}
         self.destroying = False
@@ -1034,10 +971,7 @@ class RemusWindow(Gtk.Window):
         self.turn_address = Gtk.Entry(
             text="146.190.70.31", placeholder_text="TURN IPv4 address")
         self.settings_panel.pack_start(self.turn_address, False, False, 0)
-        scroll = Gtk.ScrolledWindow(vexpand=True)
-        self.messages = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        scroll.add(self.messages)
-        self.chat_panel.pack_start(scroll, True, True, 0)
+        self.messages = self._text_view(self.chat_panel)
         composer = Gtk.Box(spacing=8)
         self.message = Gtk.Entry(placeholder_text="Message", hexpand=True, sensitive=False, width_chars=6)
         self.send_button = Gtk.Button(label="SEND", sensitive=False)
@@ -1049,10 +983,7 @@ class RemusWindow(Gtk.Window):
         composer.pack_start(self.send_button, False, False, 0)
         composer.pack_start(self.queue_button, False, False, 0)
         self.chat_panel.pack_start(composer, False, False, 0)
-        feed_scroll = Gtk.ScrolledWindow(vexpand=True)
-        self.feed_text = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        feed_scroll.add(self.feed_text)
-        self.feed_panel.pack_start(feed_scroll, True, True, 0)
+        self.feed_text = self._text_view(self.feed_panel)
         post_composer = Gtk.Box(spacing=8)
         self.post_entry = Gtk.Entry(placeholder_text="Share with saved contacts", hexpand=True)
         self.post_button = Gtk.Button(label="POST")
@@ -1077,6 +1008,27 @@ class RemusWindow(Gtk.Window):
         page_scroll.add(page)
         stack.add_named(page_scroll, name)
         return page
+
+    @staticmethod
+    def _text_view(page):
+        view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.add(view)
+        page.pack_start(scroll, True, True, 0)
+        # The newest entry is the last one.
+        scroll.get_vadjustment().connect(
+            "changed", lambda adjustment: adjustment.set_value(adjustment.get_upper()))
+        # Only authors start at the margin, so that no line of a text can pass for another message.
+        buffer = view.get_buffer()
+        buffer.create_tag("author", foreground="#d49a42", weight=Pango.Weight.BOLD, indent=-24)
+        buffer.create_tag("text", left_margin=24)
+        return view
+
+    @staticmethod
+    def _add_entry(view, author, text):
+        buffer = view.get_buffer()
+        buffer.insert_with_tags_by_name(buffer.get_end_iter(), author, "author")
+        buffer.insert_with_tags_by_name(buffer.get_end_iter(), text + "\n", "text")
 
     def refresh_identity(self, create=False):
         self.status.set_text("Saving identity…" if create else "Loading identity…")
@@ -1200,47 +1152,40 @@ class RemusWindow(Gtk.Window):
     def refresh_feed(self):
         try:
             posts = self.store.social_feed()
-            lines = []
+            self.feed_text.get_buffer().set_text("")
             for post in posts:
                 author = "You" if post["author"] == self.identity.get_text() else self.contact_names.get(
                     post["author"], "Former contact")
                 created = datetime.fromtimestamp(post["timestamp"] / 1000).strftime("%b %d %H:%M")
-                lines.append(f"{author} · {created}\n{post['text']}\n")
-            text = "\n".join(lines) if lines else "No posts from your contacts in the last seven days."
-            self.feed_text.get_buffer().set_text(text)
+                self._add_entry(self.feed_text, f"{author} · {created}\n", post["text"] + "\n")
+            if not posts:
+                self.feed_text.get_buffer().set_text("No posts from your contacts in the last seven days.")
             self.status.set_text("Feed shows saved posts from you and saved contacts. Posts expire after seven days.")
         except (GLib.Error, OSError, ValueError, OverflowError) as error:
             self.status.set_text("Could not load social feed: " + str(error))
 
     def post_social(self, _button):
-        text = self.post_entry.get_text().strip()
+        text = printable(self.post_entry.get_text().strip())
         timestamp = int(time.time() * 1000)
         try:
-            recipients = list(self.contact_names)
-            if not recipients:
-                raise ValueError("Add at least one saved contact before posting.")
-            outgoing = []
-            for recipient in recipients:
-                item_id = secrets.token_hex(16)
-                payload = encode_social_payload(item_id, timestamp, text)
-                sealed = self.run_transport_action(
-                    "seal_offline", recipient_key=recipient, plaintext=payload.hex())
-                ciphertext = bytes.fromhex(sealed["ciphertext"])
-                outgoing.append({
-                    "id": item_id,
-                    "recipient": recipient,
-                    "created": timestamp,
-                    "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
-                })
+            outgoing = [self.seal(recipient, OFFLINE_SOCIAL_TYPE, text, timestamp)
+                        for recipient in self.contact_names]
             self.store.publish_social(self.identity.get_text(), text, timestamp, outgoing)
             self.post_entry.set_text("")
             self.refresh_feed()
             self.status.set_text(
-                f"Post queued for {len(recipients)} saved contact(s); delivery starts on connection.")
-            if self.connected and self.delivery_ready:
-                self.send_pending_social()
-        except (GLib.Error, OSError, ValueError, subprocess.SubprocessError) as error:
+                f"Post queued for {len(outgoing)} saved contact(s); delivery starts on connection.")
+            self.wake_worker()
+        except (GLib.Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             self.status.set_text("Could not share social post: " + str(error))
+
+    def seal(self, recipient, kind, content, created):
+        """An item for the outbox that only the recipient can read."""
+        item_id = secrets.token_hex(16)
+        payload = encode_payload(kind, item_id, created, content)
+        sealed = self.run_transport_action("seal_offline", recipient_key=recipient, plaintext=payload.hex())
+        return {"id": item_id, "recipient": recipient, "created": created,
+                "ciphertext": base64.b64encode(bytes.fromhex(sealed["ciphertext"])).decode("ascii")}
 
     def run_transport_action(self, action, **fields):
         private = self.store.load()
@@ -1257,54 +1202,68 @@ class RemusWindow(Gtk.Window):
         except json.JSONDecodeError as error:
             raise OSError("The native transport returned an invalid response.") from error
         if result.returncode != 0 or event.get("event") not in ("offline_sealed", "offline_opened"):
-            raise OSError(event.get("message", "The native transport could not process the social post."))
+            raise OSError(event.get("message", "The native transport could not process the item."))
         return event
 
-    def send_pending_social(self):
-        peer = self.active_peer
-        if not self.connected or not self.delivery_ready or peer not in self.contact_names:
-            return
-        try:
-            for item in self.store.pending_social(peer)[:8]:
-                if item["id"] in self.sent_delivery_ids:
-                    continue
-                self.write_command({
-                    "action": "delivery_item", "id": item["id"], "ciphertext": item["ciphertext"]})
-                self.sent_delivery_ids.add(item["id"])
-        except (GLib.Error, OSError, ValueError) as error:
-            self.status.set_text("Could not send queued feed posts: " + str(error))
+    def handle_deliveries(self, process, peer, deliveries):
+        """Save what arrives and send what waits, in order and without holding up the window."""
+        version = 0
+        sent = {}
+        while True:
+            try:
+                event = deliveries.get(timeout=RETRY_SECONDS)
+            except queue.Empty:
+                event = {}
+            if event is None:
+                return
+            kind = event.get("event")
+            if self.destroying and kind not in ("sent", "message"):
+                continue  # The contact keeps it and sends it again.
+            try:
+                if kind == "delivery_ready":
+                    version = event["version"]
+                elif kind in ("sent", "message"):
+                    text = printable(event["text"])
+                    try:
+                        self.store.add_message(peer, kind == "sent", text)
+                    finally:
+                        GLib.idle_add(self.show_message, process, peer, kind == "sent", text)
+                elif kind == "delivery_frame":
+                    self.receive_delivery(process, peer, event["frame"], sent)
+                elif kind == "social":
+                    self.receive_post(process, peer, event["text"], event["timestamp"])
+                if version and not self.destroying:
+                    self.send_pending(process, peer, version, sent)
+            except (GLib.Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                GLib.idle_add(self.report, process, "Could not save or deliver an item: " + str(error))
 
-    def retry_pending_social(self, process):
-        if process is not self.process or not self.connected:
-            self.delivery_retry_source = None
-            return False
-        self.sent_delivery_ids.clear()
-        self.send_pending_social()
-        self.send_pending_messages()
-        return True
-
-    def send_pending_messages(self):
-        peer = self.active_peer
-        if not self.connected or not self.delivery_ready or peer not in self.contact_names:
-            return
+    def wake_worker(self):
         try:
-            sent = 0
-            items, expired = self.store.pending_messages(peer)
-            if expired:
-                self.show_history(peer)
-                self.status.set_text(f"{expired} queued message(s) expired before delivery.")
-            items = sorted(items, key=lambda item: item["kind"] != "receipt")
-            for item in items:
-                if item["id"] in self.sent_delivery_ids:
-                    continue
-                self.write_command({
+            if self.deliveries is not None:
+                self.deliveries.put_nowait({})
+        except queue.Full:
+            pass  # It also looks for waiting items after each of those.
+
+    def send_pending(self, process, peer, version, sent):
+        """Send receipts, messages and posts, never more than a few without an answer."""
+        items, expired = self.store.pending_messages(peer)
+        if expired:
+            GLib.idle_add(self.history_changed, process, peer,
+                          f"{expired} queued message(s) expired before delivery.")
+        items.sort(key=lambda item: item["kind"] != "receipt")
+        if version >= 8:
+            items += self.store.pending_social(peer)
+        now = time.monotonic()
+        under_way = {item_id for item_id, when in sent.items() if now - when < RETRY_SECONDS}
+        # What was never answered comes last, so that it cannot hold up the rest.
+        for item in sorted(items, key=lambda item: sent.get(item["id"], 0)):
+            if len(under_way) >= MAX_ITEMS_UNDER_WAY:
+                break
+            if item["id"] not in under_way:
+                self.write_command_to(process, {
                     "action": "delivery_item", "id": item["id"], "ciphertext": item["ciphertext"]})
-                self.sent_delivery_ids.add(item["id"])
-                sent += 1
-                if sent == 8:
-                    break
-        except (GLib.Error, OSError, ValueError) as error:
-            self.status.set_text("Could not send queued messages: " + str(error))
+                sent[item["id"]] = now
+                under_way.add(item["id"])
 
     def select_contact(self, selector):
         if self.destroying:
@@ -1317,10 +1276,7 @@ class RemusWindow(Gtk.Window):
         if self.process is None:
             self.messages.get_buffer().set_text("")
             if key and key in self.contact_names:
-                try:
-                    self.show_history(key)
-                except (GLib.Error, OSError, ValueError) as error:
-                    self.status.set_text("Could not load message history: " + str(error))
+                self.show_history(key)
             self.set_session_controls(False)
 
     def save_contact(self, _button):
@@ -1365,6 +1321,8 @@ class RemusWindow(Gtk.Window):
             if private is None:
                 raise ValueError("Create an identity first.")
             peer = parse_shared_key(self.peer.get_text())
+            if peer not in self.contact_names:
+                raise ValueError("Save this contact before you connect.")
             address = self.address.get_text().strip()
             if action == "relay":
                 relay_address = self.relay_address.get_text().strip()
@@ -1375,19 +1333,22 @@ class RemusWindow(Gtk.Window):
                 turn_address = self.turn_address.get_text().strip()
                 if ipaddress.ip_address(turn_address).version != 4:
                     raise ValueError("Enter a TURN IPv4 address.")
+            # The selected contact is the one that is shown, written to and connected.
+            self.saved_contacts.set_active_id(peer)
             process = subprocess.Popen(
                 [self.transport], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True, bufsize=1)
             self.process = process
             self.listening_address = None
             self.reported_error = False
-            self.delivery_ready = False
-            self.sent_delivery_ids.clear()
-            self.active_peer = peer
             self.connection_info = None
             self.show_history(peer)
             self.set_session_controls(True)
-            threading.Thread(target=self.read_events, args=(process,), daemon=True).start()
+            self.deliveries = queue.Queue(maxsize=64)
+            self.worker = threading.Thread(
+                target=self.handle_deliveries, args=(process, peer, self.deliveries), daemon=True)
+            self.worker.start()
+            threading.Thread(target=self.read_events, args=(process, self.deliveries), daemon=True).start()
             setup = {"action": action, "private_key": private, "peer_key": peer}
             if action == "relay":
                 self.relay_bridge = RelayBridge(
@@ -1431,108 +1392,72 @@ class RemusWindow(Gtk.Window):
             except BrokenPipeError as error:
                 raise OSError("The connection ended; reconnect to continue.") from error
 
-    def process_delivery_frame(self, process, peer, frame):
-        try:
-            if peer not in self.contact_names:
-                raise ValueError("Ignored a queued post from an identity not saved as a contact.")
-            if not isinstance(frame, str) or not frame.startswith("\0tabula-remus-delivery:1:"):
-                raise ValueError("The contact sent an invalid social delivery frame.")
-            body = frame[len("\0tabula-remus-delivery:1:"):]
-            parts = body.split(":")
-            if len(parts) == 2 and parts[0] == "ack" and re.fullmatch(r"[0-9a-f]{32}", parts[1]):
-                acknowledged = self.store.acknowledge_social(peer, parts[1])
-                acknowledged_receipt = self.store.acknowledge_message(peer, parts[1], "receipt")
-                acknowledged = acknowledged or acknowledged_receipt
-                GLib.idle_add(self.delivery_acknowledged, process, parts[1], acknowledged)
-                return
-            if (len(parts) != 3 or parts[0] != "item"
-                    or not re.fullmatch(r"[0-9a-f]{32}", parts[1])):
-                raise ValueError("The contact sent an invalid social delivery frame.")
-            ciphertext = base64.b64decode(parts[2], validate=True)
-            opened = self.run_transport_action(
-                "open_offline", sender_key=peer, ciphertext=ciphertext.hex())
-            plaintext = bytes.fromhex(opened["plaintext"])
-            if len(plaintext) >= 5 and plaintext[4] in (
-                    OFFLINE_MESSAGE_TYPE, OFFLINE_RECEIPT_TYPE, OFFLINE_READ_TYPE):
-                kind, timestamp, content = decode_message_payload(plaintext, parts[1])
-                now = int(time.time() * 1000)
-                if timestamp > now + SOCIAL_CLOCK_SKEW_MS:
-                    raise ValueError("The contact's message timestamp is invalid.")
-                if kind in (OFFLINE_RECEIPT_TYPE, OFFLINE_READ_TYPE):
-                    acknowledged = self.store.acknowledge_message(
-                        peer, content, "read" if kind == OFFLINE_READ_TYPE else "message")
-                    self.write_command_to(process, {"action": "delivery_ack", "id": parts[1]})
-                    GLib.idle_add(self.delivery_acknowledged, process, content, acknowledged)
-                    return
-                receipt_id = secrets.token_hex(16)
-                receipt_payload = encode_message_payload(
-                    receipt_id, now, parts[1], OFFLINE_RECEIPT_TYPE)
-                sealed = self.run_transport_action(
-                    "seal_offline", recipient_key=peer, plaintext=receipt_payload.hex())
-                receipt = {
-                    "id": receipt_id, "recipient": peer, "created": now,
-                    "ciphertext": base64.b64encode(bytes.fromhex(sealed["ciphertext"])).decode("ascii"),
-                    "kind": "receipt", "reference": parts[1],
-                }
-                inserted = self.store.accept_queued_message(peer, parts[1], content, timestamp, receipt)
-                GLib.idle_add(self.queued_message_received, process, peer, content, inserted)
-                return
-            timestamp, text = decode_social_payload(plaintext, parts[1])
-            now = int(time.time() * 1000)
-            if timestamp > now + SOCIAL_CLOCK_SKEW_MS:
-                raise ValueError("The contact's social post timestamp is invalid.")
-            expired = timestamp <= now - SOCIAL_RETENTION_MS
-            if not expired:
-                self.store.add_social(peer, text, timestamp, now)
-            self.write_command_to(process, {"action": "delivery_ack", "id": parts[1]})
-            GLib.idle_add(self.delivery_received, process, parts[1], expired)
-        except (GLib.Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            GLib.idle_add(self.delivery_failed, process, str(error))
-
-    def delivery_acknowledged(self, process, item_id, acknowledged):
-        if self.destroying or process is not self.process:
-            return False
-        self.sent_delivery_ids.discard(item_id)
-        if acknowledged:
-            try:
-                self.show_history(self.active_peer)
-            except (GLib.Error, OSError, ValueError) as error:
-                self.status.set_text("Could not load message history: " + str(error))
-                return False
-            self.status.set_text("A saved contact acknowledged a queued item.")
-            self.send_pending_social()
-            self.send_pending_messages()
-        return False
-
-    def queued_message_received(self, process, peer, text, inserted):
-        if self.destroying or process is not self.process:
-            return False
-        if inserted and peer == self.active_peer:
-            self.append_message("Contact", text)
-        self.status.set_text("Queued message saved." if inserted else "Duplicate message acknowledged.")
-        self.send_pending_messages()
-        return False
-
-    def delivery_received(self, process, item_id, expired):
-        if self.destroying or process is not self.process:
-            return False
-        if expired:
-            self.status.set_text("An expired feed post was discarded and acknowledged.")
+    def receive_delivery(self, process, peer, frame, sent):
+        _prefix, _version, action, item_id, *ciphertext = frame.split(":")
+        if action == "ack":
+            sent.pop(item_id, None)
+            if self.store.acknowledge_social(peer, item_id):
+                GLib.idle_add(self.report, process, "Post delivered.")
+            else:
+                self.store.acknowledge_message(peer, item_id, "receipt")
+            return
+        opened = self.run_transport_action(
+            "open_offline", sender_key=peer, ciphertext=base64.b64decode(ciphertext[0]).hex())
+        kind, timestamp, content = decode_payload(bytes.fromhex(opened["plaintext"]), item_id)
+        if kind == OFFLINE_MESSAGE_TYPE:
+            text = printable(content)
+            receipt = self.seal(peer, OFFLINE_RECEIPT_TYPE, item_id, int(time.time() * 1000))
+            receipt.update(kind="receipt", reference=item_id)
+            if self.store.accept_queued_message(peer, item_id, text, timestamp, receipt):
+                GLib.idle_add(self.history_changed, process, peer, "New message.")
+            return  # The receipt confirms it.
+        if kind == OFFLINE_SOCIAL_TYPE:
+            self.receive_post(process, peer, content, timestamp)
         else:
-            self.refresh_feed()
-            self.status.set_text("A queued feed post was saved from the connected contact.")
-        return False
+            sent.pop(content, None)
+            read = kind == OFFLINE_READ_TYPE
+            if self.store.acknowledge_message(peer, content, "read" if read else "message"):
+                GLib.idle_add(self.history_changed, process, peer,
+                              "Your contact has read a message." if read else "Message delivered.")
+        self.write_command_to(process, {"action": "delivery_ack", "id": item_id})
 
-    def delivery_failed(self, process, message):
+    def receive_post(self, process, peer, text, timestamp):
+        """Save a post, unless there is nothing to show. A post from the future is not accepted yet."""
+        text = printable(text)
+        if text.strip() and timestamp > time.time() * 1000 - SOCIAL_RETENTION_MS:
+            self.store.add_social(peer, text, timestamp)
+            GLib.idle_add(self.show_post, process)
+
+    # The worker reports through these. A session that is over has nothing more to say,
+    # but what it saved is still shown.
+
+    def report(self, process, message):
         if not self.destroying and process is self.process:
-            self.status.set_text("Could not process queued feed post: " + message)
-        return False
+            self.status.set_text(message)
 
-    def read_events(self, process):
+    def show_message(self, process, peer, own, text):
+        if not self.destroying and peer == self.saved_contacts.get_active_id():
+            self.append_message("You" if own else "Contact", text)
+        if not own:
+            self.report(process, "New message.")
+
+    def history_changed(self, process, peer, message):
+        if not self.destroying and peer == self.saved_contacts.get_active_id():
+            self.show_history(peer)
+        self.report(process, message)
+
+    def show_post(self, process):
+        if not self.destroying:
+            self.refresh_feed()
+        self.report(process, "New post from your contact.")
+
+    def read_events(self, process, deliveries):
         try:
             with process.stdout:
                 for line in process.stdout:
                     event = json.loads(line)
+                    if event.get("event") in ("delivery_ready", "delivery_frame", "message", "sent", "social"):
+                        deliveries.put(event)
                     GLib.idle_add(self.handle_event, process, event)
         except (OSError, ValueError) as error:
             GLib.idle_add(self.handle_event, process, {"event": "error", "message": str(error)})
@@ -1543,6 +1468,7 @@ class RemusWindow(Gtk.Window):
             except OSError as error:
                 GLib.idle_add(self.handle_event, process, {"event": "error", "message": str(error)})
             GLib.idle_add(self.session_ended, process, code)
+            deliveries.put(None)
 
     def handle_event(self, process, event):
         if self.destroying or process is not self.process:
@@ -1551,45 +1477,23 @@ class RemusWindow(Gtk.Window):
         if kind == "listening":
             self.listening_address = event["address"]
             self.status.set_text("Listening on " + self.listening_address)
+        elif kind == "refused":
+            self.status.set_text(f"Refused a connection from {event['address']} that is not from your "
+                                 f"contact. Still listening on {self.listening_address}")
         elif kind == "connecting":
             self.status.set_text("Connecting…")
         elif kind == "connected":
             self.connected = True
             self.connection_info = event.get("connection")
-            self.message.set_sensitive(True)
             self.send_button.set_sensitive(True)
             self.set_session_controls(True)
             self.status.set_text("Connected. Recent messages are stored in the system keyring.")
         elif kind == "call_signal":
             self.handle_call_signal(event)
         elif kind == "delivery_ready":
-            self.delivery_ready = True
-            self.send_pending_social()
-            self.send_pending_messages()
-            if self.delivery_retry_source is None:
-                self.delivery_retry_source = GLib.timeout_add_seconds(
-                    15, self.retry_pending_social, process)
-        elif kind == "delivery_frame":
-            threading.Thread(
-                target=self.process_delivery_frame,
-                args=(process, self.active_peer, event.get("frame")),
-                daemon=True).start()
-        elif kind in ("sent", "message"):
-            self.append_message("You" if kind == "sent" else "Contact", event["text"], persist=True)
-            if kind == "sent" and self.message.get_text() == event["text"]:
-                self.message.set_text("")
-        elif kind == "social_sent":
-            self.status.set_text("Post delivered live to the connected contact.")
-        elif kind == "social":
-            if self.active_peer not in self.contact_names:
-                self.status.set_text("Ignored a feed post from an identity not saved as a contact.")
-            else:
-                try:
-                    self.store.add_social(
-                        self.active_peer, event["text"], event["timestamp"])
-                    self.refresh_feed()
-                except (GLib.Error, OSError, ValueError, KeyError) as error:
-                    self.status.set_text("Could not save contact's post: " + str(error))
+            self.contact_version = event["version"]
+        elif kind == "sent" and self.message.get_text() == event["text"]:
+            self.message.set_text("")
         elif kind in ("error", "send_error", "disconnected"):
             self.reported_error = True
             if self.relay_bridge is not None and self.relay_bridge.error:
@@ -1600,50 +1504,72 @@ class RemusWindow(Gtk.Window):
             self.status.set_text("The contact requested an unsupported feature: " + event["feature"])
         return False
 
-    def append_message(self, author, text, persist=False):
-        buffer = self.messages.get_buffer()
-        buffer.insert(buffer.get_end_iter(), author + ": " + text + "\n")
-        if persist and self.active_peer is not None:
-            try:
-                self.store.add_message(self.active_peer, author == "You", text)
-            except (GLib.Error, OSError, ValueError) as error:
-                self.status.set_text("Message displayed but history could not be saved: " + str(error))
+    def append_message(self, author, text):
+        self._add_entry(self.messages, author + ": ", text)
 
     def show_history(self, peer):
-        items = self.store.history(peer)
         self.messages.get_buffer().set_text("")
+        try:
+            items = self.store.history(peer)
+        except (GLib.Error, OSError, ValueError) as error:
+            self.status.set_text("Could not load message history: " + str(error))
+            return
         for item in items:
             author = "You" if item["sent"] else "Contact"
             if item.get("delivery"):
                 author += " (" + item["delivery"] + ")"
             self.append_message(author, item["text"])
 
-    def send_message(self, _button):
-        if not self.connected:
+    def send_message(self, button):
+        if self.contact_version or not self.connected:
             if self.queue_button.get_sensitive():
-                self.queue_message(_button)
+                self.queue_message(button)
             return
+        # The oldest versions only know live messages, which are not confirmed.
+        text = self.message.get_text()
         try:
-            self.write_command({"action": "send", "text": self.message.get_text()})
-        except OSError as error:
+            check_text(text)
+            self.write_command({"action": "send", "text": text})
+        except (OSError, ValueError) as error:
             self.status.set_text("Could not send message: " + str(error))
 
     def start_call(self, _button):
-        if not self.connected or self.voice_call is not None:
+        if not self.connected or self.active_call_id is not None:
             return
         try:
             call_id = secrets.token_hex(16)
-            call = self.create_voice_call(call_id, outgoing=True)
-            self.voice_call = call
-            self.active_call_id = call_id
-            self.outgoing_call = True
-            call.offer()
-            self.set_call_controls()
+            self.voice_call = self.create_voice_call(call_id)
+            self.begin_call(call_id)
+            self.voice_call.offer()
             self.status.set_text("Calling…")
         except (CallFailure, GLib.Error, OSError, ValueError) as error:
             self.status.set_text("Could not start call: " + str(error))
 
-    def create_voice_call(self, call_id, outgoing):
+    def begin_call(self, call_id):
+        self.active_call_id = call_id
+        self.extend_call()
+        GLib.timeout_add_seconds(OFFER_INTERVAL_SECONDS, self.watch_call, call_id)
+        self.set_call_controls()
+
+    def extend_call(self):
+        """Give the call time to be answered and then, once more, to connect."""
+        self.call_deadline = time.monotonic() + CALL_SETUP_SECONDS
+
+    def watch_call(self, call_id):
+        """Until the call is connected, repeat its offer and watch the time."""
+        if call_id != self.active_call_id or self.call_deadline is None:
+            return False
+        if time.monotonic() >= self.call_deadline:
+            missed = self.call_question is not None
+            self.call_failed(call_id, "It was not connected in time.")
+            if missed:
+                self.status.set_text("You missed a call from your contact.")
+            return False
+        if self.call_offer is not None:
+            self.send_call_signal(call_id, "offer", self.call_offer)
+        return True
+
+    def create_voice_call(self, call_id):
         if self.connection_info is None:
             raise ValueError("Connection details are unavailable.")
         mode = self.connection_info.get("mode")
@@ -1679,80 +1605,88 @@ class RemusWindow(Gtk.Window):
             test_audio=os.environ.get("REMUS_TEST_AUDIO") == "1")
 
     def handle_call_signal(self, event):
-        call_id = event.get("id")
-        kind = event.get("kind")
-        payload = event.get("payload", "")
-        try:
-            if kind == "offer":
-                if self.voice_call is not None or self.outgoing_call:
-                    self.write_command({"action": "call_signal", "id": call_id,
-                                        "kind": "decline", "payload": ""})
-                    return
-                dialog = Gtk.MessageDialog(
-                    transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
-                    buttons=Gtk.ButtonsType.YES_NO, text="Incoming voice call",
-                    secondary_text="Answer the encrypted call?")
-                response = dialog.run()
-                dialog.destroy()
-                if response != Gtk.ResponseType.YES:
-                    self.write_command({"action": "call_signal", "id": call_id,
-                                        "kind": "decline", "payload": ""})
-                    return
-                call = self.create_voice_call(call_id, outgoing=False)
-                self.voice_call = call
-                self.active_call_id = call_id
-                self.outgoing_call = False
-                call.answer(payload)
-            elif call_id != self.active_call_id or self.voice_call is None:
+        call_id, kind, payload = event["id"], event["kind"], event["payload"]
+        if kind == "offer":
+            if call_id == self.active_call_id:
+                return  # Android repeats its offer until the call is answered.
+            if self.active_call_id is not None:
+                self.send_call_signal(call_id, "decline", "")
                 return
-            elif kind == "answer":
+            self.call_question = Gtk.MessageDialog(
+                transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.YES_NO,
+                text="Incoming voice call from " + self.contact_names[self.saved_contacts.get_active_id()],
+                secondary_text="Answer the encrypted call?")
+            self.call_question.connect("response", self.answer_call, call_id, payload)
+            self.call_question.show_all()
+            self.begin_call(call_id)
+        elif call_id != self.active_call_id:
+            return
+        elif kind == "answer":
+            if self.voice_call is not None:
+                self.call_offer = None
+                self.extend_call()
                 self.voice_call.receive_answer(payload)
                 self.status.set_text("Connecting call audio…")
-            elif kind in ("decline", "hangup"):
-                self.end_call()
-                self.status.set_text("Call ended." if kind == "hangup" else "Call declined.")
+        else:
+            self.end_call()
+            self.status.set_text("Call ended." if kind == "hangup" else "Call declined.")
+
+    def answer_call(self, _dialog, response, call_id, payload):
+        if response != Gtk.ResponseType.YES:
+            self.send_call_signal(call_id, "decline", "")
+            self.end_call()
+            self.status.set_text("Call declined.")
+            return
+        self.close_call_question()
+        self.extend_call()
+        try:
+            self.voice_call = self.create_voice_call(call_id)
             self.set_call_controls()
+            self.voice_call.answer(payload)
+            self.status.set_text("Connecting call audio…")
         except (CallFailure, GLib.Error, OSError, ValueError) as error:
             self.call_failed(call_id, str(error))
 
+    def close_call_question(self):
+        if self.call_question is not None:
+            self.call_question.destroy()
+            self.call_question = None
+
     def send_call_signal(self, call_id, kind, sdp):
+        # Android needs the repetitions, an earlier Linux version asks its user again for each one.
+        if kind == "offer" and self.contact_version == 8:
+            self.call_offer = sdp
         try:
             self.write_command({"action": "call_signal", "id": call_id,
                                 "kind": kind, "payload": sdp})
         except OSError as error:
-            self.call_failed(call_id, str(error))
+            self.status.set_text("Could not reach your contact: " + str(error))
 
     def call_connected(self, call_id):
-        if call_id == self.active_call_id and self.voice_call is not None:
+        if call_id == self.active_call_id:
+            self.call_deadline = None
             self.status.set_text("Call connected.")
 
     def call_failed(self, call_id, message):
-        if call_id == self.active_call_id or self.active_call_id is None:
-            try:
-                if self.process is not None and call_id is not None:
-                    self.write_command({"action": "call_signal", "id": call_id,
-                                        "kind": "hangup", "payload": ""})
-            except OSError:
-                pass
+        if call_id == self.active_call_id:
+            self.send_call_signal(call_id, "hangup", "")
             self.end_call()
             self.status.set_text("Call failed: " + message)
 
     def hangup(self, _button):
         if self.active_call_id is not None:
-            try:
-                self.write_command({"action": "call_signal", "id": self.active_call_id,
-                                    "kind": "hangup", "payload": ""})
-            except OSError:
-                pass
+            self.send_call_signal(self.active_call_id, "hangup", "")
         self.end_call()
         self.status.set_text("Call ended.")
 
     def end_call(self):
+        self.close_call_question()
         if self.voice_call is not None:
             self.voice_call.close()
         self.voice_call = None
         self.active_call_id = None
-        self.outgoing_call = False
+        self.call_offer = None
         self.mute_button.set_active(False)
         self.set_call_controls()
 
@@ -1761,41 +1695,32 @@ class RemusWindow(Gtk.Window):
             self.voice_call.set_muted(self.mute_button.get_active())
 
     def set_call_controls(self):
-        self.call_button.set_sensitive(self.connected and self.voice_call is None)
+        self.call_button.set_sensitive(self.connected and self.active_call_id is None)
         self.hangup_button.set_sensitive(self.voice_call is not None)
         self.mute_button.set_sensitive(self.voice_call is not None)
 
     def queue_message(self, _button):
-        peer = self.active_peer if self.process is not None else self.saved_contacts.get_active_id()
-        text = self.message.get_text()
+        peer = self.saved_contacts.get_active_id()
+        text = printable(self.message.get_text())
         try:
             if peer not in self.contact_names:
                 raise ValueError("Select a saved contact.")
-            item_id = secrets.token_hex(16)
-            now = int(time.time() * 1000)
-            payload = encode_message_payload(item_id, now, text, OFFLINE_MESSAGE_TYPE)
-            sealed = self.run_transport_action(
-                "seal_offline", recipient_key=peer, plaintext=payload.hex())
-            outgoing = {
-                "id": item_id, "recipient": peer, "created": now,
-                "ciphertext": base64.b64encode(bytes.fromhex(sealed["ciphertext"])).decode("ascii"),
-                "kind": "message", "reference": "",
-            }
+            outgoing = self.seal(peer, OFFLINE_MESSAGE_TYPE, text, int(time.time() * 1000))
+            outgoing.update(kind="message", reference="")
             expired = self.store.queue_message(peer, text, outgoing)
-            self.message.set_text("")
-            try:
-                self.show_history(peer)
-            except (GLib.Error, OSError, ValueError) as error:
-                self.status.set_text("Message queued but history could not be loaded: " + str(error))
-                self.send_pending_messages()
-                return
-            if expired:
-                self.status.set_text(f"Message queued; {expired} older queued message(s) expired.")
-            else:
-                self.status.set_text("Message queued for up to 24 hours; connect to deliver it.")
-            self.send_pending_messages()
         except (GLib.Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             self.status.set_text("Could not queue message: " + str(error))
+            return
+        self.message.set_text("")
+        self.show_history(peer)
+        if self.contact_version:
+            status = "Message sent. It is marked as delivered when your contact has it."
+        else:
+            status = "Message queued for up to 24 hours; connect to deliver it."
+        if expired:
+            status += f" {expired} older queued message(s) expired."
+        self.status.set_text(status)
+        self.wake_worker()
 
     def disconnect(self, _button):
         if self.process is not None:
@@ -1825,12 +1750,12 @@ class RemusWindow(Gtk.Window):
         self.remove_button.set_sensitive(available and bool(self.saved_contacts.get_active_id()))
         self.peer.set_sensitive(not active)
         self.address.set_sensitive(not active)
-        self.call_button.set_sensitive(self.connected and self.voice_call is None)
         self.relay_address.set_sensitive(not active)
         self.turn_address.set_sensitive(not active)
-        selected = self.active_peer if active else self.saved_contacts.get_active_id()
-        can_queue = bool(self.identity.get_text() and selected in self.contact_names)
-        self.message.set_sensitive(self.connected or can_queue)
+        self.set_call_controls()
+        can_queue = bool(self.identity.get_text()
+                         and self.saved_contacts.get_active_id() in self.contact_names)
+        self.message.set_sensitive(can_queue)
         self.queue_button.set_sensitive(can_queue)
         can_post = bool(self.identity.get_text() and self.contact_names)
         self.post_entry.set_sensitive(can_post)
@@ -1847,20 +1772,11 @@ class RemusWindow(Gtk.Window):
         self.process = None
         self.connected = False
         self.connection_info = None
+        self.contact_version = 0
+        self.deliveries = None
         self.end_call()
-        self.delivery_ready = False
-        if self.delivery_retry_source is not None:
-            GLib.source_remove(self.delivery_retry_source)
-            self.delivery_retry_source = None
-        self.sent_delivery_ids.clear()
-        self.active_peer = None
-        self.post_entry.set_sensitive(False)
-        self.post_button.set_sensitive(False)
-        self.message.set_sensitive(False)
         self.send_button.set_sensitive(False)
         self.set_session_controls(False)
-        self.copy_identity_button.set_sensitive(bool(self.identity.get_text()))
-        self.share_identity_button.set_sensitive(bool(self.identity.get_text()))
         if code == 0 and not self.reported_error:
             self.status.set_text("Disconnected.")
         elif code < 0 and not self.reported_error:
@@ -1871,13 +1787,16 @@ class RemusWindow(Gtk.Window):
 
     def on_destroy(self, _window):
         self.destroying = True
-        if self.delivery_retry_source is not None:
-            GLib.source_remove(self.delivery_retry_source)
-            self.delivery_retry_source = None
+        self.close_call_question()
+        if self.voice_call is not None:
+            self.voice_call.close()
         if self.relay_bridge is not None:
             self.relay_bridge.stop(wait=True)
         if self.process is not None and self.process.poll() is None:
             self.stop_process()
+        if self.worker is not None:
+            # Live messages that have arrived are not repeated, so they must be saved.
+            self.worker.join(timeout=5)
         if Gtk.main_level():
             Gtk.main_quit()
 

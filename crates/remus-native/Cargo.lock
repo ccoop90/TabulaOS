@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "remus-native"
-version = "0.1.0-experimental"
+version = "0.2.0-experimental"
 dependencies = [
  "remus-core",
  "serde_json",

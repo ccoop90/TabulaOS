@@ -59,6 +59,14 @@ public final class CallSmokeRunner extends Instrumentation {
             finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
             return;
         }
+        if (arguments.getString("native_call_port") != null) {
+            String result = NativeCallSmoke.run(this,
+                Integer.parseInt(arguments.getString("native_call_port")), !incoming);
+            Bundle output = new Bundle();
+            output.putString("result", result);
+            finish(result.startsWith("PASS:") ? Activity.RESULT_OK : Activity.RESULT_CANCELED, output);
+            return;
+        }
         if (arguments.getString("external_peer") != null) {
             String result = NativeExternalPeerSmoke.run(getTargetContext(), arguments);
             Bundle output = new Bundle();

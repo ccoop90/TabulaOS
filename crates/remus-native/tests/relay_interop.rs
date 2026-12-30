@@ -100,6 +100,8 @@ fn pairs_with_java_relay_over_verified_tls() {
         assert_eq!(&message, b"ping");
         stream.write_all(b"pong").unwrap();
         stream.flush().unwrap();
+        // Dropping the client too early could lose the answer.
+        assert_eq!(stream.read(&mut message).unwrap(), 0);
     });
     let mut stream = TlsClient::connect(&port, &ca_file);
     let (role, credentials) = relay::pair(&mut stream, &alice, bob_key).unwrap();
@@ -118,5 +120,6 @@ fn pairs_with_java_relay_over_verified_tls() {
     let mut response = [0; 4];
     stream.read_exact(&mut response).unwrap();
     assert_eq!(&response, b"pong");
+    drop(stream);
     worker.join().unwrap();
 }

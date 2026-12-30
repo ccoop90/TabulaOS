@@ -1,7 +1,10 @@
 #!/usr/bin/python3
 """GStreamer WebRTC voice-call lifecycle for Remus."""
 
+import hashlib
 import re
+import secrets
+import ssl
 from urllib.parse import quote
 
 import gi
@@ -96,6 +99,7 @@ class VoiceCall:
         self.gathering_complete = False
         self.description_sent = False
         self.connected = False
+        self.remote_fingerprint = None
         self.pipeline = Gst.Pipeline.new("remus-call")
         self.bus = self.pipeline.get_bus()
         self.bus.add_signal_watch()
@@ -105,7 +109,6 @@ class VoiceCall:
         self.webrtc.connect("notify::ice-gathering-state", self._gathering_changed)
         self.webrtc.connect("notify::connection-state", self._connection_changed)
         self.webrtc.connect("pad-added", self._incoming_pad)
-        self.webrtc.connect("on-ice-candidate", lambda *_args: None)
         if turn is not None:
             username = quote(turn["username"], safe="")
             password = quote(turn["password"], safe="")
@@ -113,29 +116,28 @@ class VoiceCall:
                 "turn-server", f"turn://{username}:{password}@{turn['address']}:{turn['port']}")
             self.webrtc.set_property("ice-transport-policy",
                                      GstWebRTC.WebRTCICETransportPolicy.RELAY)
-        source = self._element("audiotestsrc" if test_audio else "pulsesrc")
+        self.source = self._element("audiotestsrc" if test_audio else "pulsesrc")
         if test_audio:
-            source.set_property("is-live", True)
+            self.source.set_property("is-live", True)
+        # The microphone stays closed until _connected() has verified the contact.
+        self.source.set_locked_state(True)
         convert = self._element("audioconvert")
         resample = self._element("audioresample")
         encoder = self._element("opusenc")
         encoder.set_property("audio-type", 2049)
-        volume = self._element("volume")
+        self.volume = self._element("volume")
         payloader = self._element("rtpopuspay")
         queue = self._element("queue")
-        caps = Gst.Caps.from_string(
-            "application/x-rtp,media=audio,encoding-name=OPUS,payload=96")
-        filtered = self._element("capsfilter")
-        filtered.set_property("caps", caps)
-        for element in (source, volume, convert, resample, encoder, payloader, queue, filtered):
+        self.codec = self._element("capsfilter")
+        self._set_payload_type(96)
+        elements = (self.source, self.volume, convert, resample, encoder, payloader, queue, self.codec)
+        for element in elements:
             self.pipeline.add(element)
-        for first, second in zip(
-                (source, volume, convert, resample, encoder, payloader, queue),
-                (volume, convert, resample, encoder, payloader, queue, filtered)):
+        for first, second in zip(elements, elements[1:]):
             if not first.link(second):
                 raise CallFailure("Could not construct call audio pipeline.")
-        sink = self.webrtc.get_request_pad("sink_%u")
-        if sink is None or filtered.get_static_pad("src").link(sink) != Gst.PadLinkReturn.OK:
+        sink = self.webrtc.request_pad_simple("sink_%u")
+        if sink is None or self.codec.get_static_pad("src").link(sink) != Gst.PadLinkReturn.OK:
             raise CallFailure("Could not attach microphone to call.")
         self.pipeline.set_state(Gst.State.PLAYING)
 
@@ -145,6 +147,12 @@ class VoiceCall:
         if element is None:
             raise CallFailure(f"Required GStreamer element is unavailable: {name}")
         return element
+
+    def _set_payload_type(self, number):
+        # Complete, because the call is described before the source has started.
+        self.codec.set_property("caps", Gst.Caps.from_string(
+            "application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,encoding-params=(string)2,"
+            f"payload={number},ssrc=(uint){secrets.randbits(32)}"))
 
     def offer(self):
         promise = Gst.Promise.new_with_change_func(self._offer_created)
@@ -157,9 +165,7 @@ class VoiceCall:
         self._set_remote("answer", sdp)
 
     def set_muted(self, muted):
-        volume = self.pipeline.get_by_name("volume0")
-        if volume is not None:
-            volume.set_property("mute", muted)
+        self.volume.set_property("mute", muted)
 
     def _offer_created(self, promise):
         reply = promise.get_reply()
@@ -192,6 +198,14 @@ class VoiceCall:
             checked = restrict_sdp(
                 sdp, self.turn["address"] if self.turn else self.remote_address,
                 False, self.turn is not None)
+            self.remote_fingerprint = re.search(
+                r"^a=fingerprint:sha-256 (\S+)", checked, re.MULTILINE).group(1)
+            if kind == "offer":
+                # Earlier Linux versions leave out the "/2".
+                opus = re.search(r"^a=rtpmap:(\d{1,3}) opus/48000(?:/2)?\r", checked, re.MULTILINE | re.IGNORECASE)
+                if opus is None:
+                    raise CallFailure("The contact offers no supported call audio.")
+                self._set_payload_type(opus.group(1))
             result, message = GstSdp.SDPMessage.new_from_text(checked)
             if result != GstSdp.SDPResult.OK:
                 raise CallFailure("Call description could not be decoded.")
@@ -223,50 +237,70 @@ class VoiceCall:
             self.description_sent = True
             kind = ("offer" if description.type == GstWebRTC.WebRTCSDPType.OFFER
                     else "answer")
-            self.on_description(kind, checked)
+            self._on_main_thread(self.on_description, kind, checked)
         except (CallFailure, AttributeError) as error:
             self._fail(str(error))
 
     def _incoming_pad(self, _webrtc, pad):
-        if pad.direction != Gst.PadDirection.SRC or pad.is_linked():
+        if pad.direction != Gst.PadDirection.SRC or pad.is_linked() or not self._verify_contact():
             return
-        decode = self._element("decodebin")
-        convert = self._element("audioconvert")
-        resample = self._element("audioresample")
-        sink = self._element("fakesink" if self.test_audio else "autoaudiosink")
-        self.pipeline.add(decode)
-        self.pipeline.sync_children_states()
-        for element in (convert, resample, sink):
+        # Calls use Opus. Nothing else is decoded, whatever the contact sends.
+        elements = [self._element(name) for name in (
+            "rtpopusdepay", "opusdec", "audioconvert", "audioresample",
+            "fakesink" if self.test_audio else "autoaudiosink")]
+        for element in elements:
             self.pipeline.add(element)
-        decode.connect("pad-added", self._decoded_pad, convert)
-        if pad.link(decode.get_static_pad("sink")) != Gst.PadLinkReturn.OK:
+        for first, second in zip(elements, elements[1:]):
+            first.link(second)
+        for element in reversed(elements):
+            element.sync_state_with_parent()
+        if pad.link(elements[0].get_static_pad("sink")) != Gst.PadLinkReturn.OK:
             self._fail("Could not receive call audio.")
-            return
-        convert.link(resample)
-        resample.link(sink)
-
-    @staticmethod
-    def _decoded_pad(_decode, pad, convert):
-        if not pad.is_linked():
-            pad.link(convert.get_static_pad("sink"))
 
     def _connection_changed(self, *_args):
         state = self.webrtc.get_property("connection-state")
-        if state == GstWebRTC.WebRTCPeerConnectionState.CONNECTED and not self.connected:
-            self.connected = True
-            self.on_connected()
+        if state == GstWebRTC.WebRTCPeerConnectionState.CONNECTED:
+            self._on_main_thread(self._connected)
         elif state in (GstWebRTC.WebRTCPeerConnectionState.FAILED,
                        GstWebRTC.WebRTCPeerConnectionState.DISCONNECTED):
             self._fail("Call connection was lost.")
+
+    def _connected(self):
+        if self.connected or not self._verify_contact():
+            return
+        self.connected = True
+        self.source.set_locked_state(False)
+        self.source.sync_state_with_parent()
+        self.on_connected()
+
+    def _verify_contact(self):
+        """Compare the certificate in use with the description; webrtcbin accepts any."""
+        transceiver = self.webrtc.emit("get-transceiver", 0)
+        transport = transceiver.get_property("receiver").get_property("transport")
+        certificate = transport.get_property("remote-certificate")
+        if (certificate and hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).digest()
+                == bytes.fromhex(self.remote_fingerprint.replace(":", ""))):
+            return True
+        self._fail("The other device is not your contact's. Your microphone stayed off.")
+        return False
 
     def _bus_error(self, _bus, message):
         error, _debug = message.parse_error()
         self._fail(str(error))
 
+    def _on_main_thread(self, action, *args):
+        """GStreamer calls back on its own threads, which can neither close the pipeline nor use GTK."""
+        def run():
+            if not self.closed:
+                action(*args)
+        GLib.idle_add(run)
+
     def _fail(self, message):
-        if not self.closed:
-            self.on_failure(message)
-            self.close()
+        self._on_main_thread(self._failed, message)
+
+    def _failed(self, message):
+        self.close()
+        self.on_failure(message)
 
     def close(self):
         if self.closed:

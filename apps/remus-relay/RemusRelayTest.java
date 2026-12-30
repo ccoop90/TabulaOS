@@ -153,6 +153,8 @@ public final class RemusRelayTest {
             }
             thread.join(5000);
             if (thread.isAlive()) throw new AssertionError("Server did not stop");
+            testWaiting(context, room, turnSecret);
+            testSources();
             testMailbox(context, directory, room, turnSecret);
             testTransientCalls(context, room, turnSecret);
             testConnectionCapacity(context, room, turnSecret);
@@ -160,10 +162,91 @@ public final class RemusRelayTest {
             testApprovedIdentityFile(directory);
             testReservedCapacity(context, room, turnSecret);
             testReservedListenerCapacity(context, room, turnSecret);
-            System.out.println("PASS: relay authentication, pairing, TURN, mailbox, transient calls and capacity");
+            System.out.println("PASS: relay authentication, pairing, waiting, TURN, mailbox, transient calls and capacity");
         } finally {
             Files.deleteIfExists(keystore);
             Files.deleteIfExists(directory);
+        }
+    }
+
+    private static void testWaiting(SSLContext context, byte[] room, byte[] turnSecret) throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("X25519");
+        KeyPair alice = generator.generateKeyPair();
+        KeyPair bob = generator.generateKeyPair();
+        byte[] aliceKey = AutoAuth.encode((XECPublicKey) alice.getPublic());
+        byte[] bobKey = AutoAuth.encode((XECPublicKey) bob.getPublic());
+        Thread serverThread;
+        try (SSLServerSocket server = (SSLServerSocket) context.getServerSocketFactory()
+                .createServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+            serverThread = new Thread(() -> {
+                try {
+                    new RemusRelay(room, turnSecret).serve(server);
+                } catch (Exception error) {
+                    if (!server.isClosed()) throw new RuntimeException(error);
+                }
+            });
+            serverThread.start();
+            int port = server.getLocalPort();
+            try (SSLSocket vanished = connectAuto(context, port, "TRLY3", aliceKey, bobKey, alice);
+                 SSLSocket again = connectAuto(context, port, "TRLY3", aliceKey, bobKey, alice)) {
+                if (vanished.getInputStream().read() != -1) {
+                    throw new AssertionError("A client that connected again was not replaced");
+                }
+                try (SSLSocket peer = connectAuto(context, port, "TRLY3", bobKey, aliceKey, bob)) {
+                    assertTurn(again, turnSecret, aliceKey);
+                    assertTurn(peer, turnSecret, bobKey);
+                    assertKeepalive(peer);
+                }
+            }
+            connectAuto(context, port, "TRLY3", aliceKey, bobKey, alice).close();
+            Thread.sleep(1500);
+            try (SSLSocket peer = connectAuto(context, port, "TRLY3", bobKey, aliceKey, bob)) {
+                peer.setSoTimeout(1500);
+                try {
+                    peer.getInputStream().read();
+                    throw new AssertionError("Paired with a client that had left");
+                } catch (java.net.SocketTimeoutException expected) {
+                    // It waits, and must still be able to pair after the relay has looked for it.
+                }
+                peer.setSoTimeout(10000);
+                try (SSLSocket again = connectAuto(context, port, "TRLY3", aliceKey, bobKey, alice)) {
+                    assertTurn(again, turnSecret, aliceKey);
+                    assertTurn(peer, turnSecret, bobKey);
+                    again.getOutputStream().write(42);
+                    peer.getOutputStream().write(43);
+                    if (peer.getInputStream().read() != 42 || again.getInputStream().read() != 43) {
+                        throw new AssertionError("Route failed after waiting");
+                    }
+                }
+            }
+        }
+        serverThread.join(5000);
+        if (serverThread.isAlive()) throw new AssertionError("Waiting test server did not stop");
+    }
+
+    /** Linux lists what a connection waits for: "02" and the time until then, in hundredths of a second. */
+    private static void assertKeepalive(SSLSocket client) throws Exception {
+        if (!Files.exists(Path.of("/proc/net/tcp6"))) return;
+        List<String> connections = new ArrayList<>(Files.readAllLines(Path.of("/proc/net/tcp")));
+        connections.addAll(Files.readAllLines(Path.of("/proc/net/tcp6")));
+        for (String connection : connections) {
+            String[] fields = connection.trim().split("\\s+");
+            if (fields[1].endsWith(String.format(":%04X", client.getPort()))
+                    && fields[2].endsWith(String.format(":%04X", client.getLocalPort()))
+                    && fields[5].startsWith("02:") && Long.parseLong(fields[5].substring(3), 16) <= 6000) {
+                return;
+            }
+        }
+        throw new AssertionError("The relay does not notice vanished clients");
+    }
+
+    private static void testSources() throws Exception {
+        var network = RemusRelay.source(InetAddress.getByName("2001:db8:1:2::1"));
+        if (!network.equals(RemusRelay.source(InetAddress.getByName("2001:db8:1:2:3:4:5:6")))
+                || network.equals(RemusRelay.source(InetAddress.getByName("2001:db8:1:3::1")))
+                || RemusRelay.source(InetAddress.getByName("192.0.2.1"))
+                    .equals(RemusRelay.source(InetAddress.getByName("192.0.2.2")))) {
+            throw new AssertionError("Limits do not count IPv4 addresses and IPv6 networks");
         }
     }
 

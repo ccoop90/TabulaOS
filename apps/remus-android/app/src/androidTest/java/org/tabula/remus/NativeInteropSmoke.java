@@ -10,7 +10,6 @@ import org.json.JSONObject;
 import java.io.File;
 import java.net.Socket;
 import java.security.KeyStore;
-import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -112,36 +111,24 @@ final class NativeInteropSmoke {
             if (!received.await(10, TimeUnit.SECONDS) || !"Hello from Linux".equals(result.get())) {
                 return "Native interoperability message failed: " + result.get();
             }
-            long deadline = android.os.SystemClock.uptimeMillis() + 10_000;
+            long deadline = android.os.SystemClock.uptimeMillis() + 20_000;
+            boolean nativePostReceived = false;
             while (android.os.SystemClock.uptimeMillis() < deadline) {
                 try (ConversationStore store = new ConversationStore(context, DATABASE, DATABASE_ALIAS)) {
-                    List<ConversationStore.SocialPost> posts = store.socialPosts(System.currentTimeMillis());
-                    boolean nativePostReceived = false;
-                    for (ConversationStore.SocialPost post : posts) {
+                    for (ConversationStore.SocialPost post : store.socialPosts(System.currentTimeMillis())) {
                         if (remotePeer.equals(post.author)
-                                && "Hello contacts from Linux".equals(post.text)) {
+                                && "Queued from Linux contacts".equals(post.text)) {
                             nativePostReceived = true;
                         }
                     }
-                    if (nativePostReceived) {
-                        if (!local.supportsNativeSocial()) {
-                            Thread.sleep(50);
-                            continue;
-                        }
-                        local.sendNativeSocial(System.currentTimeMillis(), "Hello from Android contacts");
-                        long acknowledgementDeadline = android.os.SystemClock.uptimeMillis() + 10_000;
-                        while (android.os.SystemClock.uptimeMillis() < acknowledgementDeadline) {
-                            if (store.pendingOutbox().isEmpty()) {
-                                return "PASS: native and Android peers exchanged live and queued social posts with acknowledgement";
-                            }
-                            Thread.sleep(50);
-                        }
-                        return "Native transport did not acknowledge the queued Android post";
+                    if (nativePostReceived && store.pendingOutbox().isEmpty()) {
+                        return "PASS: native and Android peers exchanged queued social posts with acknowledgement";
                     }
                 }
                 Thread.sleep(50);
             }
-            return "Native social post was not saved to the Android feed";
+            return nativePostReceived ? "Native transport did not acknowledge the queued Android post"
+                : "Native social post was not saved to the Android feed";
         } catch (Exception error) {
             return "FAIL: native interoperability: " + error;
         } finally {

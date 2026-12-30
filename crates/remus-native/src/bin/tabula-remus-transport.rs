@@ -1,8 +1,9 @@
 use remus_core::offline;
-use remus_native::{establish, establish_local, relay, Identity, Incoming, Role};
+use remus_native::{establish, establish_local, relay, Identity, Incoming, Receiver, Role, Sender};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddrV4, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::thread;
@@ -10,6 +11,13 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const MAX_INPUT: u64 = 32_768;
+const HEARTBEAT_MS: u64 = 15_000;
+/// How long both sides may take to prove who they are.
+const PROOF_TIME: Duration = Duration::from_secs(10);
+/// How many may try at once to prove that they are the contact.
+const MAX_CANDIDATES: usize = 16;
+
+type Connection = (Sender, Receiver, Value);
 
 enum Event {
     Command(io::Result<Option<Value>>),
@@ -22,7 +30,11 @@ fn main() {
         return;
     }
     if let Err(error) = run() {
-        let _ = emit(json!({"event": "error", "message": error.to_string()}));
+        let message = match error.downcast_ref::<io::Error>() {
+            Some(error) => reason(error),
+            None => error.to_string(),
+        };
+        let _ = emit(json!({"event": "error", "message": message}));
         std::process::exit(1);
     }
 }
@@ -82,13 +94,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let stream = TcpStream::connect_timeout(&address.into(), Duration::from_secs(10))?;
             let local_address = stream.local_addr()?.to_string();
             let remote_address = stream.peer_addr()?.to_string();
-            let (sender, receiver) = establish(
-                stream,
-                &identity,
-                peer,
-                Role::Initiator,
-                Duration::from_secs(10),
-            )?;
+            let (sender, receiver) =
+                establish(stream, &identity, peer, Role::Initiator, PROOF_TIME)?;
             (
                 sender,
                 receiver,
@@ -103,46 +110,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let listener = TcpListener::bind(address)?;
             listener.set_nonblocking(true)?;
             emit(json!({"event": "listening", "address": listener.local_addr()?.to_string()}))?;
-            let deadline = Instant::now() + Duration::from_secs(120);
-            let stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        if Instant::now() >= deadline {
-                            return Err("Listening timed out".into());
-                        }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            };
-            let local_address = stream.local_addr()?.to_string();
-            let remote_address = stream.peer_addr()?.to_string();
-            let (sender, receiver) = establish(
-                stream,
-                &identity,
-                peer,
-                Role::Responder,
-                Duration::from_secs(10),
-            )?;
-            (
-                sender,
-                receiver,
-                json!({
-                    "mode": "direct", "local_address": local_address,
-                    "remote_address": remote_address
-                }),
-            )
+            wait_for_contact(&listener, &identity, peer)?
         }
         "relay" => {
             emit(json!({"event": "connecting"}))?;
             let mut stream = UnixStream::connect(field(&setup, "bridge_path")?)?;
             stream.set_read_timeout(Some(Duration::from_secs(130)))?;
             stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-            let (role, credentials) = relay::pair(&mut stream, &identity, peer)?;
+            let (role, credentials) = match relay::pair(&mut stream, &identity, peer) {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(
+                        "The relay closed the connection before your contact arrived.".into(),
+                    )
+                }
+                result => result?,
+            };
             let turn_address = field(&setup, "turn_address")?;
             let (sender, receiver) =
-                establish_local(stream, &identity, peer, role, Duration::from_secs(10))?;
+                establish_local(stream, &identity, peer, role, PROOF_TIME)?;
             (
                 sender,
                 receiver,
@@ -156,9 +141,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("Invalid action".into()),
     };
     emit(json!({"event": "connected", "connection": connection_info}))?;
-    sender.advertise_social()?;
+    sender.send_hello()?;
     let (events, incoming) = mpsc::sync_channel(128);
-    let mut delivery_compatible = false;
+    let heartbeat = Duration::from_millis(match setup.get("heartbeat_ms") {
+        None => HEARTBEAT_MS,
+        Some(value) => value.as_u64().ok_or("Invalid heartbeat")?,
+    });
     let commands = events.clone();
     thread::spawn(move || loop {
         let result = read_input(&mut input);
@@ -174,7 +162,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
     });
-    while let Ok(event) = incoming.recv() {
+    let mut contact_version = 0;
+    let mut heard = Instant::now();
+    let mut unanswered = 0;
+    loop {
+        let next = heard + heartbeat * (unanswered + 1);
+        let event = match incoming.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // A contact that sends no notices would show ours as messages.
+            Err(mpsc::RecvTimeoutError::Timeout) if contact_version == 0 => {
+                heard = Instant::now();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if unanswered < 2 => {
+                unanswered += 1;
+                sender.send_hello()?;
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into())
+            }
+        };
+        if matches!(event, Event::Incoming(_)) {
+            heard = Instant::now();
+            unanswered = 0;
+        }
         match event {
             Event::Command(Ok(Some(command))) => match field(&command, "action")? {
                 "send" => {
@@ -187,26 +200,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         Err(error) => return Err(error.into()),
                     }
                 }
-                "social" => {
-                    let timestamp = command
-                        .get("timestamp")
-                        .and_then(Value::as_u64)
-                        .ok_or("Missing or invalid timestamp")?;
-                    let text = field(&command, "text")?;
-                    match sender.send_social(timestamp, text) {
-                        Ok(()) => emit(json!({"event": "social_sent", "timestamp": timestamp}))?,
-                        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                            emit(json!({"event": "send_error", "message": error.to_string()}))?
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
                 "delivery_item" => {
-                    if !delivery_compatible {
-                        emit(json!({"event": "send_error",
-                            "message": "Contact has not advertised social delivery support"}))?;
-                        continue;
-                    }
                     let id = field(&command, "id")?;
                     let ciphertext = field(&command, "ciphertext")?;
                     match sender.send_delivery_item(id, ciphertext) {
@@ -260,10 +254,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::Incoming(Ok(Incoming::CompatibilityHello { challenge })) => {
                 sender.confirm_compatibility(&challenge)?;
-                if matches!(challenge.as_bytes().get(12), Some(b'8' | b'9')) && !delivery_compatible
-                {
-                    delivery_compatible = true;
-                    emit(json!({"event": "delivery_ready"}))?;
+                let version = match challenge.as_bytes()[12] {
+                    b'8' => 8,
+                    b'9' => 9,
+                    _ => 4,
+                };
+                // Heartbeats may carry a lower version than the first notice.
+                if version > contact_version {
+                    contact_version = version;
+                    emit(json!({"event": "delivery_ready", "version": version}))?;
                 }
             }
             Event::Incoming(Ok(Incoming::CompatibilityNotice)) => {}
@@ -276,23 +275,95 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     emit(json!({"event": "unsupported", "feature": "call"}))?
                 }
             }
-            Event::Incoming(Ok(Incoming::UnsupportedDelivery)) => {
-                emit(json!({"event": "unsupported", "feature": "delivery"}))?
-            }
             Event::Incoming(Ok(Incoming::DeliveryFrame(frame))) => {
-                if !delivery_compatible {
-                    return Err("Contact sent delivery before advertising support".into());
-                }
                 emit(json!({"event": "delivery_frame", "frame": frame}))?
             }
             Event::Incoming(Err(error)) => {
-                emit(json!({"event": "disconnected", "message": error.to_string()}))?;
+                emit(json!({"event": "disconnected", "message": reason(&error)}))?;
                 break;
             }
         }
     }
-    sender.close()?;
+    // The contact may have closed the connection already.
+    let _ = sender.close();
     Ok(())
+}
+
+/// What the user is told when a connection has failed.
+/// Connections that may be the contact. They end with this list.
+#[derive(Default)]
+struct Candidates(VecDeque<(SocketAddr, TcpStream)>);
+
+impl Drop for Candidates {
+    fn drop(&mut self) {
+        for (_, stream) in &self.0 {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Waits for the contact. Anyone can connect here, so several may try at once. When there are too
+/// many, the one that has tried longest must go: the contact needs only a moment.
+fn wait_for_contact(
+    listener: &TcpListener,
+    identity: &Identity,
+    peer: [u8; 32],
+) -> Result<Connection, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (finished, results) = mpsc::channel();
+    thread::scope(|scope| {
+        let mut candidates = Candidates::default();
+        let mut pause = Duration::ZERO;
+        while Instant::now() < deadline {
+            if let Ok((address, result)) = results.recv_timeout(pause) {
+                candidates.0.retain(|(candidate, _)| *candidate != address);
+                match result {
+                    Ok(connection) => return Ok(connection),
+                    // The contact may still come.
+                    Err(_) => emit(json!({"event": "refused", "address": address.to_string()}))?,
+                }
+                pause = Duration::ZERO;
+                continue;
+            }
+            let (stream, address) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    pause = Duration::from_millis(100);
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let info = json!({
+                "mode": "direct", "local_address": stream.local_addr()?.to_string(),
+                "remote_address": address.to_string()
+            });
+            candidates.0.push_back((address, stream.try_clone()?));
+            if candidates.0.len() > MAX_CANDIDATES {
+                if let Some((_, longest)) = candidates.0.pop_front() {
+                    let _ = longest.shutdown(Shutdown::Both);
+                }
+            }
+            let finished = finished.clone();
+            scope.spawn(move || {
+                let result = establish(stream, identity, peer, Role::Responder, PROOF_TIME)
+                    .map(|(sender, receiver)| (sender, receiver, info));
+                let _ = finished.send((address, result));
+            });
+        }
+        Err("Your contact did not connect within two minutes.".into())
+    })
+}
+
+fn reason(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::BrokenPipe => "The other side ended the connection.".into(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+            "The contact does not answer.".into()
+        }
+        _ => error.to_string(),
+    }
 }
 
 fn read_input(input: &mut impl BufRead) -> io::Result<Option<Value>> {

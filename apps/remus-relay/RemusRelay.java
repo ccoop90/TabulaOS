@@ -9,6 +9,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.InetAddress;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
@@ -26,6 +28,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import jdk.net.ExtendedSocketOptions;
 
 public final class RemusRelay {
     private static final byte[] LEGACY_MAGIC = "TRLY1".getBytes(StandardCharsets.US_ASCII);
@@ -52,9 +55,9 @@ public final class RemusRelay {
     private final Semaphore protectedListenerSlots;
     private final Map<String, Waiting> waiting = new HashMap<>();
     private final Map<String, CallWaiter> callWaiters = new HashMap<>();
-    private final Map<InetAddress, Integer> addresses = new HashMap<>();
-    private final Map<InetAddress, Integer> pendingAddresses = new HashMap<>();
-    private final Map<InetAddress, Integer> unapprovedAddresses = new HashMap<>();
+    private final Map<ByteBuffer, Integer> addresses = new HashMap<>();
+    private final Map<ByteBuffer, Integer> pendingAddresses = new HashMap<>();
+    private final Map<ByteBuffer, Integer> unapprovedAddresses = new HashMap<>();
     private final ArrayDeque<PendingConnection> pendingConnections = new ArrayDeque<>();
     private final byte[] allowedRoom;
     private final byte[] turnSecret;
@@ -153,7 +156,7 @@ public final class RemusRelay {
             if (expired) throw new IOException("Authentication deadline expired");
             if (!approved && !approvedIdentities.isEmpty()) {
                 synchronized (addresses) {
-                    InetAddress address = socket.getInetAddress();
+                    ByteBuffer address = source(socket.getInetAddress());
                     int count = unapprovedAddresses.getOrDefault(address, 0);
                     if (unapprovedCount >= CAPACITY - RESERVED_CAPACITY
                             || count >= PER_ADDRESS - RESERVED_PER_ADDRESS) {
@@ -171,7 +174,7 @@ public final class RemusRelay {
             if (!unapproved) return;
             unapproved = false;
             synchronized (addresses) {
-                InetAddress address = socket.getInetAddress();
+                ByteBuffer address = source(socket.getInetAddress());
                 int count = unapprovedAddresses.get(address);
                 if (count == 1) unapprovedAddresses.remove(address);
                 else unapprovedAddresses.put(address, count - 1);
@@ -184,7 +187,7 @@ public final class RemusRelay {
             finished = true;
             deadline.cancel(false);
             synchronized (addresses) {
-                InetAddress address = socket.getInetAddress();
+                ByteBuffer address = source(socket.getInetAddress());
                 int count = pendingAddresses.get(address);
                 if (count == 1) pendingAddresses.remove(address);
                 else pendingAddresses.put(address, count - 1);
@@ -287,7 +290,7 @@ public final class RemusRelay {
                 SSLSocket socket = (SSLSocket) server.accept();
                 boolean addressAllowed;
                 try {
-                    addressAllowed = admitAddress(socket.getInetAddress());
+                    addressAllowed = admitAddress(source(socket.getInetAddress()));
                 } catch (IOException error) {
                     close(socket);
                     throw error;
@@ -320,7 +323,7 @@ public final class RemusRelay {
                     continue;
                 }
                 synchronized (addresses) {
-                    InetAddress address = socket.getInetAddress();
+                    ByteBuffer address = source(socket.getInetAddress());
                     int count = addresses.getOrDefault(address, 0);
                     int pending = pendingAddresses.getOrDefault(address, 0);
                     if (count >= PER_ADDRESS || pending >= PENDING_PER_ADDRESS) {
@@ -345,13 +348,13 @@ public final class RemusRelay {
         }
     }
 
-    private boolean admitAddress(InetAddress address) throws IOException {
+    private boolean admitAddress(ByteBuffer address) throws IOException {
         PendingConnection oldest;
         synchronized (addresses) {
             if (addressHasCapacity(address)) return true;
             if (approvedIdentities.isEmpty()) return false;
             oldest = pendingConnections.stream()
-                .filter(pending -> pending.socket.getInetAddress().equals(address))
+                .filter(pending -> source(pending.socket.getInetAddress()).equals(address))
                 .findFirst().orElse(null);
         }
         if (oldest == null) return false;
@@ -372,9 +375,38 @@ public final class RemusRelay {
         }
     }
 
-    private boolean addressHasCapacity(InetAddress address) {
+    private boolean addressHasCapacity(ByteBuffer address) {
         return addresses.getOrDefault(address, 0) < PER_ADDRESS
             && pendingAddresses.getOrDefault(address, 0) < PENDING_PER_ADDRESS;
+    }
+
+    /** What the limits count: IPv4 addresses, and IPv6 networks because one client can use all of a /64. */
+    static ByteBuffer source(InetAddress address) {
+        byte[] bytes = address.getAddress();
+        return ByteBuffer.wrap(bytes, 0, bytes.length == 16 ? 8 : bytes.length);
+    }
+
+    /** Notice within two minutes that a client has vanished without closing its connection. */
+    private static void keepAlive(SSLSocket socket) throws IOException {
+        socket.setKeepAlive(true);
+        if (socket.supportedOptions().contains(ExtendedSocketOptions.TCP_KEEPIDLE)) {
+            socket.setOption(ExtendedSocketOptions.TCP_KEEPIDLE, 60);
+            socket.setOption(ExtendedSocketOptions.TCP_KEEPINTERVAL, 15);
+            socket.setOption(ExtendedSocketOptions.TCP_KEEPCOUNT, 4);
+        }
+    }
+
+    /** Whether an unpaired client is still there. It has nothing to say until it is paired. */
+    private static boolean isWaiting(SSLSocket socket) {
+        try {
+            socket.setSoTimeout(1);
+            socket.getInputStream().read();
+            return false;
+        } catch (SocketTimeoutException expected) {
+            return true;
+        } catch (IOException error) {
+            return false;
+        }
     }
 
     private boolean acquireWithPendingEviction(Semaphore semaphore) throws IOException {
@@ -399,6 +431,7 @@ public final class RemusRelay {
         boolean transferred = false;
         try {
             socket.setSoTimeout(10000);
+            keepAlive(socket);
             DataInputStream input = new DataInputStream(socket.getInputStream());
             byte[] magic = new byte[LEGACY_MAGIC.length];
             input.readFully(magic);
@@ -483,6 +516,11 @@ public final class RemusRelay {
             Waiting entry;
             synchronized (waiting) {
                 entry = waiting.get(roomKey);
+                if (entry != null && automatic && entry.role == role) {
+                    // The same client has connected again, so its earlier connection is of no more use.
+                    entry.paired.countDown();
+                    entry = null;
+                }
                 if (entry == null) {
                     entry = new Waiting(role, identity);
                     waiting.put(roomKey, entry);
@@ -497,13 +535,15 @@ public final class RemusRelay {
                     return;
                 }
             }
-            if (!entry.paired.await(120, TimeUnit.SECONDS)) {
-                synchronized (waiting) {
-                    if (waiting.remove(roomKey, entry)) throw new IOException("Peer did not connect");
+            for (int seconds = 1; !entry.paired.await(1, TimeUnit.SECONDS); seconds++) {
+                if (seconds == 120 || !isWaiting(socket)) {
+                    synchronized (waiting) {
+                        if (waiting.remove(roomKey, entry)) throw new IOException("Peer did not connect");
+                    }
                 }
-                entry.paired.await();
             }
             peer = entry.peer;
+            if (peer == null) throw new IOException("Replaced by a later connection");
             peerAdmission = entry.peerAdmission;
             socket.setSoTimeout(0);
             peer.setSoTimeout(0);
@@ -786,7 +826,7 @@ public final class RemusRelay {
 
     private void releaseAddress(SSLSocket socket) {
         synchronized (addresses) {
-            InetAddress address = socket.getInetAddress();
+            ByteBuffer address = source(socket.getInetAddress());
             int count = addresses.get(address);
             if (count == 1) addresses.remove(address);
             else addresses.put(address, count - 1);

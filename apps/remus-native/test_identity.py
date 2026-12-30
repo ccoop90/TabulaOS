@@ -13,29 +13,21 @@ client = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(client)
 
 
-class SocialPayloadTest(unittest.TestCase):
-    def test_queued_payload_round_trips_and_checks_item_id(self):
+class PayloadTest(unittest.TestCase):
+    def test_payloads_round_trip_and_check_item_id_and_length(self):
         item_id = "ab" * 16
         timestamp = 1_800_000_000_000
-        payload = client.encode_social_payload(item_id, timestamp, "queued post")
-        self.assertEqual(
-            client.decode_social_payload(payload, item_id), (timestamp, "queued post"))
-        with self.assertRaises(ValueError):
-            client.decode_social_payload(payload, "cd" * 16)
-
-    def test_message_and_receipt_payloads_validate_identity_and_length(self):
-        item_id = "ab" * 16
-        timestamp = 1_800_000_000_000
-        message = client.encode_message_payload(item_id, timestamp, "Hello", client.OFFLINE_MESSAGE_TYPE)
-        self.assertEqual(client.decode_message_payload(message, item_id),
-                         (client.OFFLINE_MESSAGE_TYPE, timestamp, "Hello"))
-        receipt = client.encode_message_payload(item_id, timestamp, "cd" * 16, client.OFFLINE_RECEIPT_TYPE)
-        self.assertEqual(client.decode_message_payload(receipt, item_id),
-                         (client.OFFLINE_RECEIPT_TYPE, timestamp, "cd" * 16))
-        with self.assertRaises(ValueError):
-            client.decode_message_payload(message, "ef" * 16)
-        with self.assertRaises(ValueError):
-            client.decode_message_payload(receipt[:-1], item_id)
+        for kind, content in ((client.OFFLINE_SOCIAL_TYPE, "queued post"),
+                              (client.OFFLINE_MESSAGE_TYPE, "Hello"),
+                              (client.OFFLINE_RECEIPT_TYPE, "cd" * 16)):
+            payload = client.encode_payload(kind, item_id, timestamp, content)
+            self.assertEqual(client.decode_payload(payload, item_id), (kind, timestamp, content))
+            for invalid, expected_id in ((payload, "cd" * 16), (payload[:-1], item_id), (payload[:20], item_id)):
+                with self.assertRaises(ValueError):
+                    client.decode_payload(invalid, expected_id)
+        for text in ("", " \n", "x" * (client.MAX_MESSAGE_BYTES + 1)):
+            with self.assertRaises(ValueError):
+                client.encode_payload(client.OFFLINE_MESSAGE_TYPE, item_id, timestamp, text)
 
 
 class IdentityTest(unittest.TestCase):

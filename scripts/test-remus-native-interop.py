@@ -10,6 +10,9 @@ import subprocess
 import threading
 import time
 
+# What the transport reports about queued deliveries, whenever it happens.
+PROGRESS = ("delivery_ready", "delivery_sent", "delivery_ack_sent")
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -27,10 +30,16 @@ def main():
 
     alice = "03" + "00" * 31
     bob = "09" + "00" * 31
-    identity = subprocess.run(
-        [args.transport], input=json.dumps({"action": "identity", "private_key": bob}) + "\n",
-        text=True, capture_output=True, check=True, timeout=10)
-    bob_public = json.loads(identity.stdout)["public_key"]
+    post_id = "ab" * 16
+
+    def transport(action, private_key, **fields):
+        result = subprocess.run(
+            [args.transport],
+            input=json.dumps({"action": action, "private_key": private_key, **fields}) + "\n",
+            text=True, capture_output=True, check=True, timeout=10)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    bob_public = transport("identity", bob)["public_key"]
     native = subprocess.Popen([args.transport], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               text=True, bufsize=1)
     events = queue.Queue()
@@ -48,7 +57,7 @@ def main():
         while True:
             event = events.get(timeout=max(0.01, deadline - time.monotonic()))
             kind = event.get("event")
-            if kind in ("delivery_ready", "delivery_ack_sent"):
+            if kind in PROGRESS:
                 continue
             if kind == "delivery_frame":
                 handle_delivery(event)
@@ -58,23 +67,21 @@ def main():
             return event
 
     delivered = False
+    acknowledged = False
 
     def handle_delivery(event):
-        nonlocal delivered
+        nonlocal delivered, acknowledged
         frame = event.get("frame", "")
+        if frame == "\0tabula-remus-delivery:1:ack:" + post_id:
+            acknowledged = True
+            return
         parts = frame.split(":")
         if (len(parts) != 5 or parts[:3] != ["\0tabula-remus-delivery", "1", "item"]
                 or not re.fullmatch(r"[0-9a-f]{32}", parts[3])):
             raise RuntimeError(f"Invalid queued delivery frame: {event}")
         ciphertext = base64.b64decode(parts[4], validate=True)
-        opened = subprocess.run(
-            [args.transport],
-            input=json.dumps({
-                "action": "open_offline", "private_key": alice,
-                "sender_key": bob_public, "ciphertext": ciphertext.hex()
-            }) + "\n",
-            text=True, capture_output=True, check=True, timeout=10)
-        plaintext = bytes.fromhex(json.loads(opened.stdout.splitlines()[-1])["plaintext"])
+        opened = transport("open_offline", alice, sender_key=bob_public, ciphertext=ciphertext.hex())
+        plaintext = bytes.fromhex(opened["plaintext"])
         if len(plaintext) < 31:
             raise RuntimeError("Queued Android post is truncated")
         magic, kind, item_id, timestamp, length = struct.unpack(">IB16sQH", plaintext[:31])
@@ -109,29 +116,25 @@ def main():
         native.stdin.write(json.dumps({"action": "send", "text": "Hello from Linux"}) + "\n")
         native.stdin.flush()
         expect("sent")
+        text = b"Queued from Linux contacts"
+        payload = struct.pack(">IB16sQH", 0x524D5131, 6, bytes.fromhex(post_id),
+                              int(time.time() * 1000), len(text)) + text
+        sealed = transport("seal_offline", alice, recipient_key=bob_public, plaintext=payload.hex())
         native.stdin.write(json.dumps({
-            "action": "social", "timestamp": int(time.time() * 1000),
-            "text": "Hello contacts from Linux"
+            "action": "delivery_item", "id": post_id,
+            "ciphertext": base64.b64encode(bytes.fromhex(sealed["ciphertext"])).decode()
         }) + "\n")
         native.stdin.flush()
-        social_events = {}
-        while len(social_events) < 2:
+        while not (delivered and acknowledged):
             event = events.get(timeout=20)
-            kind = event.get("event")
-            if kind in ("delivery_ready", "delivery_ack_sent"):
-                continue
-            if kind == "delivery_frame":
+            if event.get("event") == "delivery_frame":
                 handle_delivery(event)
-                continue
-            if kind not in ("social_sent", "social") or kind in social_events:
+            elif event.get("event") not in PROGRESS:
                 raise RuntimeError(f"Unexpected social exchange event: {event}")
-            social_events[kind] = event
-        if social_events["social"].get("text") != "Hello from Android contacts":
-            raise RuntimeError(f"Unexpected Android social post: {social_events['social']}")
         output, error = instrumentation.communicate(timeout=30)
-        if instrumentation.returncode != 0 or "result=PASS:" not in output or not delivered:
+        if instrumentation.returncode != 0 or "result=PASS:" not in output:
             raise RuntimeError(f"Android interoperability failed: {output} {error}")
-        print("PASS: native backend and Android exchanged live and authenticated queued social posts")
+        print("PASS: native backend and Android exchanged live messages and authenticated queued social posts")
     finally:
         if instrumentation is not None and instrumentation.poll() is None:
             instrumentation.kill()

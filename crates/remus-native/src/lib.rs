@@ -1,6 +1,7 @@
-//! Native TCP transport for the experimental Remus session protocol.
+//! Sessions of the experimental Remus protocol over TCP or a relay bridge.
 //!
-//! Voice media and call management are not implemented here.
+//! They carry live messages, queued deliveries with their acknowledgements and
+//! call signals. Voice media is not handled here.
 
 pub mod relay;
 
@@ -17,6 +18,8 @@ const MAX_MESSAGE: usize = 4096;
 const MAX_DELIVERY_FRAME: usize = 24_576;
 const MAX_CALL_FRAME: usize = 16_384;
 const MAX_FRAME: usize = u16::MAX as usize;
+/// A contact that takes no data for this long is gone.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(45);
 const CALL_PREFIX: &str = "\0tabula-remus-call:1:";
 const DELIVERY_PREFIX: &str = "\0tabula-remus-delivery:1:";
 const SOCIAL_PREFIX: &str = "\0tabula-remus-social:1:";
@@ -42,7 +45,6 @@ pub enum Incoming {
         kind: String,
         payload: String,
     },
-    UnsupportedDelivery,
     DeliveryFrame(String),
     Social {
         timestamp: u64,
@@ -58,12 +60,15 @@ pub struct Sender {
 pub struct Receiver {
     stream: TransportStream,
     session: Arc<Mutex<Session>>,
+    first: Option<Incoming>,
 }
 
 /// Establish an authenticated session with a previously verified peer key.
 ///
 /// The returned sender and receiver can be used from separate threads. Any
-/// transport or session failure shuts down both directions.
+/// transport or session failure shuts down both directions. A responder also
+/// waits for the first message, because the initiator's part of the handshake
+/// could be a replay.
 pub fn establish(
     stream: TcpStream,
     identity: &Identity,
@@ -193,15 +198,22 @@ fn establish_stream(
             }
         }
         let session = Arc::new(Mutex::new(handshake.finish().map_err(protocol_error)?));
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
-        Ok((
-            Sender {
-                stream: stream.try_clone()?,
-                session: Arc::clone(&session),
-            },
-            Receiver { stream, session },
-        ))
+        let sender = Sender {
+            stream: stream.try_clone()?,
+            session: Arc::clone(&session),
+        };
+        let mut receiver = Receiver {
+            stream,
+            session,
+            first: None,
+        };
+        if role == Role::Responder {
+            let frame = read_handshake_frame(&mut receiver.stream, deadline)?;
+            receiver.first = Some(receiver.open(&frame)?);
+        }
+        receiver.stream.set_read_timeout(None)?;
+        receiver.stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        Ok((sender, receiver))
     })()
 }
 
@@ -215,23 +227,10 @@ impl Sender {
         self.send_frame(message)
     }
 
-    pub fn send_social(&mut self, timestamp: u64, text: &str) -> io::Result<()> {
-        if timestamp == 0 || text.is_empty() {
-            return Err(invalid(
-                "Social posts require a timestamp and nonempty text",
-            ));
-        }
-        let frame = format!("{SOCIAL_PREFIX}{timestamp}:{text}");
-        if frame.len() > MAX_MESSAGE {
-            return Err(invalid("Social post exceeds 4096 bytes"));
-        }
-        self.send_frame(&frame)
-    }
-
     pub fn send_delivery_item(&mut self, id: &str, ciphertext: &str) -> io::Result<()> {
         let frame = format!("{DELIVERY_PREFIX}item:{id}:{ciphertext}");
         if !valid_delivery_frame(&frame) {
-            return Err(invalid("Invalid social delivery frame"));
+            return Err(invalid("Invalid delivery item"));
         }
         self.send_frame(&frame)
     }
@@ -239,7 +238,7 @@ impl Sender {
     pub fn send_delivery_ack(&mut self, id: &str) -> io::Result<()> {
         let frame = format!("{DELIVERY_PREFIX}ack:{id}");
         if !valid_delivery_frame(&frame) {
-            return Err(invalid("Invalid social delivery acknowledgement"));
+            return Err(invalid("Invalid delivery acknowledgement"));
         }
         self.send_frame(&frame)
     }
@@ -252,13 +251,14 @@ impl Sender {
         self.send_frame(&frame)
     }
 
-    pub fn advertise_social(&mut self) -> io::Result<()> {
-        let challenge = social_challenge()?;
+    /// Announce queued deliveries. The contact answers every such notice.
+    pub fn send_hello(&mut self) -> io::Result<()> {
+        let challenge = new_challenge()?;
         self.send_frame(&format!("{HELLO}{challenge}]"))
     }
 
     pub fn confirm_compatibility(&mut self, challenge: &str) -> io::Result<()> {
-        if !valid_challenge(challenge) {
+        if !valid_id(challenge) {
             return Err(invalid("Invalid compatibility challenge"));
         }
         self.send_frame(&format!("{READY}{challenge}]"))
@@ -287,53 +287,56 @@ impl Sender {
 
 impl Receiver {
     pub fn receive(&mut self) -> io::Result<Incoming> {
-        let result = (|| {
-            let frame = read_frame(&mut self.stream)?;
-            let plaintext = self
-                .session
-                .lock()
-                .map_err(|_| invalid("Session lock poisoned"))?
-                .decrypt(&frame)
-                .map_err(protocol_error)?;
-            let text =
-                String::from_utf8(plaintext).map_err(|_| invalid("Peer sent invalid UTF-8"))?;
-            if let Some(challenge) = notice_id(&text, HELLO) {
-                Ok(Incoming::CompatibilityHello {
-                    challenge: challenge.to_owned(),
-                })
-            } else if notice(&text, READY) {
-                Ok(Incoming::CompatibilityNotice)
-            } else if text.starts_with(CALL_PREFIX) {
-                let (id, kind, payload) = parse_call_signal(&text)
-                    .ok_or_else(|| invalid("Peer sent an invalid call signal"))?;
-                Ok(Incoming::CallSignal {
-                    id: id.to_owned(),
-                    kind: kind.to_owned(),
-                    payload: payload.to_owned(),
-                })
-            } else if text.starts_with(DELIVERY_PREFIX) {
-                if valid_delivery_frame(&text) {
-                    Ok(Incoming::DeliveryFrame(text))
-                } else {
-                    Err(invalid("Peer sent an invalid delivery frame"))
-                }
-            } else if let Some((timestamp, post)) = social_post(&text) {
-                Ok(Incoming::Social {
-                    timestamp,
-                    text: post,
-                })
-            } else if text.starts_with(SOCIAL_PREFIX) {
-                Err(invalid("Peer sent an invalid social post"))
-            } else if text.is_empty() || text.len() > MAX_MESSAGE {
-                Err(invalid("Peer sent an invalid message"))
-            } else {
-                Ok(Incoming::Message(text))
-            }
-        })();
+        if let Some(first) = self.first.take() {
+            return Ok(first);
+        }
+        let result = read_frame(&mut self.stream).and_then(|frame| self.open(&frame));
         if result.is_err() {
             let _ = self.stream.shutdown(Shutdown::Both);
         }
         result
+    }
+
+    fn open(&self, frame: &[u8]) -> io::Result<Incoming> {
+        let plaintext = self
+            .session
+            .lock()
+            .map_err(|_| invalid("Session lock poisoned"))?
+            .decrypt(frame)
+            .map_err(protocol_error)?;
+        let text = String::from_utf8(plaintext).map_err(|_| invalid("Peer sent invalid UTF-8"))?;
+        if let Some(challenge) = notice_id(&text, HELLO) {
+            Ok(Incoming::CompatibilityHello {
+                challenge: challenge.to_owned(),
+            })
+        } else if notice(&text, READY) {
+            Ok(Incoming::CompatibilityNotice)
+        } else if text.starts_with(CALL_PREFIX) {
+            let (id, kind, payload) = parse_call_signal(&text)
+                .ok_or_else(|| invalid("Peer sent an invalid call signal"))?;
+            Ok(Incoming::CallSignal {
+                id: id.to_owned(),
+                kind: kind.to_owned(),
+                payload: payload.to_owned(),
+            })
+        } else if text.starts_with(DELIVERY_PREFIX) {
+            if valid_delivery_frame(&text) {
+                Ok(Incoming::DeliveryFrame(text))
+            } else {
+                Err(invalid("Peer sent an invalid delivery frame"))
+            }
+        } else if let Some((timestamp, post)) = social_post(&text) {
+            Ok(Incoming::Social {
+                timestamp,
+                text: post,
+            })
+        } else if text.starts_with(SOCIAL_PREFIX) {
+            Err(invalid("Peer sent an invalid social post"))
+        } else if text.is_empty() || text.len() > MAX_MESSAGE {
+            Err(invalid("Peer sent an invalid message"))
+        } else {
+            Ok(Incoming::Message(text))
+        }
     }
 }
 
@@ -343,20 +346,23 @@ fn notice(text: &str, prefix: &str) -> bool {
 
 fn notice_id<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let id = text.strip_prefix(prefix)?.strip_suffix(']')?;
-    valid_challenge(id).then_some(id)
+    valid_id(id).then_some(id)
 }
 
-fn valid_challenge(id: &str) -> bool {
+fn valid_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn social_challenge() -> io::Result<String> {
+/// The 13th digit tells what the sender of a notice supports. 4, from earlier
+/// Android versions and in the heartbeats of current ones: queued messages.
+/// 8: also queued feed posts. 9, from earlier Linux versions: also live posts.
+fn new_challenge() -> io::Result<String> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x90;
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -376,7 +382,7 @@ fn valid_delivery_frame(text: &str) -> bool {
         return false;
     };
     if let Some(id) = frame.strip_prefix("ack:") {
-        return valid_delivery_id(id);
+        return valid_id(id);
     }
     let Some(item) = frame.strip_prefix("item:") else {
         return false;
@@ -384,14 +390,7 @@ fn valid_delivery_frame(text: &str) -> bool {
     let Some((id, ciphertext)) = item.split_once(':') else {
         return false;
     };
-    valid_delivery_id(id) && valid_base64(ciphertext)
-}
-
-fn valid_delivery_id(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    valid_id(id) && valid_base64(ciphertext)
 }
 
 fn parse_call_signal(text: &str) -> Option<(&str, &str, &str)> {
@@ -402,7 +401,7 @@ fn parse_call_signal(text: &str) -> Option<(&str, &str, &str)> {
     let id = parts.next()?;
     let kind = parts.next()?;
     let payload = parts.next()?;
-    if !valid_delivery_id(id)
+    if !valid_id(id)
         || payload.contains('\0')
         || match kind {
             "offer" | "answer" => payload.is_empty(),
@@ -719,7 +718,7 @@ mod tests {
             let Incoming::CompatibilityHello { challenge } = receive.receive().unwrap() else {
                 panic!("expected social capability notice");
             };
-            assert_eq!(challenge.as_bytes()[12], b'9');
+            assert_eq!(challenge.as_bytes()[12], b'8');
             send.confirm_compatibility(&challenge).unwrap();
         });
         let (mut send, mut receive) = establish(
@@ -730,13 +729,13 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap();
-        send.advertise_social().unwrap();
+        send.send_hello().unwrap();
         assert_eq!(receive.receive().unwrap(), Incoming::CompatibilityNotice);
         remote.join().unwrap();
     }
 
     #[test]
-    fn authenticated_peers_exchange_social_posts() {
+    fn live_social_posts_are_received() {
         let first = Identity::generate().unwrap();
         let second = Identity::generate().unwrap();
         let first_key = first.public_key();
@@ -745,7 +744,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let remote = thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
-            let (mut send, mut receive) = establish(
+            let (_, mut receive) = establish(
                 socket,
                 &second,
                 first_key,
@@ -760,9 +759,8 @@ mod tests {
                     text: "Hello contacts".into(),
                 }
             );
-            send.send_social(1_800_000_000_001, "Hello back").unwrap();
         });
-        let (mut send, mut receive) = establish(
+        let (mut send, _) = establish(
             TcpStream::connect(address).unwrap(),
             &first,
             second_key,
@@ -770,17 +768,8 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap();
-        send.send_social(1_800_000_000_000, "Hello contacts")
+        send.send_frame(&format!("{SOCIAL_PREFIX}1800000000000:Hello contacts"))
             .unwrap();
-        assert_eq!(
-            receive.receive().unwrap(),
-            Incoming::Social {
-                timestamp: 1_800_000_000_001,
-                text: "Hello back".into(),
-            }
-        );
-        assert!(send.send_social(0, "invalid").is_err());
-        assert!(send.send_social(1, &"x".repeat(MAX_MESSAGE)).is_err());
         remote.join().unwrap();
     }
 
