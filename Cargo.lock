@@ -143,6 +143,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.6.1"
+
+[[package]]
 name = "libloading"
 version = "0.8.9"
 dependencies = [
@@ -568,6 +572,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "mobile-os-shell"
 version = "0.1.0"
 dependencies = [
+ "jpeg-encoder",
  "makepad-audio-decode",
  "makepad-civil-time",
  "makepad-widgets",

@@ -3,25 +3,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
-import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-ASSETS = (
-    "scripts/native-app-host.py", "scripts/native-app-open.py", "scripts/power-key-monitor.py", "scripts/volume-key-monitor.py", "scripts/hardware-settings.py", "scripts/clock-service.py", "scripts/courier-service.py",
-    "os/keyboard/Gboard.theme", "os/keyboard/Gboard.colors",
-    "os/oneplus12/mobile-os-power-keys.service", "os/oneplus12/mobile-os-clock.service", "os/oneplus12/mobile-os-power.rules",
-    "os/oneplus12/mobile-os-hardware.rules",
-    "os/oneplus12/mobile-os-open.desktop", "os/oneplus12/mobileos-mimeapps.list",
-    "os/oneplus12/mobileos-portals.conf",
-    "os/oneplus12/60-mobile-os-webkit-sandbox.conf",
-    "os/oneplus12/org.gnome.Settings.service",
-    "os/oneplus12/60_mobile-os-apps.gschema.override",
-    "os/virtual-phone/mobile-os-session.sh", "os/virtual-phone/set-display-mode.sh",
-    "os/virtual-phone/openbox.xml", "os/virtual-phone/dunstrc",
-    "os/themes/Tabula/gtk-3.0/gtk.css", "os/themes/Tabula/gtk-3.0/gtk-dark.css",
-    "os/themes/Tabula/gtk-4.0/gtk.css", "os/themes/Tabula/gtk-4.0/gtk-dark.css",
-)
+INSTALLER = "os/oneplus12/install-runtime.sh"
 
 
 @unittest.skipUnless(os.name == "posix", "runtime installer requires Linux/POSIX tools")
@@ -89,9 +75,9 @@ class RuntimeInstallTests(unittest.TestCase):
 ''')
         mock.chmod(0o755)
         env = dict(os.environ, PATH=f"{mock_dir}:{os.environ['PATH']}")
-        legacy = "libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2"
-        modern = "libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64"
-        mixed = "libasound2t64 libatk1.0-0 libatk-bridge2.0-0t64 libcups2"
+        legacy = "libasound2 libssl3"
+        modern = "libasound2t64 libssl3t64"
+        mixed = "libasound2t64 libssl3"
         for available in (legacy, modern, mixed):
             with self.subTest(available=available):
                 result = subprocess.run(
@@ -220,7 +206,7 @@ mount() {
         for name in ("os/oneplus12/build-rootfs.sh", "os/oneplus12/install-userspace.sh",
                      "os/virtual-phone/build-image.sh"):
             script = (ROOT / name).read_text()
-            creation = next(line for line in script.splitlines() if "useradd --create-home" in line)
+            creation = next(line for line in script.splitlines() if "useradd " in line)
             self.assertIn('--comment "Mobile User"', creation, name)
         for name in ("os/oneplus12/install-userspace.sh", "os/virtual-phone/update-runtime.sh"):
             script = (ROOT / name).read_text()
@@ -238,86 +224,124 @@ mount() {
                     self.assertEqual(result.stdout, expected)
 
     def setUp(self):
-        self.root = ROOT / (".runtime-test-" + uuid.uuid4().hex)
-        self.root.mkdir()
-        self.addCleanup(shutil.rmtree, self.root)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.source = self.root / "source"
-        for name in (*ASSETS, "os/oneplus12/install-runtime.sh"):
-            target = self.source / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, target)
-        self.installer = self.source / "os/oneplus12/install-runtime.sh"
         resources = self.source / "makepad/widgets/resources"
         resources.mkdir(parents=True)
         (resources / "font.ttf").write_bytes(b"test-resource")
-        self.destination = self.root / "target"
+        for name in ("os", "scripts"):
+            (self.source / name).symlink_to(ROOT / name)
+        self.destination = self.root / "the target"
 
-    def run_installer(self, *extra):
+    def run_installer(self, *extra, **environment):
         return subprocess.run(
-            ["sh", str(self.installer), str(self.destination), *extra],
-            capture_output=True, text=True,
+            ["sh", str(self.source / INSTALLER), str(self.destination), *extra],
+            env=dict(os.environ, **environment), capture_output=True, text=True,
         )
 
-    def test_installs_helpers_and_keyboard_without_cef(self):
+    def installed(self):
+        return {str(path.relative_to(self.destination)):
+                (path.stat().st_mode & 0o777, path.read_bytes())
+                for path in self.destination.rglob("*") if path.is_file()}
+
+    def test_installs_what_the_shell_and_the_session_use(self):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr)
-        runtime = self.destination / "usr/local/lib/mobile-os-shell/runtime"
-        for name in ("native-app-host.py", "native-app-open.py", "power-key-monitor.py", "volume-key-monitor.py", "hardware-settings.py", "clock-service.py", "courier-service.py", "keyboard/Gboard.theme", "keyboard/Gboard.colors"):
-            self.assertTrue((runtime / name).is_file())
+        installed = self.installed()
+        library = "usr/local/lib/mobile-os-shell"
+        helpers = [path for path in (ROOT / "scripts").glob("*.py")
+                   if not path.name.startswith("test-")]
+        self.assertIn("courier-service.py", [path.name for path in helpers])
+        for path in helpers:
+            self.assertEqual(installed[f"{library}/runtime/{path.name}"],
+                             (0o644, path.read_bytes()))
         for version in ("gtk-3.0", "gtk-4.0"):
             for name in ("gtk.css", "gtk-dark.css"):
-                installed = runtime / "themes" / "Tabula" / version / name
-                self.assertEqual(installed.read_bytes(),
-                                 (self.source / "os/themes/Tabula" / version / name).read_bytes())
-        self.assertTrue((self.destination / "etc/systemd/system/mobile-os-power-keys.service").is_file())
-        self.assertTrue((self.destination / "etc/systemd/system/mobile-os-clock.service").is_file())
-        self.assertTrue((self.destination / "usr/local/lib/mobile-os-shell/dunstrc").is_file())
-        self.assertTrue((self.destination / "usr/local/lib/mobile-os-shell/set-display-mode.sh").is_file())
-        self.assertTrue((self.destination / "etc/polkit-1/rules.d/50-mobile-os-power.rules").is_file())
-        self.assertTrue((self.destination / "etc/polkit-1/rules.d/50-mobile-os-hardware.rules").is_file())
-        self.assertFalse((runtime / "cef").exists())
-        self.assertTrue((self.destination / "usr/share/applications/mobile-os-open.desktop").is_file())
-        self.assertTrue((self.destination / "etc/xdg/mobileos-mimeapps.list").is_file())
-        self.assertTrue((self.destination / "etc/xdg/xdg-desktop-portal/mobileos-portals.conf").is_file())
-        settings = self.destination / "usr/local/share/dbus-1/services/org.gnome.Settings.service"
-        self.assertIn("native-app-open.py --service org.gnome.Settings", settings.read_text())
-        sandbox = self.destination / "etc/sysctl.d/60-mobile-os-webkit-sandbox.conf"
-        self.assertIn("-kernel.apparmor_restrict_unprivileged_userns = 0", sandbox.read_text())
-        web = self.destination / "usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override"
-        self.assertIn("ask-for-default=false", web.read_text())
+                self.assertEqual(
+                    installed[f"{library}/runtime/themes/Tabula/{version}/{name}"][1],
+                    (ROOT / "os/themes/Tabula" / version / name).read_bytes())
+        for name in ("mobile-os-session.sh", "set-display-mode.sh"):
+            self.assertEqual(installed[f"{library}/{name}"][0], 0o755)
+        for name in (f"{library}/runtime/keyboard/Gboard.theme",
+                     f"{library}/runtime/keyboard/Gboard.colors",
+                     f"{library}/openbox.xml", f"{library}/dunstrc",
+                     f"{library}/assets/makepad_widgets/resources/font.ttf",
+                     "etc/systemd/system/mobile-os-power-keys.service",
+                     "etc/systemd/system/mobile-os-clock.service",
+                     "etc/polkit-1/rules.d/50-mobile-os-power.rules",
+                     "etc/polkit-1/rules.d/50-mobile-os-hardware.rules",
+                     "etc/xdg/mobileos-mimeapps.list",
+                     "etc/xdg/xdg-desktop-portal/mobileos-portals.conf",
+                     "usr/share/applications/mobile-os-open.desktop"):
+            self.assertIn(name, installed)
+        for name, text in (
+            ("usr/local/share/dbus-1/services/org.gnome.Settings.service",
+             b"native-app-open.py --service org.gnome.Settings"),
+            ("etc/sysctl.d/60-mobile-os-webkit-sandbox.conf",
+             b"-kernel.apparmor_restrict_unprivileged_userns = 0"),
+            ("usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override",
+             b"ask-for-default=false"),
+        ):
+            self.assertIn(text, installed[name][1])
 
-    def test_app_update_refreshes_keyboard_and_browser_defaults(self):
-        result = self.run_installer()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        theme = self.destination / "usr/local/lib/mobile-os-shell/runtime/keyboard/Gboard.theme"
-        defaults = self.destination / "usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override"
-        theme.write_text("old")
-        defaults.unlink()
-        result = self.run_installer("--app-runtime-update")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(theme.read_bytes(), (self.source / "os/keyboard/Gboard.theme").read_bytes())
-        self.assertIn("[org.gnome.Epiphany.web]", defaults.read_text())
+    def test_an_update_brings_everything_that_a_new_system_gets(self):
+        self.assertNotEqual(self.run_installer("--app-runtime-update").returncode, 0)
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(self.run_installer().returncode, 0)
+        new = self.installed()
+        for number, name in enumerate(sorted(new)):  # each is either missing or an old one
+            path = self.destination / name
+            path.unlink()
+            if number % 2:
+                path.write_text("old")
+        own = self.destination / "usr/local/lib/mobile-os-shell/runtime/own-file"
+        own.write_text("unchanged")
 
-    def test_clock_update_preserves_existing_runtime(self):
-        result = self.run_installer()
+        # The settings of the apps only count once they are compiled.
+        (self.destination / "usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml").touch()
+        programs = self.root / "bin"
+        programs.mkdir()
+        compiler = programs / "glib-compile-schemas"
+        compiler.write_text('#!/bin/sh\necho "$@" > "$COMPILED"\n')
+        compiler.chmod(0o755)
+        compiled = self.root / "compiled"
+        result = self.run_installer("--app-runtime-update", COMPILED=str(compiled),
+                                    PATH=f"{programs}:{os.environ['PATH']}")
         self.assertEqual(result.returncode, 0, result.stderr)
-        runtime = self.destination / "usr/local/lib/mobile-os-shell/runtime"
-        marker = runtime / "keep"
-        marker.write_text("unchanged")
-        (runtime / "clock-service.py").unlink()
-        notification_config = self.destination / "usr/local/lib/mobile-os-shell/dunstrc"
-        notification_config.unlink()
-        result = self.run_installer("--clock-update")
+        self.assertEqual(compiled.read_text(),
+                         f"--strict {self.destination}/usr/share/glib-2.0/schemas\n")
+        installed = self.installed()
+        self.assertEqual({name: installed.get(name) for name in new}, new)
+        self.assertEqual(own.read_text(), "unchanged")
+
+    def test_refuses_to_replace_a_system_without_being_asked(self):
+        self.assertEqual(self.run_installer().returncode, 0)
+        before = self.installed()
+        (self.destination / "etc/xdg/mobileos-mimeapps.list").write_text("own choice")
+        for options in ((), ("--unknown",)):
+            self.assertNotEqual(self.run_installer(*options).returncode, 0)
+        after = self.installed()
+        self.assertEqual(after.pop("etc/xdg/mobileos-mimeapps.list")[1], b"own choice")
+        before.pop("etc/xdg/mobileos-mimeapps.list")
+        self.assertEqual(after, before)
+
+    def test_every_installer_takes_the_one_package_list(self):
+        result = self.run_installer("--packages")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(marker.read_text(), "unchanged")
-        self.assertTrue((runtime / "clock-service.py").is_file())
-        self.assertEqual(notification_config.read_bytes(),
-                         (self.source / "os/virtual-phone/dunstrc").read_bytes())
-        self.assertNotEqual(self.run_installer().returncode, 0)
+        self.assertFalse(self.destination.exists())
+        packages = result.stdout.split()
+        self.assertEqual(sorted(packages), sorted(set(packages)))
+        for name in packages:
+            self.assertRegex(name, r"^[a-z0-9][a-z0-9.+-]+$")
+        for name in ("oneplus12/install-userspace.sh", "oneplus12/build-rootfs.sh",
+                     "virtual-phone/provision-build-root.sh", "virtual-phone/update-runtime.sh"):
+            self.assertIn('install-runtime.sh" "" --packages)', (ROOT / "os" / name).read_text())
 
     def test_missing_assets_rejected_before_writing(self):
-        (self.source / "os/keyboard/Gboard.theme").unlink()
-        self.assertNotEqual(self.run_installer().returncode, 0)
+        (self.source / "scripts").unlink()
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing runtime asset", result.stderr)
         self.assertFalse(self.destination.exists())
 
     def test_preflight_does_not_modify_destination(self):

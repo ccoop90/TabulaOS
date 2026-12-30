@@ -1,14 +1,16 @@
 pub use makepad_widgets;
 use makepad_widgets::*;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
-mod connectivity;
 mod courier;
 use courier::{Courier, Tab, Wish};
 mod file_browser;
+mod folders;
 mod list;
 mod native_apps;
 mod onboard;
@@ -18,25 +20,45 @@ mod power;
 use native_apps::NativeApps;
 mod battery;
 mod clock;
+use clock::{ClockService, ClockStatus};
 mod service;
 mod settings;
-use settings::HardwareSettings;
+use settings::{HardwareSettings, REFRESH};
 mod storage;
+mod vision;
+use vision::Vision;
 mod zephyr;
 use zephyr::Zephyr;
+use makepad_widgets::makepad_draw::text::{fonts::Fonts, rasterizer::OutlineRasterizationMode};
 use makepad_widgets::makepad_platform::{
     event::TouchState, HttpMethod, HttpRequest, NetworkResponse,
 };
-use navigation::NavigationGestureTracker;
-use storage::{DataStore, FileKind};
+use navigation::{NavigationGesture, NavigationGestureTracker, Origin, Origins, Press};
+use serde_json::Value;
+use storage::DataStore;
 
-app_main!(App);
+/// Makepad's way to start the shell. It also makes a `main` of its own, which goes unused.
+#[allow(dead_code)]
+mod program {
+    use super::*;
+    app_main!(App);
+}
+
+fn main() {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().is_some_and(|argument| argument == vision::decoder::OPTION) {
+        // Nobody listens any more if this fails.
+        let _ = vision::decoder::answer(arguments);
+        return;
+    }
+    program::app_main();
+}
 
 const HOME_APPS: [(&str, &str, &str); 13] = [
     ("courier", "Courier", "COURIER"),
     ("browser", "Browser", "BROWSER"),
     ("camera", "Camera", "CAMERA"),
-    ("photos", "Photos", "PHOTOS"),
+    ("photos", "Vision", "VISION"),
     ("maps", "Maps", "MAPS"),
     ("music", "Zephyr", "ZEPHYR"),
     ("calendar", "Calendar", "CALENDAR"),
@@ -100,11 +122,7 @@ struct ShellColors {
     toolbar: Vec4,
 }
 
-fn shell_colors(_cx: &mut Cx) -> ShellColors {
-    shell_colors_dark()
-}
-
-fn shell_colors_dark() -> ShellColors {
+fn shell_colors() -> ShellColors {
     ShellColors {
         background: vec4(16.0 / 255.0, 17.0 / 255.0, 20.0 / 255.0, 1.0),
         text: vec4(236.0 / 255.0, 234.0 / 255.0, 228.0 / 255.0, 1.0),
@@ -117,11 +135,11 @@ fn shell_colors_dark() -> ShellColors {
 script_mod! {
     use mod.prelude.widgets.*
 
-    let ShellBg = #(shell_colors(vm.cx_mut()).background)
-    let ShellText = #(shell_colors(vm.cx_mut()).text)
-    let ShellHover = #(shell_colors(vm.cx_mut()).hover)
-    let ShellLine = #(shell_colors(vm.cx_mut()).line)
-    let ShellToolbar = #(shell_colors(vm.cx_mut()).toolbar)
+    let ShellBg = #(shell_colors().background)
+    let ShellText = #(shell_colors().text)
+    let ShellHover = #(shell_colors().hover)
+    let ShellLine = #(shell_colors().line)
+    let ShellToolbar = #(shell_colors().toolbar)
     let SlateGraphite = #x1b1e24
     let SlateAmber = #xd49a42
     let SlateSteel = #x283645
@@ -131,33 +149,6 @@ script_mod! {
     // Remus's palette; its background, ink and lines are already the shell's.
     let RemusPanel = #x17191e
     let RemusSecondary = #xa3a8b3
-
-    let CalendarDay = View{
-        width: Fill
-        height: Fill
-        align: Align{x: 0.5 y: 0.5}
-        show_bg: true
-        draw_bg +: {
-            today: uniform(0.0)
-            pixel: fn() {
-                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                let r = min(self.rect_size.x, self.rect_size.y) * 0.42
-                sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, r)
-                sdf.fill(vec4(0.53, 0.81, 0.98, self.today))
-                return sdf.result
-            }
-        }
-        text := Label{
-            width: Fit
-            height: Fit
-            margin: Inset{top: -2}
-            text: ""
-            draw_text +: {
-                color: ShellText
-                text_style: theme.font_regular{font_size: 13}
-            }
-        }
-    }
 
     // On a touchscreen a tile is only lit while a finger is on it. Any longer, and the
     // app that covers it would stop the fade half way and leave it lit for good.
@@ -280,6 +271,9 @@ script_mod! {
         }
     }
 
+    // Settings answers right below the buttons that were pressed.
+    let SettingsAnswer = Label{visible: false width: Fill height: Fit max_lines: 80 text: ""}
+
     // One of the states in the Settings slate.
     let RadioState = View{
         width: Fill height: Fit flow: Down spacing: 2
@@ -306,8 +300,6 @@ script_mod! {
             text_style: theme.font_bold{font_size: 14}
         }
     }
-
-    // Gboard-style dark keys: rounded, flat, no underline.
 
     let AppTextInput = TextInput{
         height: 48
@@ -383,7 +375,7 @@ script_mod! {
     mod.widgets.StoredFileBrowser = set_type_default() do mod.widgets.StoredFileBrowserBase{
         width: Fill
         height: Fill
-        file_items := PortalList{
+        PortalList{
             width: Fill
             height: Fill
             CalendarFileRow := View{width: Fill height: 64 flow: Down padding: 6
@@ -425,6 +417,12 @@ script_mod! {
                 return sdf.result
             }
         }
+    }
+
+    let SlateBack = SlateTab{
+        align: Align{x: 0.0 y: 0.5}
+        padding: Inset{left: 12 right: 12}
+        draw_text +: {text_style: theme.font_bold{font_size: 13}}
     }
 
     // Not a button: one would keep the list from scrolling under a finger.
@@ -509,6 +507,187 @@ script_mod! {
         }
     }
 
+    let SlateProgress = View{
+        width: Fill height: 40
+        show_bg: true
+        draw_bg +: {
+            progress: uniform(0.0)
+            surface: uniform(RemusPanel)
+            track: uniform(ShellLine)
+            ink: uniform(SlateAmber)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                sdf.fill(self.surface)
+                let middle = self.rect_size.y * 0.5
+                sdf.rect(0.0, middle - 1.0, self.rect_size.x, 2.0)
+                sdf.fill(self.track)
+                sdf.rect(0.0, middle - 1.0, self.rect_size.x * self.progress, 2.0)
+                sdf.fill(self.ink)
+                sdf.rect((self.rect_size.x - 10.0) * self.progress, middle - 5.0, 10.0, 10.0)
+                sdf.fill(self.ink)
+                return sdf.result
+            }
+        }
+    }
+
+    let SlatePlay = SlateControl{
+        draw_bg +: {
+            playing: uniform(0.0)
+            surface: uniform(SlateAmber)
+            pressed: uniform(ShellHover)
+            ink: uniform(ShellBg)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                sdf.fill(mix(self.surface, self.pressed, self.down))
+                let x = self.rect_size.x * 0.5
+                let y = self.rect_size.y * 0.5
+                if self.playing > 0.5 {
+                    sdf.rect(x - 10.0, y - 13.0, 7.0, 26.0)
+                    sdf.fill(self.ink)
+                    sdf.rect(x + 3.0, y - 13.0, 7.0, 26.0)
+                    sdf.fill(self.ink)
+                } else {
+                    sdf.move_to(x - 9.0, y - 13.0)
+                    sdf.line_to(x + 12.0, y)
+                    sdf.line_to(x - 9.0, y + 13.0)
+                    sdf.close_path()
+                    sdf.fill(self.ink)
+                }
+                return sdf.result
+            }
+        }
+    }
+
+    let SlateNote = Label{
+        visible: false
+        width: Fill height: Fit
+        draw_text +: {color: SlateAmber text_style: theme.font_regular{font_size: 11}}
+    }
+
+    // The page shows through where a picture is transparent.
+    set_type_default() do #(vision::grid::DrawPicture::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        picture: texture_2d(float)
+        shown: 0.0
+        turn: 0.0
+        mirror: 0.0
+        pressed: 0.0
+        from: vec2(0.0, 0.0)
+        span: vec2(1.0, 1.0)
+        empty: uniform(RemusPanel)
+        line: uniform(SlateAmber)
+        pixel: fn() {
+            if self.shown < 0.5 {
+                return self.empty
+            }
+            let mut at = self.pos
+            if self.mirror > 0.5 {
+                at = vec2(1.0 - at.x, at.y)
+            }
+            if self.turn > 2.5 {
+                at = vec2(1.0 - at.y, at.x)
+            } else if self.turn > 1.5 {
+                at = vec2(1.0 - at.x, 1.0 - at.y)
+            } else if self.turn > 0.5 {
+                at = vec2(at.y, 1.0 - at.x)
+            }
+            let color = self.picture.sample_as_bgra(self.from + at * self.span)
+            let edge = min(self.pos, vec2(1.0, 1.0) - self.pos) * self.rect_size
+            if self.pressed > 0.5 && min(edge.x, edge.y) < 3.0 {
+                return self.line
+            }
+            return Pal.premul(color)
+        }
+    }
+
+    mod.widgets.VisionTilesBase = #(vision::grid::VisionTiles::register_widget(vm))
+    let VisionTiles = mod.widgets.VisionTilesBase{
+        width: Fill
+        height: Fit
+        margin: Inset{bottom: 4}
+        draw_shade +: {color: #x101114cc}
+        draw_mark +: {color: ShellText text_style: theme.font_bold{font_size: 9}}
+        draw_name +: {color: ShellText text_style: theme.font_bold{font_size: 12}}
+        draw_detail +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+    }
+
+    mod.widgets.VisionGridBase = #(vision::grid::VisionGrid::register_widget(vm))
+    mod.widgets.VisionGrid = set_type_default() do mod.widgets.VisionGridBase{
+        width: Fill
+        height: Fill
+        rows := PortalList{
+            width: Fill
+            height: Fill
+            HeadingRow := View{
+                width: Fill height: 40 align: Align{y: 0.5}
+                heading := Label{
+                    width: Fill height: Fit
+                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 11}}
+                }
+            }
+            TilesRow := VisionTiles{}
+        }
+    }
+
+    mod.widgets.VisionStageBase = #(vision::stage::VisionStage::register_widget(vm))
+    mod.widgets.VisionStage = set_type_default() do mod.widgets.VisionStageBase{
+        width: Fill
+        height: Fill
+        draw_back +: {color: ShellBg}
+        draw_play +: {
+            surface: uniform(SlateAmber)
+            ink: uniform(ShellBg)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                sdf.fill(self.surface)
+                let x = self.rect_size.x * 0.5
+                let y = self.rect_size.y * 0.5
+                sdf.move_to(x - 9.0, y - 13.0)
+                sdf.line_to(x + 12.0, y)
+                sdf.line_to(x - 9.0, y + 13.0)
+                sdf.close_path()
+                sdf.fill(self.ink)
+                return sdf.result
+            }
+        }
+        movie: mod.widgets.Video{
+            show_controls: false
+            draw_error_bg +: {pixel: fn() {return #0000}}
+            draw_error_text +: {color: #0000}
+            draw_bg +: {
+                turn: uniform(0.0)
+                pixel: fn() {
+                    let mut at = self.pos
+                    if self.turn > 2.5 {
+                        at = vec2(1.0 - at.y, at.x)
+                    } else if self.turn > 1.5 {
+                        at = vec2(1.0 - at.x, 1.0 - at.y)
+                    } else if self.turn > 0.5 {
+                        at = vec2(at.y, 1.0 - at.x)
+                    }
+                    if self.yuv_enabled > 0.5 {
+                        return self.sample_yuv(at)
+                    } else if self.video_rgba_2d > 0.5 {
+                        return self.video_texture_2d.sample(at)
+                    }
+                    return self.sample_oes(at)
+                }
+            }
+        }
+    }
+
+    // The parts of an email.
+    let SlateLines = View{
+        width: Fill height: Fit
+        row_title := Label{
+            width: Fill height: Fit
+            draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+        }
+    }
+
     let SlateBubble = View{
         width: Fill height: Fit
         RoundedView{
@@ -546,6 +725,19 @@ script_mod! {
             PressedRow := SlateRow{surface +: {draw_bg +: {surface: uniform(ShellHover)}}}
             ReceivedRow := SlateBubble{padding: Inset{right: 48 bottom: 8}}
             SentRow := SlateBubble{padding: Inset{left: 48 bottom: 8}}
+            SubjectRow := SlateLines{
+                padding: 12
+                row_title +: {draw_text +: {text_style: theme.font_bold{font_size: 17}}}
+            }
+            SenderRow := SlateLines{
+                padding: Inset{left: 12 right: 12 bottom: 15}
+                row_title +: {draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}}
+            }
+            // One row follows the next like the lines within them.
+            LinesRow := SlateLines{
+                padding: Inset{left: 12 right: 12}
+                row_title +: {padding: theme.mspace_1{top: 0 bottom: 2}}
+            }
         }
     }
 
@@ -605,21 +797,12 @@ script_mod! {
                             flow: Right
                             spacing: 8
 
-                            header_time_column := View{
+                            View{
                                 width: Fill
                                 height: Fit
                                 flow: Down
                                 spacing: 2
 
-                                Label{
-                                    visible: false
-                                    padding: 0
-                                    text: "MOBILE OS"
-                                    draw_text +: {
-                                        color: ShellText
-                                        text_style: theme.font_bold{font_size: 11}
-                                    }
-                                }
                                 time_label := ClockLink{
                                     text: "9:41 AM"
                                     draw_text +: {
@@ -630,135 +813,6 @@ script_mod! {
                                 home_date := Label{
                                     width: Fill height: 24 text: ""
                                     draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 15}}
-                                }
-                            }
-                            weather_box := View{
-                                visible: false
-                                width: 144
-                                height: 100
-                                flow: Right
-                                align: Align{y: 0.5}
-                                spacing: 0
-                                weather_icon := View{
-                                    width: 48
-                                    height: 48
-                                    margin: Inset{left: 4}
-                                    show_bg: true
-                                    draw_bg +: {
-                                        kind: uniform(0.0)
-                                        night: uniform(0.0)
-                                        pixel: fn() {
-                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                                            let s = self.rect_size.x
-                                            let sun = #xffc233
-                                            let moon = #xe8e2c0
-                                            let cloud = #xc9ced6
-                                            let dark = #x7b8290
-                                            let k = self.kind
-                                            if k < 6.5 {
-                                                var cx = 0.5
-                                                var cy = 0.5
-                                                var r = 0.24
-                                                if k > 0.5 {
-                                                    cx = 0.3
-                                                    cy = 0.3
-                                                    r = 0.15
-                                                }
-                                                if self.night > 0.5 {
-                                                    sdf.circle(s * cx, s * cy, s * r)
-                                                    sdf.circle(s * (cx + r * 0.55), s * (cy - r * 0.3), s * r * 0.85)
-                                                    sdf.subtract()
-                                                    sdf.fill(moon)
-                                                } else {
-                                                    sdf.circle(s * cx, s * cy, s * r)
-                                                    sdf.fill(sun)
-                                                    sdf.circle(s * cx, s * cy, s * r * 1.45)
-                                                    sdf.stroke(vec4(1.0, 0.76, 0.2, 0.45), s * 0.05)
-                                                }
-                                            }
-                                            if k > 0.5 {
-                                                var c = cloud
-                                                if k > 6.5 {
-                                                    c = dark
-                                                }
-                                                var y = -0.08
-                                                if k < 1.5 {
-                                                    y = 0.1
-                                                }
-                                                sdf.circle(s * 0.34, s * (0.58 + y), s * 0.14)
-                                                sdf.fill(c)
-                                                sdf.circle(s * 0.52, s * (0.5 + y), s * 0.19)
-                                                sdf.fill(c)
-                                                sdf.circle(s * 0.7, s * (0.6 + y), s * 0.13)
-                                                sdf.fill(c)
-                                                sdf.box(s * 0.3, s * (0.6 + y), s * 0.45, s * 0.13, s * 0.05)
-                                                sdf.fill(c)
-                                                if k > 2.5 {
-                                                    if k < 3.5 {
-                                                        sdf.box(s * 0.2, s * 0.8, s * 0.6, s * 0.04, s * 0.02)
-                                                        sdf.fill(vec4(0.8, 0.82, 0.86, 0.8))
-                                                        sdf.box(s * 0.28, s * 0.9, s * 0.5, s * 0.04, s * 0.02)
-                                                        sdf.fill(vec4(0.8, 0.82, 0.86, 0.6))
-                                                    }
-                                                    if k > 3.5 {
-                                                        if k < 4.5 {
-                                                            sdf.box(s * 0.3, s * 0.78, s * 0.05, s * 0.14, s * 0.02)
-                                                            sdf.fill(#x4aa3ff)
-                                                            sdf.box(s * 0.5, s * 0.8, s * 0.05, s * 0.14, s * 0.02)
-                                                            sdf.fill(#x4aa3ff)
-                                                            sdf.box(s * 0.7, s * 0.78, s * 0.05, s * 0.14, s * 0.02)
-                                                            sdf.fill(#x4aa3ff)
-                                                        }
-                                                    }
-                                                    if k > 4.5 {
-                                                        if k < 5.5 {
-                                                            sdf.circle(s * 0.32, s * 0.84, s * 0.04)
-                                                            sdf.fill(#xffffff)
-                                                            sdf.circle(s * 0.5, s * 0.9, s * 0.04)
-                                                            sdf.fill(#xffffff)
-                                                            sdf.circle(s * 0.68, s * 0.84, s * 0.04)
-                                                            sdf.fill(#xffffff)
-                                                        }
-                                                    }
-                                                    if k > 5.5 {
-                                                        sdf.box(s * 0.26, s * 0.78, s * 0.05, s * 0.14, s * 0.02)
-                                                        sdf.fill(#x4aa3ff)
-                                                        sdf.box(s * 0.72, s * 0.78, s * 0.05, s * 0.14, s * 0.02)
-                                                        sdf.fill(#x4aa3ff)
-                                                        sdf.box(s * 0.5, s * 0.66, s * 0.1, s * 0.12, s * 0.02)
-                                                        sdf.fill(sun)
-                                                        sdf.box(s * 0.44, s * 0.76, s * 0.1, s * 0.12, s * 0.02)
-                                                        sdf.fill(sun)
-                                                        sdf.box(s * 0.4, s * 0.86, s * 0.08, s * 0.1, s * 0.02)
-                                                        sdf.fill(sun)
-                                                    }
-                                                }
-                                            }
-                                            return sdf.result
-                                        }
-                                    }
-                                }
-                                weather_widget := Button{
-                                    reset_hover_on_click: true
-                                    width: Fill
-                                    height: Fill
-                                    text: "Weather\nLoading..."
-                                    draw_text +: {
-                                        color: ShellText
-                                        color_hover: ShellText
-                                        color_down: ShellText
-                                        text_style: theme.font_bold{font_size: 10}
-                                    }
-                                    draw_bg +: {
-                                        color: uniform(vec4(0.0, 0.0, 0.0, 0.0))
-                                        color_hover: uniform(vec4(0.0, 0.0, 0.0, 0.0))
-                                        color_down: uniform(vec4(0.0, 0.0, 0.0, 0.0))
-                                        border_color: uniform(vec4(0.0, 0.0, 0.0, 0.0))
-                                        border_color_hover: uniform(vec4(0.0, 0.0, 0.0, 0.0))
-                                        border_color_down: uniform(vec4(0.0, 0.0, 0.0, 0.0))
-                                        border_radius: uniform(8.0)
-                                        border_size: uniform(0.0)
-                                    }
                                 }
                             }
                         }
@@ -809,7 +863,7 @@ script_mod! {
                                     width: Fill
                                     height: 28
                                     max_lines: 2
-                                    text: "Saved event files. Select one to preview."
+                                    text: "Saved events."
                                     draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 12}}
                                 }
                                 calendar_files_browser := mod.widgets.StoredFileBrowser{
@@ -831,8 +885,8 @@ script_mod! {
                                 }
                                 Label{
                                     width: Fill
-                                    height: 44
-                                    text: "Alerts need the clock service and a display session. Device wake is not supported."
+                                    height: Fit
+                                    text: "An alarm or timer rings while the phone is on, until you answer it or ten minutes have passed."
                                     draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
                                 }
                                 timer_seconds_input := AppTextInput{
@@ -875,8 +929,7 @@ script_mod! {
                                 }
                                 Label{
                                     width: Fill
-                                    height: 84
-                                    max_lines: 4
+                                    height: Fit
                                     text: "Conditions are the latest observation from the nearest National Weather Service station (US ZIP codes). Enter a US ZIP code, or use your approximate location."
                                     draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
                                 }
@@ -928,12 +981,7 @@ script_mod! {
                             }
                             View{
                                 width: Fill height: Fit flow: Right
-                                courier_back := SlateTab{
-                                    visible: false
-                                    align: Align{x: 0.0 y: 0.5}
-                                    padding: Inset{left: 12 right: 12}
-                                    draw_text +: {text_style: theme.font_bold{font_size: 13}}
-                                }
+                                courier_back := SlateBack{visible: false}
                                 courier_delete_thread := SlateTab{visible: false width: 80 text: "DELETE"}
                                 courier_edit_person := SlateTab{visible: false width: 64 text: "EDIT"}
                                 courier_call_person := SlateTab{visible: false width: 72 text: "CALL"}
@@ -1073,24 +1121,6 @@ script_mod! {
                                 }
                                 courier_accounts := SlatePrimary{visible: false text: "OPEN ONLINE ACCOUNTS"}
                             }
-                            courier_mail := ScrollYView{
-                                visible: false
-                                width: Fill height: Fill flow: Down spacing: 12 padding: 12
-                                scroll_bars.scroll_bar_y.show_handle: false
-                                scroll_bars.scroll_bar_y.mouse_drag_children: true
-                                courier_mail_subject := Label{
-                                    width: Fill height: Fit
-                                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 17}}
-                                }
-                                courier_mail_from := Label{
-                                    width: Fill height: Fit
-                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
-                                }
-                                courier_mail_body := Label{
-                                    width: Fill height: Fit
-                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
-                                }
-                            }
                             courier_files_box := View{
                                 visible: false
                                 width: Fill height: 64
@@ -1160,12 +1190,7 @@ script_mod! {
                                 zephyr_tab_albums := SlateTab{text: "ALBUMS"}
                                 zephyr_tab_artists := SlateTab{text: "ARTISTS"}
                             }
-                            zephyr_group_back := SlateTab{
-                                visible: false
-                                align: Align{x: 0.0 y: 0.5}
-                                padding: Inset{left: 12 right: 12}
-                                draw_text +: {text_style: theme.font_bold{font_size: 13}}
-                            }
+                            zephyr_group_back := SlateBack{visible: false}
                             zephyr_list := mod.widgets.SlateList{}
                             zephyr_empty := View{
                                 visible: false
@@ -1199,29 +1224,7 @@ script_mod! {
                                     width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
                                     draw_text +: {color: SlateAmber text_style: theme.font_regular{font_size: 11}}
                                 }
-                                zephyr_progress := View{
-                                    width: Fill height: 40
-                                    show_bg: true
-                                    draw_bg +: {
-                                        progress: uniform(0.0)
-                                        surface: uniform(RemusPanel)
-                                        track: uniform(ShellLine)
-                                        ink: uniform(SlateAmber)
-                                        pixel: fn() {
-                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                                            sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
-                                            sdf.fill(self.surface)
-                                            let middle = self.rect_size.y * 0.5
-                                            sdf.rect(0.0, middle - 1.0, self.rect_size.x, 2.0)
-                                            sdf.fill(self.track)
-                                            sdf.rect(0.0, middle - 1.0, self.rect_size.x * self.progress, 2.0)
-                                            sdf.fill(self.ink)
-                                            sdf.rect((self.rect_size.x - 10.0) * self.progress, middle - 5.0, 10.0, 10.0)
-                                            sdf.fill(self.ink)
-                                            return sdf.result
-                                        }
-                                    }
-                                }
+                                zephyr_progress := SlateProgress{}
                                 View{
                                     width: Fill height: Fit flow: Right
                                     zephyr_elapsed := Label{
@@ -1256,34 +1259,7 @@ script_mod! {
                                             }
                                         }
                                     }
-                                    zephyr_play := SlateControl{
-                                        draw_bg +: {
-                                            playing: uniform(0.0)
-                                            surface: uniform(SlateAmber)
-                                            pressed: uniform(ShellHover)
-                                            ink: uniform(ShellBg)
-                                            pixel: fn() {
-                                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                                                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
-                                                sdf.fill(mix(self.surface, self.pressed, self.down))
-                                                let x = self.rect_size.x * 0.5
-                                                let y = self.rect_size.y * 0.5
-                                                if self.playing > 0.5 {
-                                                    sdf.rect(x - 10.0, y - 13.0, 7.0, 26.0)
-                                                    sdf.fill(self.ink)
-                                                    sdf.rect(x + 3.0, y - 13.0, 7.0, 26.0)
-                                                    sdf.fill(self.ink)
-                                                } else {
-                                                    sdf.move_to(x - 9.0, y - 13.0)
-                                                    sdf.line_to(x + 12.0, y)
-                                                    sdf.line_to(x - 9.0, y + 13.0)
-                                                    sdf.close_path()
-                                                    sdf.fill(self.ink)
-                                                }
-                                                return sdf.result
-                                            }
-                                        }
-                                    }
+                                    zephyr_play := SlatePlay{}
                                     zephyr_next := SlateControl{
                                         draw_bg +: {
                                             pixel: fn() {
@@ -1304,6 +1280,145 @@ script_mod! {
                                         }
                                     }
                                     zephyr_repeat := SlateControl{text: "REPEAT\nOFF"}
+                                }
+                            }
+                        }
+
+                        vision_panel := View{
+                            visible: false
+                            clip_x: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 8
+                            vision_library := View{
+                                width: Fill height: Fill flow: Down spacing: 8
+                                View{
+                                    width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                    Label{
+                                        width: Fill height: Fit
+                                        text: "TABULA VISION"
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                    }
+                                    vision_summary := Label{
+                                        width: Fit height: Fit text: ""
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+                                    }
+                                }
+                                View{
+                                    width: Fill height: 48 flow: Right
+                                    vision_tab_all := SlateTab{text: "ALL"}
+                                    vision_tab_photos := SlateTab{text: "PHOTOS"}
+                                    vision_tab_videos := SlateTab{text: "VIDEOS"}
+                                    vision_tab_albums := SlateTab{text: "ALBUMS"}
+                                }
+                                vision_album_back := SlateBack{visible: false}
+                                vision_note := SlateNote{}
+                                vision_grid := mod.widgets.VisionGrid{}
+                                vision_empty := View{
+                                    visible: false
+                                    width: Fill height: Fill padding: 12
+                                    vision_empty_text := Label{
+                                        width: Fill height: Fit
+                                        draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+                                    }
+                                }
+                                vision_camera := SlatePrimary{text: "CAMERA"}
+                                vision_empty_trash := SlateControl{visible: false height: 48 draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                            }
+                            vision_look := View{
+                                visible: false
+                                clip_x: false
+                                width: Fill height: Fill flow: Down spacing: 8
+                                vision_back := SlateBack{}
+                                // Pictures reach the edges of the screen.
+                                vision_stage := mod.widgets.VisionStage{margin: Inset{left: -16 right: -16}}
+                                vision_view_note := SlateNote{}
+                                vision_film := View{
+                                    visible: false
+                                    width: Fill height: Fit flow: Down
+                                    vision_progress := SlateProgress{draw_bg +: {surface: uniform(ShellBg)}}
+                                    View{
+                                        width: Fill height: Fit flow: Right
+                                        vision_elapsed := Label{
+                                            width: Fit height: Fit text: "0:00"
+                                            draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                        }
+                                        View{width: Fill height: 1}
+                                        vision_length := Label{
+                                            width: Fit height: Fit text: ""
+                                            draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                        }
+                                    }
+                                }
+                                vision_detail := Label{
+                                    width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+                                }
+                                vision_actions := View{
+                                    width: Fill height: 56 flow: Right spacing: 4
+                                    vision_email := SlateControl{text: "EMAIL"}
+                                    vision_restore := SlateControl{visible: false text: "RESTORE"}
+                                    vision_turn := SlateControl{text: "TURN"}
+                                    vision_play := SlatePlay{visible: false}
+                                    vision_sound := SlateControl{visible: false text: "SOUND\nON"}
+                                    vision_delete := SlateControl{text: "DELETE"}
+                                }
+                            }
+                            vision_lens := View{
+                                visible: false
+                                clip_x: false
+                                width: Fill height: Fill flow: Down spacing: 8
+                                View{
+                                    width: Fill height: 48 flow: Overlay
+                                    vision_lens_back := SlateBack{text: "←  Camera"}
+                                    View{
+                                        width: Fill height: Fill align: Align{x: 1.0 y: 0.5} padding: Inset{right: 12}
+                                        vision_lens_time := Label{
+                                            width: Fit height: Fit
+                                            draw_text +: {color: SlateAmber text_style: theme.font_bold{font_size: 12}}
+                                        }
+                                    }
+                                }
+                                vision_finder := mod.widgets.VisionStage{margin: Inset{left: -16 right: -16}}
+                                vision_lens_note := SlateNote{}
+                                View{
+                                    width: Fill height: 48 flow: Right
+                                    vision_photo_mode := SlateTab{text: "PHOTO"}
+                                    vision_video_mode := SlateTab{text: "VIDEO"}
+                                }
+                                View{
+                                    width: Fill height: 72 flow: Right spacing: 4
+                                    vision_last := SlateControl{height: Fill}
+                                    vision_shutter := SlateControl{
+                                        height: Fill
+                                        draw_bg +: {
+                                            filming: uniform(0.0)
+                                            recording: uniform(0.0)
+                                            ready: uniform(0.0)
+                                            faint: uniform(ShellLine)
+                                            amber: uniform(SlateAmber)
+                                            pixel: fn() {
+                                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                                                sdf.fill(mix(self.surface, self.pressed, self.down))
+                                                let x = self.rect_size.x * 0.5
+                                                let y = self.rect_size.y * 0.5
+                                                sdf.circle(x, y, 28.0)
+                                                sdf.stroke(mix(self.faint, self.ink, self.ready), 2.0)
+                                                if self.recording > 0.5 {
+                                                    sdf.rect(x - 10.0, y - 10.0, 20.0, 20.0)
+                                                } else if self.filming > 0.5 {
+                                                    sdf.circle(x, y, 12.0)
+                                                } else {
+                                                    sdf.circle(x, y, 23.0)
+                                                }
+                                                sdf.fill(mix(self.faint, self.amber, self.ready))
+                                                return sdf.result
+                                            }
+                                        }
+                                    }
+                                    vision_flip := SlateControl{height: Fill}
                                 }
                             }
                         }
@@ -1329,38 +1444,6 @@ script_mod! {
                                     color_down: uniform(SlateIndigo)
                                 }
                                 text: "NEXT EVENT"
-                            }
-                            View{
-                                visible: false
-                                width: Fill
-                                height: 22
-                                flow: Right
-                                sunday_label := Label{width: Fill align: Align{x: 0.5 y: 0.5} text: "Su" draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 11}}}
-                                monday_label := Label{width: Fill align: Align{x: 0.5 y: 0.5} text: "Mo" draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 11}}}
-                                tuesday_label := Label{width: Fill align: Align{x: 0.5 y: 0.5} text: "Tu" draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 11}}}
-                                wednesday_label := Label{width: Fill align: Align{x: 0.5 y: 0.5} text: "We" draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 11}}}
-                                thursday_label := Label{width: Fill align: Align{x: 0.5 y: 0.5} text: "Th" draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 11}}}
-                                friday_label := Label{width: Fill align: Align{x: 0.5 y: 0.5} text: "Fr" draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 11}}}
-                                saturday_label := Label{width: Fill align: Align{x: 0.5 y: 0.5} text: "Sa" draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 11}}}
-                            }
-                            calendar_days := View{
-                                visible: false
-                                width: Fill
-                                height: 32
-                                flow: Down
-                                spacing: 0
-                                View{width: Fill height: Fill flow: Right
-                                    day_1 := CalendarDay{} day_2 := CalendarDay{} day_3 := CalendarDay{} day_4 := CalendarDay{} day_5 := CalendarDay{} day_6 := CalendarDay{} day_7 := CalendarDay{}
-                                }
-                            }
-                            events_title := Label{
-                                visible: false
-                                height: 18
-                                text: "UP NEXT"
-                                draw_text +: {
-                                    color: ShellText
-                                    text_style: theme.font_bold{font_size: 11}
-                                }
                             }
                             events_text := Label{
                                 width: Fill
@@ -1449,7 +1532,7 @@ script_mod! {
                                         }
                                     }
                                 }
-                                slate_gallery := SlateGallery{height: 180 text: "GALLERY"}
+                                slate_gallery := SlateGallery{height: 180 text: "VISION\nPhotos & videos"}
                                 slate_all_apps := SlateTile{
                                     height: 56 text: "ALL APPS  →"
                                     draw_bg +: {
@@ -1481,6 +1564,7 @@ script_mod! {
                                         wifi_connect := PhoneActionButton{text: "Connect"}
                                         wifi_disconnect := PhoneActionButton{text: "Disconnect"}
                                     }
+                                    wifi_answer := SettingsAnswer{}
                                     Label{width: Fill height: Fit text: "BLUETOOTH"}
                                     View{width: Fill height: 48 flow: Right spacing: 8
                                         bluetooth_on := PhoneActionButton{text: "On"}
@@ -1493,15 +1577,24 @@ script_mod! {
                                         bluetooth_disconnect := PhoneActionButton{text: "Disconnect"}
                                     }
                                     bluetooth_pairing := PhoneActionButton{text: "Pair devices (PIN confirmation)"}
+                                    bluetooth_answer := SettingsAnswer{}
                                     Label{width: Fill height: Fit text: "EMAIL ACCOUNTS"}
                                     email_accounts := PhoneActionButton{text: "Online accounts (browser sign-in)"}
+                                    accounts_answer := SettingsAnswer{}
                                     Label{width: Fill height: Fit text: "CELLULAR / SIM"}
                                     View{width: Fill height: 48 flow: Right spacing: 8
                                         cellular_on := PhoneActionButton{text: "Radio on"}
                                         cellular_off := PhoneActionButton{text: "Radio off"}
                                     }
-                                    settings_apn := AppTextInput{width: Fill empty_text: "Carrier APN (unlocked SIM)"}
-                                    cellular_connect := PhoneActionButton{text: "Connect mobile data"}
+                                    cellular_answer := SettingsAnswer{}
+                                    Label{width: Fill height: Fit text: "MOBILE DATA"}
+                                    Label{width: Fill height: Fit max_lines: 4 text: "Used only without Wi-Fi, and never while roaming. Your carrier may charge for it."}
+                                    View{width: Fill height: 48 flow: Right spacing: 8
+                                        data_on := PhoneActionButton{text: "On"}
+                                        data_off := PhoneActionButton{text: "Off"}
+                                    }
+                                    data_answer := SettingsAnswer{}
+                                    settings_apn := AppTextInput{width: Fill empty_text: "Carrier APN (only if On does not work)"}
                                     Label{width: Fill height: Fit text: "DISPLAY / AUDIO"}
                                     settings_brightness := AppTextInput{width: Fill empty_text: "Brightness percent (1-100)"}
                                     brightness_apply := PhoneActionButton{text: "Set brightness"}
@@ -1511,10 +1604,9 @@ script_mod! {
                                         speaker_mute := PhoneActionButton{text: "Toggle speaker mute"}
                                         mic_mute := PhoneActionButton{text: "Toggle mic mute"}
                                     }
-                                    Label{width: Fill height: Fit text: "HARDWARE STATUS"}
-                                    hardware_status := Label{width: Fill height: Fit max_lines: 100 text: "Hardware status has not been read."}
+                                    display_answer := SettingsAnswer{}
                                     Label{width: Fill height: Fit text: "DEVICE POWER"}
-                                    Label{width: Fill height: Fit text: "Hold Power + Volume Up for 2 seconds, or Ctrl+Alt+P."}
+                                    power_keys_hint := Label{visible: false width: Fill height: Fit text: "Hold Power + Volume Up for 2 seconds, or Ctrl+Alt+P."}
                                     View{width: Fill height: 84 flow: Right spacing: 8
                                         restart_device := UtilityTile{text: "Restart"}
                                         shutdown_device := UtilityTile{text: "Shut down"}
@@ -1524,6 +1616,8 @@ script_mod! {
                                         confirm_power := UtilityTile{text: "Confirm"}
                                         cancel_power := UtilityTile{text: "Cancel"}
                                     }
+                                    Label{width: Fill height: Fit text: "HARDWARE STATUS"}
+                                    hardware_status := Label{width: Fill height: Fit max_lines: 100 text: "Hardware status has not been read."}
                                 }
                             app_tiles := View{visible: false width: Fill height: Fit flow: Down spacing: 8
                             View{width: Fill height: 68 flow: Right spacing: 12
@@ -1532,7 +1626,7 @@ script_mod! {
                                 camera_button := UtilityTile{text: "CAMERA"}
                             }
                             View{width: Fill height: 68 flow: Right spacing: 12
-                                photos_button := UtilityTile{text: "PHOTOS"}
+                                photos_button := UtilityTile{text: "VISION"}
                                 maps_button := UtilityTile{text: "MAPS"}
                                 music_button := UtilityTile{text: "ZEPHYR"}
                             }
@@ -1548,7 +1642,7 @@ script_mod! {
                             }
                             View{width: Fill height: 68 flow: Right spacing: 12
                                 settings_button := UtilityTile{text: "SETTINGS"}
-                                connectivity_button := UtilityTile{text: "DEVICE STATUS"}
+                                View{width: Fill height: Fill}
                                 View{width: Fill height: Fill}
                             }
                             Label{
@@ -1579,13 +1673,6 @@ script_mod! {
                             show_bg: true
                             draw_bg +: {color: ShellBg}
                         }
-                        native_app_back := PhoneActionButton{
-                            width: Fill
-                            height: 0
-                            visible: false
-                            text: "Back to Home"
-                        }
-                        native_app_title := Label{visible: false text: ""}
                         native_app_status := Label{visible: false width: Fill height: Fit max_lines: 4 text: ""}
                     }
 
@@ -1630,8 +1717,6 @@ pub struct App {
     #[rust]
     pending_power: Option<power::PowerAction>,
     #[rust]
-    power_menu_after_reader: bool,
-    #[rust]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     power_key_request: String,
     #[rust]
@@ -1643,7 +1728,7 @@ pub struct App {
     #[rust]
     apps_reveal: Option<AppsReveal>,
     #[rust]
-    keyboard_pointer: bool,
+    press: Press,
     #[rust]
     onboard: Onboard,
     #[rust]
@@ -1659,13 +1744,13 @@ pub struct App {
     #[rust]
     calendar_day: Option<(i32, u32, u32)>,
     #[rust]
-    cached_events: String,
-    #[rust]
     current_screen: AppScreen,
     #[rust]
     navigation_gestures: NavigationGestureTracker,
     #[rust]
     store: Option<DataStore>,
+    #[rust]
+    clock: ClockService,
     #[rust]
     timer_remaining: Option<u64>,
     #[rust]
@@ -1674,16 +1759,20 @@ pub struct App {
     clock_error: Option<String>,
     #[rust]
     native_apps: NativeApps,
+    /// The app on screen was asked to close then, and may refuse.
+    #[rust]
+    close_asked: Option<Instant>,
     #[rust]
     zephyr: Zephyr,
     #[rust]
-    courier: Courier,
+    vision: Vision,
     #[rust]
-    return_to_courier: bool,
+    courier: Courier,
+    /// Where Back leads from Vision and from contained apps.
+    #[rust]
+    origins: Origins,
     #[rust]
     hardware_settings: HardwareSettings,
-    #[rust]
-    hardware_refresh_requested: bool,
     #[rust]
     battery_ticks: u32,
     #[rust]
@@ -1694,6 +1783,9 @@ pub struct App {
     show_battery_percentage: bool,
     #[rust]
     app_usage: Option<AppUsage>,
+    /// The apps in the order that their tiles have on screen.
+    #[rust]
+    tiles: Vec<(&'static str, &'static str, &'static str)>,
     #[rust]
     pending_app_usage: Option<(&'static str, &'static str)>,
 }
@@ -1706,8 +1798,30 @@ enum AppScreen {
     Clock,
     Weather,
     Zephyr,
+    Vision,
     Courier,
     NativeReader,
+}
+
+impl AppScreen {
+    /// These are part of the shell. They have lists that scroll by themselves.
+    fn is_own_app(self) -> bool {
+        matches!(self, Self::Zephyr | Self::Vision | Self::Courier)
+    }
+}
+
+/// How long a contained app may take to close until it seems to have refused.
+const CLOSE_NOTICE: Duration = Duration::from_secs(5);
+/// The service that watches the power keys has this folder while it runs. Phones without
+/// systemd do not have the service.
+const POWER_KEYS: &str = "/run/mobile-os-power";
+
+/// Makepad would also compute a second picture of each letter, which its shader does not use.
+/// It takes a helper thread long, and most of the room that the letters have.
+fn draw_plain_letters(cx: &mut Cx) {
+    CxDraw::lazy_construct_fonts(cx);
+    let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+    fonts.borrow_mut().set_outline_rasterization_mode(OutlineRasterizationMode::Sdf);
 }
 
 fn first_run_needed(state: Option<&str>) -> Result<bool, &'static str> {
@@ -1726,25 +1840,51 @@ fn battery_percentage_setting(state: Option<&str>) -> Result<bool, &'static str>
     }
 }
 
+fn twelve_hours(hour: u32) -> (u32, &'static str) {
+    let half = if hour < 12 { "AM" } else { "PM" };
+    (if hour % 12 == 0 { 12 } else { hour % 12 }, half)
+}
+
 fn format_clock_time(hour: u32, minute: u32) -> String {
-    let display_hour = match hour % 12 {
-        0 => 12,
-        value => value,
-    };
-    format!("{display_hour}:{minute:02} {}", if hour < 12 { "AM" } else { "PM" })
+    let (hour, half) = twelve_hours(hour);
+    format!("{hour}:{minute:02} {half}")
 }
 
 fn format_home_clock(hour: u32, minute: u32) -> String {
-    let display_hour = match hour % 12 {
-        0 => 12,
-        value => value,
-    };
-    format!("{display_hour}:{minute:02}")
+    format!("{}:{minute:02}", twelve_hours(hour).0)
+}
+
+/// The last request of the power keys, if their service runs.
+#[cfg(target_os = "linux")]
+fn read_power_key_request() -> Option<String> {
+    let folder = Path::new(POWER_KEYS);
+    if !folder.is_dir() {
+        return None;
+    }
+    match fs::read_to_string(folder.join("request")) {
+        Ok(request) => Some(request),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log!("mobile-os-shell: cannot read power-key request: {error}");
+            }
+            None
+        }
+    }
 }
 
 fn home_slate_size(width: f64) -> f64 {
     ((width - 40.0) / 2.0).max(0.0)
 }
+
+/// Home says this until a service answers.
+const WEATHER_OFFLINE: &str = "Weather\nOffline";
+const WEATHER_REQUESTS: [LiveId; 5] = [
+    live_id!(weather_geocode),
+    live_id!(weather_points),
+    live_id!(weather_stations),
+    live_id!(weather_forecast),
+    live_id!(weather_locate),
+];
 
 /// Weather is checked every half hour, or often enough to notice a new network.
 fn weather_due(seconds: u32, offline: bool) -> bool {
@@ -1775,9 +1915,13 @@ impl App {
         self.update_battery_bar(cx);
     }
 
+    fn store(&self) -> Result<&DataStore, String> {
+        self.store.as_ref().ok_or_else(|| "Persistent app storage is unavailable.".to_string())
+    }
+
     fn refresh_app_tiles(&mut self, cx: &mut Cx) {
-        let ordered = self.app_usage.clone().unwrap_or_default().ordered();
-        for (slot, (_, _, label)) in home_app_slots().into_iter().zip(ordered) {
+        self.tiles = self.app_usage.clone().unwrap_or_default().ordered();
+        for (slot, (_, _, label)) in home_app_slots().into_iter().zip(&self.tiles) {
             self.ui.button(cx, slot).set_text(cx, label);
         }
     }
@@ -1791,16 +1935,31 @@ impl App {
         updated.record(id)?;
         let serialized = serde_json::to_string(&updated.0)
             .map_err(|error| format!("Cannot encode app usage: {error}"))?;
-        self.store
-            .as_ref()
-            .ok_or("Persistent app storage is unavailable.")?
+        self.store()?
             .save_state("app-usage", &serialized)
             .map_err(|error| format!("Cannot save app usage: {error}"))?;
         self.app_usage = Some(updated);
         Ok(())
     }
 
+    /// Another page comes on screen. No field that is out of sight keeps the keyboard.
+    fn put_keyboard_away(&mut self, cx: &mut Cx) {
+        cx.set_key_focus(Area::Empty);
+        self.keyboard = InputState::default();
+        self.keyboard_layout(cx);
+    }
+
+    /// A contained app would cover any other page.
+    fn hide_native_app(&mut self) {
+        if let Err(error) = self.native_apps.hide() {
+            log!("mobile-os-shell: {error}");
+        }
+    }
+
     fn show_home(&mut self, cx: &mut Cx) {
+        self.hide_native_app();
+        self.put_keyboard_away(cx);
+        self.origins.clear();
         self.refresh_app_tiles(cx);
         self.pending_power = None;
         self.ui
@@ -1811,7 +1970,12 @@ impl App {
         self.ui.button(cx, ids!(slate_all_apps)).set_text(cx, "ALL APPS  →");
         self.apps_reveal = None;
         self.current_screen = AppScreen::Home;
-        self.restore_shell_content(cx);
+        self.ui
+            .widget(cx, ids!(native_reader_panel))
+            .set_visible(cx, false);
+        self.ui
+            .widget(cx, ids!(shell_content_scroll))
+            .set_visible(cx, true);
         self.ui.widget(cx, ids!(header)).set_visible(cx, true);
         self.ui
             .widget(cx, ids!(calendar_panel))
@@ -1822,9 +1986,11 @@ impl App {
             .widget(cx, ids!(app_workspace))
             .set_visible(cx, false);
         self.ui.widget(cx, ids!(zephyr_panel)).set_visible(cx, false);
+        self.ui.widget(cx, ids!(vision_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(courier_panel)).set_visible(cx, false);
         self.refresh_zephyr_slate(cx);
         self.courier.leave();
+        self.refresh_vision_slate(cx);
         self.refresh_courier_slate(cx);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: true});
@@ -1867,21 +2033,19 @@ impl App {
         }
     }
 
-    /// Contained apps hide the scrolling shell; every non-app screen must undo that.
-    fn restore_shell_content(&mut self, cx: &mut Cx) {
-        self.ui
-            .widget(cx, ids!(native_reader_panel))
-            .set_visible(cx, false);
-        self.ui
-            .widget(cx, ids!(shell_content_scroll))
-            .set_visible(cx, true);
-    }
-
     fn show_workspace(&mut self, cx: &mut Cx, screen: AppScreen) {
+        if screen != AppScreen::NativeReader {
+            self.hide_native_app();
+        }
+        // Another contained app is another page too.
+        if screen != self.current_screen || screen == AppScreen::NativeReader {
+            self.put_keyboard_away(cx);
+        }
         self.ui
             .widget(cx, ids!(shell_content_scroll))
             .set_visible(cx, screen != AppScreen::NativeReader);
         self.current_screen = screen;
+        self.ui.widget(cx, ids!(power_settings)).set_visible(cx, false);
         self.ui.widget(cx, ids!(header)).set_visible(cx, false);
         self.ui
             .widget(cx, ids!(calendar_panel))
@@ -1890,16 +2054,18 @@ impl App {
         self.ui.widget(cx, ids!(apps_scroll)).set_visible(cx, false);
         self.ui
             .widget(cx, ids!(app_workspace))
-            .set_visible(cx, !matches!(screen, AppScreen::Zephyr | AppScreen::Courier));
+            .set_visible(cx, !screen.is_own_app());
         self.ui
             .widget(cx, ids!(zephyr_panel))
             .set_visible(cx, screen == AppScreen::Zephyr);
         self.ui
+            .widget(cx, ids!(vision_panel))
+            .set_visible(cx, screen == AppScreen::Vision);
+        self.ui
             .widget(cx, ids!(courier_panel))
             .set_visible(cx, screen == AppScreen::Courier);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
-        // These have lists that scroll by themselves.
-        let fixed = matches!(screen, AppScreen::Zephyr | AppScreen::Courier);
+        let fixed = screen.is_own_app();
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: #(fixed)});
         self.refresh_navigation_clock(cx);
         for (id, visible) in [
@@ -1913,7 +2079,7 @@ impl App {
         match screen {
             AppScreen::Calendar => self.refresh_calendar_list(cx),
             AppScreen::Clock => {
-                self.refresh_clock_status(cx);
+                self.ask_clock_status(cx);
                 if let Some(alarm) = self.alarm_time.as_deref() {
                     self.ui
                         .text_input(cx, ids!(clock_alarm_input))
@@ -1945,6 +2111,56 @@ impl App {
         }
     }
 
+    /// Puts Vision on screen. `open` chooses its page and gets the folder for its own files.
+    fn show_vision(
+        &mut self,
+        cx: &mut Cx,
+        open: impl FnOnce(&mut Vision, &mut Cx, &WidgetRef, &Path) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let data = self.store()?.root().to_path_buf();
+        open(&mut self.vision, cx, &self.ui, &data)?;
+        self.show_workspace(cx, AppScreen::Vision);
+        self.ui.redraw(cx);
+        Ok(())
+    }
+
+    fn refresh_vision_slate(&mut self, cx: &mut Cx) {
+        let text = self.vision.slate();
+        self.ui.button(cx, ids!(slate_gallery)).set_text(cx, &text);
+    }
+
+    fn poll_vision(&mut self, cx: &mut Cx) {
+        if self.vision.poll(cx, &self.ui) {
+            self.refresh_vision_slate(cx);
+        }
+        self.grant_vision_wishes(cx);
+    }
+
+    fn grant_vision_wishes(&mut self, cx: &mut Cx) {
+        for wish in self.vision.take_wishes() {
+            match wish {
+                vision::Wish::Quiet => {
+                    if self.zephyr.pause(cx) {
+                        self.refresh_zephyr_slate(cx);
+                    }
+                }
+                vision::Wish::Email(path) => {
+                    self.open_courier(cx, Some(Tab::Email));
+                    self.courier.attach(cx, &self.ui, path);
+                }
+                vision::Wish::Show(path) => {
+                    let was_open = self.current_screen == AppScreen::Vision;
+                    let place = self.place(cx);
+                    match self.open_file(cx, "vision", path) {
+                        Ok(()) if was_open => {}
+                        Ok(()) => self.origins.opened_from(place),
+                        Err(error) => log!("mobile-os-shell: Vision: {error}"),
+                    }
+                }
+            }
+        }
+    }
+
     /// Without a tab, Courier shows the page that it has chosen itself.
     fn open_courier(&mut self, cx: &mut Cx, tab: Option<Tab>) {
         if tab.is_some() {
@@ -1952,13 +2168,6 @@ impl App {
                 log!("mobile-os-shell: {error}");
             }
         }
-        if self.current_screen == AppScreen::NativeReader {
-            if let Err(error) = self.native_apps.set_backgrounded(true) {
-                log!("mobile-os-shell: {error}");
-            }
-        }
-        self.restore_shell_content(cx);
-        self.ui.widget(cx, ids!(power_settings)).set_visible(cx, false);
         self.show_workspace(cx, AppScreen::Courier);
         self.courier.open(cx, &self.ui, tab);
         self.ui.redraw(cx);
@@ -1982,17 +2191,18 @@ impl App {
             match wish {
                 Wish::Show => self.open_courier(cx, None),
                 Wish::OnlineAccounts => {
-                    if let Err(error) = self.open_client_app(cx, "online-accounts", AppScreen::Courier) {
+                    if let Err(error) = self.open_client_app(cx, "online-accounts", Some(Origin::Courier)) {
                         self.courier.say(format!("Online accounts unavailable: {error}"));
                         self.open_courier(cx, None);
                     }
                 }
-                Wish::OpenFile { path, kind } => {
-                    if let Err(error) = self.open_file(cx, &kind, path) {
+                Wish::OpenFile { path, kind } => match self.open_file(cx, &kind, path) {
+                    Ok(()) => self.origins.opened_from(Some(Origin::Courier)),
+                    Err(error) => {
                         self.courier.say(format!("The file was saved in Downloads. {error}"));
                         self.open_courier(cx, None);
                     }
-                }
+                },
             }
         }
     }
@@ -2004,6 +2214,12 @@ impl App {
         if self.current_screen == AppScreen::Zephyr && self.zephyr.back(cx, &self.ui) {
             return;
         }
+        if self.current_screen == AppScreen::Vision {
+            if !self.vision.back(cx, &self.ui) {
+                self.go_back(cx);
+            }
+            return;
+        }
         if self.current_screen == AppScreen::NativeReader {
             self.close_native_app(cx);
         } else if self.current_screen != AppScreen::Home
@@ -2013,79 +2229,105 @@ impl App {
         }
     }
 
+    /// What is on screen, as the place that Back leads to from something that it opens.
+    fn place(&mut self, cx: &mut Cx) -> Option<Origin> {
+        match self.current_screen {
+            AppScreen::Courier => Some(Origin::Courier),
+            AppScreen::NativeReader => self.native_apps.foreground().map(Origin::App),
+            _ if self.ui.widget(cx, ids!(power_settings)).visible() => Some(Origin::Settings),
+            _ => None,
+        }
+    }
+
+    /// Shows the place that Vision or a contained app was opened from.
+    fn go_back(&mut self, cx: &mut Cx) {
+        while let Some(origin) = self.origins.take() {
+            match origin {
+                Origin::Courier => return self.open_courier(cx, None),
+                Origin::Settings => return self.open_power_settings(cx),
+                Origin::App(kind) => match self.native_apps.show(kind) {
+                    Ok(()) => return self.show_native_app(cx),
+                    Err(error) => log!("mobile-os-shell: {error}"),
+                },
+            }
+        }
+        self.show_home(cx);
+    }
+
+    fn show_native_app(&mut self, cx: &mut Cx) {
+        self.show_workspace(cx, AppScreen::NativeReader);
+        self.ui.redraw(cx);
+    }
+
     fn navigate_home(&mut self, cx: &mut Cx) {
         if self.current_screen == AppScreen::NativeReader {
-            match self.native_apps.set_backgrounded(true) {
-                Ok(()) => {
-                    self.return_to_courier = false;
-                    self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
-                    self.show_home(cx);
-                }
-                Err(error) => {
-                    log!("mobile-os-shell: {error}");
-                    self.ui.label(cx, ids!(native_app_status)).set_text(cx, &error);
-                    self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
-                }
+            if let Err(error) = self.native_apps.hide() {
+                log!("mobile-os-shell: {error}");
+                self.show_app_status(cx, &error);
+                return;
             }
-            return;
+            self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
         }
         if self.current_screen != AppScreen::Home
             || self.ui.widget(cx, ids!(power_settings)).visible()
         {
             self.show_home(cx);
         } else {
+            self.put_keyboard_away(cx);
             self.ui
                 .widget(cx, ids!(apps_scroll))
                 .set_scroll_pos(cx, Vec2d::default());
         }
     }
 
-    fn persist_record(
-        &self,
-        kind: FileKind,
-        extension: &str,
-        contents: &str,
-    ) -> Result<PathBuf, String> {
-        self.store
-            .as_ref()
-            .ok_or_else(|| "Persistent app storage is unavailable.".to_string())?
-            .save_record(kind, extension, contents)
-            .map_err(|error| format!("Could not save file: {error}"))
+    /// Says something below the app on screen.
+    fn show_app_status(&mut self, cx: &mut Cx, status: &str) {
+        self.close_asked = None;
+        self.ui.label(cx, ids!(native_app_status)).set_text(cx, status);
+        self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
     }
 
+    /// Back in a contained app.
     fn close_native_app(&mut self, cx: &mut Cx) {
-        let status = match self.native_apps.request_close() {
-            Ok(()) => "Close the app or resolve its save prompt to return.".to_string(),
+        let stays = self.native_apps.stays();
+        let left = if stays { self.native_apps.hide() } else { self.native_apps.request_close() };
+        match left {
+            Ok(()) if stays => {
+                self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
+                self.go_back(cx);
+            }
+            Ok(()) => {
+                self.show_app_status(cx, "Close the app or resolve its save prompt to return.");
+                self.close_asked = self.native_apps.has_opened().then(Instant::now);
+            }
             Err(error) => {
                 log!("mobile-os-shell: {error}");
-                error
+                self.show_app_status(cx, &error);
             }
-        };
-        self.ui
-            .label(cx, ids!(native_app_status))
-            .set_text(cx, &status);
-        self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
+        }
+    }
+
+    /// Where a part of the page is, in the pixels of the screen.
+    fn pixels(&self, cx: &mut Cx, id: &[LiveId]) -> onboard::Bounds {
+        let area = self.ui.widget(cx, id).area();
+        let rect = area.rect(cx);
+        let dpi = cx.get_dpi_factor_of(&area);
+        (
+            (rect.pos.x * dpi).round() as i32,
+            (rect.pos.y * dpi).round() as i32,
+            (rect.size.x * dpi).round().max(0.0) as u32,
+            (rect.size.y * dpi).round().max(0.0) as u32,
+        )
     }
 
     fn update_native_surface(&mut self, cx: &mut Cx) {
         if self.current_screen != AppScreen::NativeReader {
             return;
         }
-        let area = self.ui.widget(cx, ids!(native_app_surface)).area();
-        let rect = area.rect(cx);
-        let dpi = cx.get_dpi_factor_of(&area);
-        let bounds = (
-            (rect.pos.x * dpi).round() as i32,
-            (rect.pos.y * dpi).round() as i32,
-            (rect.size.x * dpi).round().max(0.0) as u32,
-            (rect.size.y * dpi).round().max(0.0) as u32,
-        );
+        let bounds = self.pixels(cx, ids!(native_app_surface));
         if let Err(error) = self.native_apps.update_bounds(bounds) {
             log!("mobile-os-shell: {error}");
-            self.ui
-                .label(cx, ids!(native_app_status))
-                .set_text(cx, &error);
-            self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
+            self.show_app_status(cx, &error);
         }
     }
 
@@ -2095,22 +2337,19 @@ impl App {
         &mut self,
         cx: &mut Cx,
         app_id: &str,
-        origin: AppScreen,
+        origin: Option<Origin>,
     ) -> Result<String, String> {
         #[cfg(target_os = "linux")]
         {
-            let root = self
-                .store
-                .as_ref()
-                .map(|store| store.root().to_path_buf())
-                .ok_or("Persistent app storage is unavailable.")?;
+            let root = self.store()?.root().to_path_buf();
             let name = self.native_apps.launch_client(app_id, root)?;
             self.pending_app_usage = HOME_APPS
                 .iter()
                 .find(|(id, _, _)| *id == app_id)
                 .map(|(id, _, _)| (*id, name));
-            self.return_to_courier = origin == AppScreen::Courier;
-            Ok(self.show_opening(cx, name))
+            self.origins.opened_from(origin);
+            self.show_opening(cx, name);
+            Ok(format!("Opening {name}…"))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -2121,18 +2360,18 @@ impl App {
         }
     }
 
-    /// Opens a file from Courier in the contained app for its kind.
-    fn open_file(&mut self, cx: &mut Cx, kind: &str, path: PathBuf) -> Result<String, String> {
+    /// Opens a file in Vision or in the contained app for its kind. The caller tells `origins`
+    /// where it came from.
+    fn open_file(&mut self, cx: &mut Cx, kind: &str, path: PathBuf) -> Result<(), String> {
+        if kind == "vision" {
+            return self.show_vision(cx, |vision, cx, ui, data| vision.open_file(cx, ui, data, &path));
+        }
         #[cfg(target_os = "linux")]
         {
-            let root = self
-                .store
-                .as_ref()
-                .map(|store| store.root().to_path_buf())
-                .ok_or("Persistent app storage is unavailable.")?;
+            let root = self.store()?.root().to_path_buf();
             let name = self.native_apps.open_file(kind, path, root)?;
-            self.return_to_courier = true;
-            Ok(self.show_opening(cx, name))
+            self.show_opening(cx, name);
+            Ok(())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -2142,37 +2381,21 @@ impl App {
     }
 
     #[cfg(target_os = "linux")]
-    fn show_opening(&mut self, cx: &mut Cx, name: &str) -> String {
-        let back = "Back to Home";
-        self.show_workspace(cx, AppScreen::NativeReader);
-        self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
-        self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
-        self.ui.label(cx, ids!(native_app_title)).set_text(cx, name);
-        self.ui.label(cx, ids!(native_app_status)).set_text(
-            cx,
-            &format!("Opening {name}… Tap Home to leave it loading."),
-        );
-        format!("Opening {name}…")
+    fn show_opening(&mut self, cx: &mut Cx, name: &str) {
+        self.show_native_app(cx);
+        self.show_app_status(cx, &format!("Opening {name}… Tap Home to leave it loading."));
     }
 
     fn poll_native_apps(&mut self, cx: &mut Cx) {
+        if self.close_asked.is_some_and(|asked| asked.elapsed() > CLOSE_NOTICE) {
+            self.close_asked = None;
+            self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, false);
+        }
         match self.native_apps.activity() {
-            Ok(Some((title, back))) => {
-                let back = if back == "Back to Home" && self.power_menu_after_reader {
-                    "Back to Settings"
-                } else {
-                    &back
-                };
+            Ok(Some(title)) => {
                 if self.current_screen == AppScreen::NativeReader {
-                    self.ui
-                        .label(cx, ids!(native_app_title))
-                        .set_text(cx, &title);
-                    self.ui.button(cx, ids!(native_app_back)).set_text(cx, back);
+                    self.close_asked = None;
                     self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, false);
-                    self.ui.label(cx, ids!(native_app_status)).set_text(
-                        cx,
-                        "Links and attachments open here. Back returns to the previous app.",
-                    );
                     // Home still says that the app is opening.
                     self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
                 }
@@ -2180,23 +2403,31 @@ impl App {
                     if let Some((id, _)) = self.pending_app_usage.take() {
                         if let Err(error) = self.record_app_usage(id) {
                             log!("mobile-os-shell: {error}");
-                            self.ui.label(cx, ids!(native_app_status)).set_text(cx, &error);
-                            self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
+                            self.show_app_status(cx, &error);
                         }
                     }
                 }
             }
             Err(error) => {
                 log!("mobile-os-shell: {error}");
-                self.ui
-                    .label(cx, ids!(native_app_status))
-                    .set_text(cx, &error);
-                self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
+                self.show_app_status(cx, &error);
             }
             Ok(None) => {}
         }
-        if let Some((foreground, result)) = self.native_apps.poll() {
-            if !foreground {
+        #[cfg(target_os = "linux")]
+        if let Some(kind) = self.native_apps.take_wanted() {
+            let place = self.place(cx);
+            match self.native_apps.show(kind) {
+                Ok(()) => {
+                    self.origins.opened_from(place);
+                    self.show_native_app(cx);
+                }
+                Err(error) => log!("mobile-os-shell: {error}"),
+            }
+        }
+        if let Some((kind, foreground, result)) = self.native_apps.poll() {
+            self.origins.app_ended(kind);
+            if !foreground || self.current_screen != AppScreen::NativeReader {
                 if let Err(error) = result {
                     log!("mobile-os-shell: background app failed: {error}");
                     self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
@@ -2204,138 +2435,104 @@ impl App {
                 return;
             }
             self.pending_app_usage = None;
-            if std::mem::take(&mut self.return_to_courier) && self.current_screen == AppScreen::NativeReader {
-                if let Err(error) = result {
-                    log!("mobile-os-shell: {error}");
-                    self.courier.say(format!("Could not run app: {error}"));
-                }
-                self.open_courier(cx, None);
-                return;
-            }
-            if self.current_screen == AppScreen::NativeReader {
-                self.show_home(cx);
-            }
-            if result.is_err() {
-                self.ui
-                    .widget(cx, ids!(apps_scroll))
-                    .set_scroll_pos(cx, Vec2d::default());
-            }
+            let failed = result.is_err();
             let status = result.unwrap_or_else(|error| format!("Could not run app: {error}"));
-            self.ui
-                .label(cx, ids!(utility_status))
-                .set_text(cx, &status);
-            if self.power_menu_after_reader {
-                self.power_menu_after_reader = false;
-                self.open_power_settings(cx);
+            if failed {
+                log!("mobile-os-shell: {status}");
             }
-        }
-    }
-
-    fn refresh_category_browser(
-        &mut self,
-        cx: &mut Cx,
-        kind: FileKind,
-        browser_id: &[LiveId],
-        status_id: &[LiveId],
-        empty_status: &str,
-    ) {
-        let Some(store) = self.store.as_ref() else {
-            self.ui
-                .label(cx, status_id)
-                .set_text(cx, "Persistent app storage is unavailable.");
-            if let Some(mut browser) = self
-                .ui
-                .widget(cx, browser_id)
-                .borrow_mut::<file_browser::StoredFileBrowser>()
-            {
-                browser.set_files(cx, Vec::new())
-            }
-            return;
-        };
-        match store.list_files() {
-            Ok(files) => {
-                let files = files
-                    .into_iter()
-                    .filter(|file| file.kind == kind)
-                    .collect::<Vec<_>>();
-                let status = if files.is_empty() {
-                    empty_status.to_string()
-                } else {
-                    format!("{} saved · select a file to preview.", files.len())
-                };
-                self.ui.label(cx, status_id).set_text(cx, &status);
-                if let Some(mut browser) = self
-                    .ui
-                    .widget(cx, browser_id)
-                    .borrow_mut::<file_browser::StoredFileBrowser>()
-                {
-                    browser.set_files(cx, files);
+            self.go_back(cx);
+            match self.current_screen {
+                AppScreen::Courier if failed => {
+                    self.courier.say(status);
+                    self.open_courier(cx, None);
                 }
-            }
-            Err(error) => {
-                log!(
-                    "mobile-os-shell: could not list {} files: {error}",
-                    kind.label()
-                );
-                self.ui.label(cx, status_id).set_text(
-                    cx,
-                    &format!("Unable to list {} files; see the shell log.", kind.label()),
-                );
+                AppScreen::Courier | AppScreen::NativeReader => {}
+                _ => self.ui.label(cx, ids!(utility_status)).set_text(cx, &status),
             }
         }
     }
 
     fn refresh_calendar_list(&mut self, cx: &mut Cx) {
-        self.refresh_category_browser(
-            cx,
-            FileKind::Calendar,
-            ids!(calendar_files_browser),
-            ids!(calendar_app_status),
-            "No saved events yet.",
-        );
+        let events = self.store().and_then(|store| {
+            store.list_events().map_err(|error| {
+                log!("mobile-os-shell: could not list Calendar files: {error}");
+                "Unable to list Calendar files; see the shell log.".to_string()
+            })
+        });
+        let status = match &events {
+            Ok(events) if events.is_empty() => "No saved events yet.".to_string(),
+            Ok(events) => format!("{} saved.", events.len()),
+            Err(error) => error.clone(),
+        };
+        self.ui.label(cx, ids!(calendar_app_status)).set_text(cx, &status);
+        if let Some(mut browser) = self
+            .ui
+            .widget(cx, ids!(calendar_files_browser))
+            .borrow_mut::<file_browser::StoredFileBrowser>()
+        {
+            browser.set_files(cx, events.unwrap_or_default());
+        }
     }
 
-    fn refresh_clock_status(&mut self, cx: &mut Cx) {
-        match clock::request("status", None) {
-            Ok(status) => {
-                self.timer_remaining = status.remaining;
-                self.alarm_time = status.alarm;
-                self.ui.button(cx, ids!(clock_timer_button)).set_text(
-                    cx,
-                    if self.timer_remaining.is_some() {
-                        "Stop timer"
-                    } else {
-                        "Start timer"
-                    },
-                );
-                let timer = self
-                    .timer_remaining
-                    .map(format_timer)
-                    .unwrap_or_else(|| "No timer running".to_string());
-                let alarm = self
-                    .alarm_time
-                    .as_deref()
-                    .map(|time| format!("Daily alarm: {time}"))
-                    .unwrap_or_else(|| "No alarm set".to_string());
-                let warning = status
-                    .warning
-                    .map(|text| format!("\n{text}"))
-                    .unwrap_or_default();
-                let error = self
-                    .clock_error
-                    .as_deref()
-                    .map(|text| format!("\n{text}"))
-                    .unwrap_or_default();
-                self.ui
-                    .label(cx, ids!(clock_app_status))
-                    .set_text(cx, &format!("{timer}\n{alarm}{warning}{error}"));
-            }
-            Err(error) => {
-                self.ui
-                    .label(cx, ids!(clock_app_status))
-                    .set_text(cx, &error);
+    /// Asks for what Old Clock shows. The answer comes to `poll_clock`.
+    fn ask_clock_status(&mut self, cx: &mut Cx) {
+        if !self.clock.is_busy() {
+            self.ask_clock(cx, "status", "");
+        }
+    }
+
+    fn ask_clock(&mut self, cx: &mut Cx, action: &'static str, argument: &str) {
+        if let Err(error) = self.clock.ask(action, argument) {
+            log!("mobile-os-shell: {error}");
+            self.ui.label(cx, ids!(clock_app_status)).set_text(cx, &error);
+        }
+    }
+
+    fn poll_clock(&mut self, cx: &mut Cx) {
+        while let Some((action, answer)) = self.clock.poll() {
+            match answer {
+                Ok(status) => {
+                    if action != "status" {
+                        self.clock_error = None;
+                    }
+                    self.show_clock_status(cx, status);
+                }
+                Err(error) if action == "status" => {
+                    self.ui.label(cx, ids!(clock_app_status)).set_text(cx, &error);
+                }
+                Err(error) => {
+                    log!("mobile-os-shell: {error}");
+                    self.clock_error = Some(error);
+                    self.ask_clock_status(cx);
+                }
             }
         }
+    }
+
+    fn show_clock_status(&mut self, cx: &mut Cx, status: ClockStatus) {
+        self.timer_remaining = status.remaining;
+        self.alarm_time = status.alarm;
+        self.ui.button(cx, ids!(clock_timer_button)).set_text(
+            cx,
+            if self.timer_remaining.is_some() {
+                "Stop timer"
+            } else {
+                "Start timer"
+            },
+        );
+        let timer = self
+            .timer_remaining
+            .map(format_timer)
+            .unwrap_or_else(|| "No timer running".to_string());
+        let alarm = self
+            .alarm_time
+            .as_deref()
+            .map(|time| format!("Daily alarm: {time}"))
+            .unwrap_or_else(|| "No alarm set".to_string());
+        let mut lines = vec![timer, alarm];
+        lines.extend(status.warning);
+        lines.extend(self.clock_error.clone());
+        self.ui.label(cx, ids!(clock_app_status)).set_text(cx, &lines.join("\n"));
     }
 
     fn save_calendar_event(&mut self, cx: &mut Cx) {
@@ -2367,7 +2564,10 @@ impl App {
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mobile OS//Calendar//EN\r\nBEGIN:VEVENT\r\nDTSTART:{year:04}{month:02}{day:02}T{hour:02}{minute:02}00\r\nSUMMARY:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
             escape_ical(&parsed.title)
         );
-        match self.persist_record(FileKind::Calendar, "ics", &contents) {
+        let saved = self.store().and_then(|store| {
+            store.save_event(&contents).map_err(|error| format!("Could not save file: {error}"))
+        });
+        match saved {
             Ok(path) => {
                 self.ui.label(cx, ids!(calendar_app_status)).set_text(
                     cx,
@@ -2377,7 +2577,6 @@ impl App {
                     ),
                 );
                 self.event_minute = None;
-                self.cached_events.clear();
                 self.update_clock(cx);
                 self.refresh_calendar_list(cx);
             }
@@ -2390,9 +2589,9 @@ impl App {
         }
     }
 
-    fn set_weather_status(&mut self, cx: &mut Cx, widget_text: Option<&str>, status: &str) {
-        if let Some(text) = widget_text {
-            self.ui.button(cx, ids!(weather_widget)).set_text(cx, text);
+    fn set_weather_status(&mut self, cx: &mut Cx, slate_text: Option<&str>, status: &str) {
+        if let Some(text) = slate_text {
+            self.weather_offline = text == WEATHER_OFFLINE;
             self.ui.button(cx, ids!(slate_weather)).set_text(cx, &format_slate_weather(text));
         }
         self.ui
@@ -2420,13 +2619,12 @@ impl App {
     }
 
     fn save_weather_zip(&mut self, cx: &mut Cx, zip: &str) {
-        let Some(store) = self.store.as_ref() else {
-            self.set_weather_status(cx, None, "Persistent app storage is unavailable.");
-            return;
-        };
-        if let Err(error) = store.save_state("weather-zip", zip) {
-            log!("mobile-os-shell: could not save weather ZIP: {error}");
-            self.set_weather_status(cx, None, &format!("Could not save ZIP: {error}"));
+        let saved = self.store().and_then(|store| {
+            store.save_state("weather-zip", zip).map_err(|error| format!("Could not save ZIP: {error}"))
+        });
+        if let Err(error) = saved {
+            log!("mobile-os-shell: {error}");
+            self.set_weather_status(cx, None, &error);
             return;
         }
         self.weather_zip = zip.to_string();
@@ -2448,155 +2646,98 @@ impl App {
 
     fn handle_weather_response(&mut self, cx: &mut Cx, responses: &[NetworkResponse]) {
         for response in responses {
-            match response {
-                NetworkResponse::HttpResponse {
-                    request_id,
-                    response,
-                } => {
-                    let body = compact_json(&response.body_string().unwrap_or_default());
-                    let ok = response.status_code == 200;
-                    if *request_id == live_id!(weather_geocode) {
-                        self.weather_offline = false;
-                        let lat = json_value(&body, "latitude").filter(|_| ok);
-                        let lon = json_value(&body, "longitude").filter(|_| ok);
-                        let (Some(lat), Some(lon)) = (lat, lon) else {
-                            let zip = self.weather_zip.clone();
-                            self.set_weather_status(
-                                cx,
-                                Some("Weather\nBad ZIP"),
-                                &format!("ZIP {zip} was not found. Enter another ZIP code."),
-                            );
-                            continue;
-                        };
-                        let place = json_value(&body, "place name").unwrap_or_default();
-                        let state = json_value(&body, "state abbreviation").unwrap_or_default();
-                        self.weather_place = format!("{place}, {state}");
-                        let (Ok(lat), Ok(lon)) = (lat.parse::<f64>(), lon.parse::<f64>()) else {
-                            self.set_weather_status(
-                                cx,
-                                Some("Weather\nBad ZIP"),
-                                "ZIP lookup returned no usable location.",
-                            );
-                            continue;
-                        };
-                        nws_request(
-                            cx,
-                            live_id!(weather_points),
-                            format!("https://api.weather.gov/points/{lat:.4},{lon:.4}"),
-                        );
-                    } else if *request_id == live_id!(weather_points) {
-                        match json_string(&body, "observationStations").filter(|_| ok) {
-                            Some(url) => {
-                                nws_request(cx, live_id!(weather_stations), url);
-                            }
-                            None => self.set_weather_status(
-                                cx,
-                                Some("Weather\nUnavailable"),
-                                "The National Weather Service has no data for this location (US only).",
-                            ),
-                        }
-                    } else if *request_id == live_id!(weather_stations) {
-                        let station = body
-                            .split_once("\"observationStations\":[\"")
-                            .and_then(|(_, rest)| rest.split_once('"'))
-                            .map(|(url, _)| url.to_string())
-                            .filter(|_| ok);
-                        match station {
-                            Some(url) => nws_request(
-                                cx,
-                                live_id!(weather_forecast),
-                                format!("{url}/observations/latest"),
-                            ),
-                            None => self.set_weather_status(
-                                cx,
-                                Some("Weather\nUnavailable"),
-                                "No nearby weather station was found.",
-                            ),
-                        }
-                    } else if *request_id == live_id!(weather_forecast) {
-                        let field = |name: &str| {
-                            body.split_once(&format!("\"{name}\": {{"))
-                                .or_else(|| body.split_once(&format!("\"{name}\":{{")))
-                                .and_then(|(_, rest)| json_value(rest, "value"))
-                                .and_then(|v| v.parse::<f32>().ok())
-                        };
-                        let temp = field("temperature").map(|c| c * 9.0 / 5.0 + 32.0);
-                        let wind = field("windSpeed").map(|kmh| kmh * 0.621_371);
-                        let humidity = field("relativeHumidity").unwrap_or(0.0);
-                        let precip = field("precipitationLastHour")
-                            .map(|mm| mm / 25.4)
-                            .unwrap_or(0.0);
-                        let description = json_string(&body, "textDescription")
-                            .filter(|text| !text.is_empty())
-                            .unwrap_or_else(|| "Conditions".to_string());
-                        let icon_url = json_string(&body, "icon").unwrap_or_default();
-                        let (kind, night) = weather_icon_from_nws(&icon_url);
-                        let Some(temp) = temp.filter(|_| ok) else {
-                            self.set_weather_status(
-                                cx,
-                                Some("Weather\nUnavailable"),
-                                "The nearest station reported no current temperature. Try again shortly.",
-                            );
-                            continue;
-                        };
-                        let station = body
-                            .split_once("/stations/")
-                            .and_then(|(_, rest)| rest.split('/').next())
-                            .unwrap_or_default()
-                            .to_string();
-                        let wind = wind.unwrap_or(0.0);
-                        let short: String = if description.chars().count() > 9 {
-                            description.chars().take(8).chain(['…']).collect()
-                        } else {
-                            description.clone()
-                        };
-                        let widget = format!("{temp:.0}°F\n{short}");
-                        let status = format!(
-                            "{} (ZIP {})\n{temp:.0}°F · {description}\nPrecipitation (last hour) {precip:.2} in\nHumidity {humidity:.0}%\nWind {wind:.0} mph\nSource: National Weather Service station {station}.",
-                            self.weather_place, self.weather_zip,
-                        );
-                        self.set_weather_status(cx, Some(&widget), &status);
-                        let mut icon = self.ui.widget(cx, ids!(weather_icon));
-                        let night_value = if night { 1.0f32 } else { 0.0 };
-                        script_apply_eval!(cx, icon, {
-                            draw_bg.kind: #(kind)
-                            draw_bg.night: #(night_value)
-                        });
-                        icon.redraw(cx);
-                    } else if *request_id == live_id!(weather_locate) {
-                        match json_value(&body, "postal")
-                            .filter(|zip| ok && valid_zip(zip.split('-').next().unwrap_or("")))
-                        {
-                            Some(postal) => {
-                                let zip = postal.split('-').next().unwrap_or("").to_string();
-                                self.save_weather_zip(cx, &zip);
-                            }
-                            None => self.set_weather_status(
-                                cx,
-                                None,
-                                "Location lookup did not return a US ZIP code. Enter one manually.",
-                            ),
-                        }
+            let (request, answer) = match response {
+                NetworkResponse::HttpResponse { request_id, response } => {
+                    let body = response.body_string().unwrap_or_default();
+                    let mut answer = weather_answer(response.status_code, &body);
+                    if *request_id == live_id!(weather_locate) {
+                        // Nothing asks for the location again.
+                        answer = Ok(answer.unwrap_or_default());
                     }
+                    (*request_id, answer)
                 }
-                NetworkResponse::HttpError { request_id, error }
-                    if (*request_id == live_id!(weather_geocode)
-                        || *request_id == live_id!(weather_points)
-                        || *request_id == live_id!(weather_stations)
-                        || *request_id == live_id!(weather_forecast)
-                        || *request_id == live_id!(weather_locate)) =>
-                {
+                NetworkResponse::HttpError { request_id, error } => {
+                    (*request_id, Err(format!("{error:?}")))
+                }
+                _ => continue,
+            };
+            if !WEATHER_REQUESTS.contains(&request) {
+                continue;
+            }
+            let answer = match answer {
+                Ok(answer) => answer,
+                Err(error) => {
                     if !self.weather_offline {
-                        log!("mobile-os-shell: weather request failed: {error:?}");
+                        log!("mobile-os-shell: weather request failed: {error}");
                     }
-                    self.weather_offline = true;
                     self.set_weather_status(
                         cx,
-                        Some("Weather\nOffline"),
+                        Some(WEATHER_OFFLINE),
                         "Could not reach the weather service. Check the network connection.",
                     );
+                    continue;
                 }
-                _ => {}
+            };
+            if request == live_id!(weather_geocode) {
+                let Some((latitude, longitude, place)) = zip_place(&answer) else {
+                    let zip = self.weather_zip.clone();
+                    self.set_weather_status(
+                        cx,
+                        Some("Weather\nBad ZIP"),
+                        &format!("ZIP {zip} was not found. Enter another ZIP code."),
+                    );
+                    continue;
+                };
+                self.weather_place = place;
+                nws_request(
+                    cx,
+                    live_id!(weather_points),
+                    format!("https://api.weather.gov/points/{latitude:.4},{longitude:.4}"),
+                );
+            } else if request == live_id!(weather_points) {
+                match answer["properties"]["observationStations"].as_str() {
+                    Some(url) => nws_request(cx, live_id!(weather_stations), url.to_string()),
+                    None => self.set_weather_status(
+                        cx,
+                        Some("Weather\nUnavailable"),
+                        "The National Weather Service has no data for this location (US only).",
+                    ),
+                }
+            } else if request == live_id!(weather_stations) {
+                match answer["observationStations"][0].as_str() {
+                    Some(url) => nws_request(
+                        cx,
+                        live_id!(weather_forecast),
+                        format!("{url}/observations/latest"),
+                    ),
+                    None => self.set_weather_status(
+                        cx,
+                        Some("Weather\nUnavailable"),
+                        "No nearby weather station was found.",
+                    ),
+                }
+            } else if request == live_id!(weather_forecast) {
+                match observation(&answer) {
+                    Some((slate, details)) => {
+                        let status = format!("{} (ZIP {})\n{details}", self.weather_place, self.weather_zip);
+                        self.set_weather_status(cx, Some(&slate), &status);
+                    }
+                    None => self.set_weather_status(
+                        cx,
+                        Some("Weather\nUnavailable"),
+                        "The nearest station reported no current temperature. Try again shortly.",
+                    ),
+                }
+            } else {
+                let zip = answer["postal"].as_str().and_then(|code| code.split('-').next());
+                match zip.filter(|zip| valid_zip(zip)) {
+                    Some(zip) => self.save_weather_zip(cx, zip),
+                    None => self.set_weather_status(
+                        cx,
+                        None,
+                        "Location lookup did not return a US ZIP code. Enter one manually.",
+                    ),
+                }
             }
         }
     }
@@ -2607,23 +2748,11 @@ impl App {
         if alarm != "off" && !valid_alarm_time(&alarm) {
             self.clock_error =
                 Some("Enter a 24-hour alarm time such as 07:30, or type off.".to_string());
-            self.refresh_clock_status(cx);
+            self.ask_clock_status(cx);
             return;
         }
-        match clock::request("set-alarm", Some(&alarm)) {
-            Ok(_) => {
-                self.clock_error = None;
-                self.ui
-                    .text_input(cx, ids!(clock_alarm_input))
-                    .set_text(cx, &alarm);
-                self.refresh_clock_status(cx);
-            }
-            Err(error) => {
-                log!("mobile-os-shell: {error}");
-                self.clock_error = Some(error);
-                self.refresh_clock_status(cx);
-            }
-        }
+        self.ui.text_input(cx, ids!(clock_alarm_input)).set_text(cx, &alarm);
+        self.ask_clock(cx, "set-alarm", &alarm);
     }
 
     fn update_font_sizes(&mut self, cx: &mut Cx) {
@@ -2644,8 +2773,6 @@ impl App {
         }
         let mut month = self.ui.widget(cx, ids!(calendar_month));
         script_apply_eval!(cx, month, {draw_text.text_style.font_size: #(16.0 * scale)});
-        let mut events_title = self.ui.widget(cx, ids!(events_title));
-        script_apply_eval!(cx, events_title, {draw_text.text_style.font_size: #(11.0 * scale)});
         let mut events_text = self.ui.widget(cx, ids!(events_text));
         script_apply_eval!(cx, events_text, {draw_text.text_style.font_size: #(11.0 * scale)});
         let mut utility_title = self.ui.widget(cx, ids!(utility_title));
@@ -2654,36 +2781,11 @@ impl App {
         script_apply_eval!(cx, utility_status, {draw_text.text_style.font_size: #(10.0 * scale)});
 
         let font_targets: &[(&[LiveId], f64)] = &[
-            (ids!(calendar_days.day_1), 13.0),
-            (ids!(calendar_days.day_2), 13.0),
-            (ids!(calendar_days.day_3), 13.0),
-            (ids!(calendar_days.day_4), 13.0),
-            (ids!(calendar_days.day_5), 13.0),
-            (ids!(calendar_days.day_6), 13.0),
-            (ids!(calendar_days.day_7), 13.0),
-            (ids!(sunday_label), 11.0),
-            (ids!(monday_label), 11.0),
-            (ids!(tuesday_label), 11.0),
-            (ids!(wednesday_label), 11.0),
-            (ids!(thursday_label), 11.0),
-            (ids!(friday_label), 11.0),
-            (ids!(saturday_label), 11.0),
-            (ids!(courier_button), 14.0),
             (ids!(calendar_save_event_button), 14.0),
             (ids!(clock_timer_button), 14.0),
             (ids!(clock_save_alarm_button), 14.0),
-            (ids!(camera_button), 14.0),
-            (ids!(settings_button), 14.0),
-            (ids!(files_button), 14.0),
-            (ids!(maps_button), 14.0),
-            (ids!(music_button), 14.0),
-            (ids!(weather_widget), 10.0),
             (ids!(weather_save_button), 14.0),
             (ids!(weather_locate_button), 14.0),
-            (ids!(notes_button), 14.0),
-            (ids!(calculator_button), 14.0),
-            (ids!(browser_button), 14.0),
-            (ids!(connectivity_button), 14.0),
         ];
         for (id, base_size) in font_targets {
             let mut widget = self.ui.widget(cx, id);
@@ -2695,22 +2797,7 @@ impl App {
             script_apply_eval!(cx, widget, {draw_text.text_style.font_size: #(font_size)});
         }
         let grid_font = ((size.x - 72.0) / 3.0 / 14.0).clamp(8.0, 14.0);
-        for id in [
-            ids!(courier_button),
-            ids!(camera_button),
-            ids!(photos_button),
-            ids!(music_button),
-            ids!(maps_button),
-            ids!(calendar_button),
-            ids!(clock_button),
-            ids!(weather_button),
-            ids!(files_button),
-            ids!(notes_button),
-            ids!(calculator_button),
-            ids!(browser_button),
-            ids!(settings_button),
-            ids!(connectivity_button),
-        ] {
+        for id in home_app_slots() {
             let mut widget = self.ui.widget(cx, id);
             script_apply_eval!(cx, widget, {draw_text.text_style.font_size: #(grid_font)});
         }
@@ -2733,43 +2820,15 @@ impl App {
             self.ui.label(cx, ids!(home_date)).set_text(cx, &format!(
                 "{}, {} {}", WEEKDAYS[weekday], MONTHS[(now.month - 1) as usize], now.day
             ).to_uppercase());
-            let day_labels = [
-                ids!(calendar_days.day_1),
-                ids!(calendar_days.day_2),
-                ids!(calendar_days.day_3),
-                ids!(calendar_days.day_4),
-                ids!(calendar_days.day_5),
-                ids!(calendar_days.day_6),
-                ids!(calendar_days.day_7),
-            ];
-            for (label_id, date) in day_labels
-                .into_iter()
-                .zip(calendar_week(now.year, now.month, now.day))
-            {
-                let mut cell = self.ui.widget(cx, label_id);
-                let is_today = date == (now.year, now.month, now.day);
-                let (highlight, ink) = if is_today {
-                    (1.0f32, vec4(0.08, 0.08, 0.08, 1.0))
-                } else {
-                    (0.0f32, shell_colors(cx).text)
-                };
-                script_apply_eval!(cx, cell, {draw_bg.today: #(highlight)});
-                let mut label = cell.label(cx, ids!(text));
-                label.set_text(cx, &date.2.to_string());
-                script_apply_eval!(cx, label, {draw_text.color: #(ink)});
-                cell.redraw(cx);
-            }
         }
         if self.event_minute != Some(minute_key) {
-            self.cached_events = upcoming_events_text(now, self.store.as_ref());
+            let events = upcoming_events_text(now, self.store.as_ref());
             self.event_minute = Some(minute_key);
-            self.ui
-                .label(cx, ids!(events_text))
-                .set_text(cx, &self.cached_events);
+            self.ui.label(cx, ids!(events_text)).set_text(cx, &events);
         }
 
         if self.current_screen == AppScreen::Clock {
-            self.refresh_clock_status(cx);
+            self.ask_clock_status(cx);
         }
     }
 
@@ -2782,11 +2841,29 @@ impl App {
             self.open_zephyr(cx);
             return;
         }
+        if app_id == "photos" || app_id == "camera" {
+            if let Err(error) = self.record_app_usage(app_id) {
+                log!("mobile-os-shell: {error}");
+            }
+            self.origins.clear();
+            let shown = self.show_vision(cx, |vision, cx, ui, data| {
+                if app_id == "camera" {
+                    vision.open_camera(cx, ui, data);
+                } else {
+                    vision.open(cx, ui, data);
+                }
+                Ok(())
+            });
+            if let Err(error) = shown {
+                self.ui.label(cx, ids!(utility_status)).set_text(cx, &format!("{name} unavailable: {error}"));
+            }
+            return;
+        }
         if app_id == "courier" {
             self.open_courier(cx, Some(Tab::Inbox));
             return;
         }
-        let status = match self.open_client_app(cx, app_id, AppScreen::Home) {
+        let status = match self.open_client_app(cx, app_id, None) {
             Ok(status) => status,
             Err(error) => {
                 self.ui
@@ -2801,11 +2878,6 @@ impl App {
     }
 
     fn open_power_settings(&mut self, cx: &mut Cx) {
-        if self.current_screen == AppScreen::NativeReader {
-            self.power_menu_after_reader = true;
-            self.close_native_app(cx);
-            return;
-        }
         self.show_home(cx);
         self.ui.widget(cx, ids!(header)).set_visible(cx, false);
         self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, false);
@@ -2826,53 +2898,52 @@ impl App {
             cx,
             "Choose Restart or Shut down, then Confirm. Unsaved work may be lost.",
         );
+        self.ui
+            .widget(cx, ids!(power_keys_hint))
+            .set_visible(cx, Path::new(POWER_KEYS).is_dir());
+        for (_, _, _, answer) in settings_buttons() {
+            self.ui.widget(cx, answer).set_visible(cx, answer == ids!(settings_result));
+        }
         self.ui.redraw(cx);
-        self.request_hardware_setting(cx, "refresh", "", "");
+        self.request_hardware_setting(cx, REFRESH, "", "");
+    }
+
+    fn show_settings_answer(&mut self, cx: &mut Cx, action: &str, answer: &str) {
+        let id = settings_buttons()
+            .into_iter()
+            .find(|(_, asked, _, _)| *asked == action)
+            .map_or(&ids!(settings_result)[..], |(_, _, _, place)| place);
+        self.ui.label(cx, id).set_text(cx, answer);
+        self.ui.widget(cx, id).set_visible(cx, true);
+        self.ui.redraw(cx);
     }
 
     fn request_hardware_setting(&mut self, cx: &mut Cx, action: &str, value: &str, secret: &str) {
         let message = match self.hardware_settings.request(action, value, secret) {
-            Ok(()) => {
-                self.hardware_refresh_requested = action == "refresh";
-                "Reading hardware / applying request...".to_string()
-            }
+            Ok(()) if action == REFRESH => "Reading hardware...".to_string(),
+            Ok(()) => "One moment...".to_string(),
             Err(error) => {
                 log!("mobile-os-shell: {error}");
                 error
             }
         };
-        self.ui
-            .label(cx, ids!(settings_result))
-            .set_text(cx, &message);
+        self.show_settings_answer(cx, action, &message);
     }
 
     fn poll_hardware_settings(&mut self, cx: &mut Cx) {
-        if let Some(result) = self.hardware_settings.poll() {
-            let failed = result.is_err();
-            let message = match result {
-                Ok(message) => message,
+        while let Some((action, result)) = self.hardware_settings.poll() {
+            let answer = match result {
+                Ok(status) if action == REFRESH => {
+                    self.ui.label(cx, ids!(hardware_status)).set_text(cx, &status);
+                    "Hardware status refreshed. Details are below.".to_string()
+                }
+                Ok(answer) => answer,
                 Err(error) => {
                     log!("mobile-os-shell: {error}");
                     error
                 }
             };
-            if self.hardware_refresh_requested {
-                self.ui
-                    .label(cx, ids!(hardware_status))
-                    .set_text(cx, &message);
-                self.ui.label(cx, ids!(settings_result)).set_text(
-                    cx,
-                    if failed {
-                        &message
-                    } else {
-                        "Hardware status refreshed. Details are below."
-                    },
-                );
-            } else {
-                self.ui
-                    .label(cx, ids!(settings_result))
-                    .set_text(cx, &message);
-            }
+            self.show_settings_answer(cx, &action, &answer);
         }
     }
 
@@ -2892,7 +2963,7 @@ impl App {
         ] {
             let radio = &radios[name];
             let ink = if radio["on"] == true {
-                shell_colors(cx).text
+                shell_colors().text
             } else {
                 vec4(163.0 / 255.0, 168.0 / 255.0, 179.0 / 255.0, 1.0)
             };
@@ -2945,16 +3016,14 @@ impl App {
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
         set_base_theme(cx, BaseTheme::Dark);
+        draw_plain_letters(cx);
         #[cfg(target_os = "linux")]
-        match fs::read_to_string("/run/mobile-os-power/request") {
-            Ok(request) => self.power_key_request = request,
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                log!("mobile-os-shell: cannot initialize power-key request: {error}");
-            }
-            _ => {}
+        if let Some(request) = read_power_key_request() {
+            self.power_key_request = request;
         }
         self.keyboard_tick = Some(cx.start_interval(0.15));
         self.keyboard_layout(cx);
+        self.ensure_keyboard(cx);
         match DataStore::from_environment() {
             Ok(store) => {
                 match store.read_state("battery-percentage")
@@ -2972,10 +3041,7 @@ impl MatchEvent for App {
                     .map_err(|error| format!("Cannot read app usage: {error}"))
                     .and_then(|state| AppUsage::from_state(state.as_deref()))
                 {
-                    Ok(usage) => {
-                        self.app_usage = Some(usage);
-                        self.refresh_app_tiles(cx);
-                    }
+                    Ok(usage) => self.app_usage = Some(usage),
                     Err(error) => {
                         log!("mobile-os-shell: {error}");
                         self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
@@ -3007,13 +3073,10 @@ impl MatchEvent for App {
                     };
                     self.ui.widget(cx, ids!(first_run)).set_visible(cx, needed);
                 }
-                #[cfg(target_os = "linux")]
-                let root = store.root().to_path_buf();
-                #[cfg(target_os = "linux")]
-                if let Err(error) = self.onboard.start(&root.join("keyboard").join("onboard")) {
-                    log!("mobile-os-shell: keyboard: {error}");
-                }
                 self.zephyr.load_settings(&store);
+                if let Err(error) = self.vision.listen() {
+                    log!("mobile-os-shell: {error}");
+                }
                 self.store = Some(store);
                 self.weather_zip = match self.store.as_ref().map(|s| s.read_state("weather-zip")) {
                     Some(Ok(Some(value))) if valid_zip(value.trim()) => value.trim().to_string(),
@@ -3036,10 +3099,11 @@ impl MatchEvent for App {
                 }
             }
         }
+        self.refresh_app_tiles(cx);
         self.update_font_sizes(cx);
         self.update_clock(cx);
         self.update_battery_bar(cx);
-        self.refresh_clock_status(cx);
+        self.ask_clock_status(cx);
         self.refresh_weather(cx);
         self.clock_tick = Some(cx.start_interval(1.0));
     }
@@ -3052,14 +3116,17 @@ impl MatchEvent for App {
         if self.zephyr.handle_actions(cx, &self.ui, actions, self.store.as_ref()) {
             self.refresh_zephyr_slate(cx);
         }
+        if self.current_screen == AppScreen::Vision {
+            self.vision.handle_actions(cx, &self.ui, actions);
+            self.grant_vision_wishes(cx);
+        }
         if self.current_screen == AppScreen::Courier {
             self.courier.handle_actions(cx, &self.ui, actions);
             self.grant_courier_wishes(cx);
         }
         if self.ui.button(cx, ids!(battery_percentage_toggle)).clicked(actions) {
             let show = !self.show_battery_percentage;
-            let result = self.store.as_ref()
-                .ok_or_else(|| "Persistent app storage is unavailable.".to_string())
+            let result = self.store()
                 .and_then(|store| store.save_state("battery-percentage", if show { "true" } else { "false" })
                     .map_err(|error| format!("Cannot save battery percentage setting: {error}")));
             match result {
@@ -3079,7 +3146,7 @@ impl MatchEvent for App {
             .clicked(actions)
         {
             let status = self
-                .open_client_app(cx, "settings", AppScreen::Home)
+                .open_client_app(cx, "settings", None)
                 .unwrap_or_else(|error| format!("Settings unavailable: {error}"));
             self.ui
                 .label(cx, ids!(first_run_status))
@@ -3091,9 +3158,7 @@ impl MatchEvent for App {
             .clicked(actions)
         {
             let result = self
-                .store
-                .as_ref()
-                .ok_or_else(|| "Persistent app storage is unavailable.".to_string())
+                .store()
                 .and_then(|store| {
                     store
                         .save_state("first-run", "complete")
@@ -3109,47 +3174,15 @@ impl MatchEvent for App {
                 }
             }
         }
-        for (id, action, input) in [
-            (ids!(settings_refresh), "refresh", None),
-            (ids!(wifi_on), "wifi-on", None),
-            (ids!(wifi_off), "wifi-off", None),
-            (ids!(wifi_scan), "wifi-scan", None),
-            (ids!(wifi_disconnect), "wifi-disconnect", None),
-            (
-                ids!(wifi_connect),
-                "wifi-connect",
-                Some(ids!(settings_ssid)),
-            ),
-            (ids!(bluetooth_on), "bluetooth-on", None),
-            (ids!(bluetooth_off), "bluetooth-off", None),
-            (ids!(bluetooth_scan), "bluetooth-scan", None),
-            (
-                ids!(bluetooth_connect),
-                "bluetooth-connect",
-                Some(ids!(settings_bluetooth_address)),
-            ),
-            (
-                ids!(bluetooth_disconnect),
-                "bluetooth-disconnect",
-                Some(ids!(settings_bluetooth_address)),
-            ),
-            (ids!(cellular_on), "cellular-on", None),
-            (ids!(cellular_off), "cellular-off", None),
-            (
-                ids!(cellular_connect),
-                "cellular-connect",
-                Some(ids!(settings_apn)),
-            ),
-            (
-                ids!(brightness_apply),
-                "brightness",
-                Some(ids!(settings_brightness)),
-            ),
-            (ids!(volume_apply), "volume", Some(ids!(settings_volume))),
-            (ids!(speaker_mute), "speaker-mute", None),
-            (ids!(mic_mute), "mic-mute", None),
-        ] {
+        for (id, action, input, _) in settings_buttons() {
             if self.ui.button(cx, id).clicked(actions) {
+                if SETTINGS_APPS.contains(&action) {
+                    if let Err(error) = self.open_client_app(cx, action, Some(Origin::Settings)) {
+                        log!("mobile-os-shell: {error}");
+                        self.show_settings_answer(cx, action, &error);
+                    }
+                    break;
+                }
                 let value = input
                     .map(|id| self.ui.text_input(cx, id).text())
                     .unwrap_or_default();
@@ -3163,28 +3196,6 @@ impl MatchEvent for App {
                 };
                 self.request_hardware_setting(cx, action, &value, &secret);
                 break;
-            }
-        }
-        for (button, client) in [
-            (ids!(system_settings), "settings"),
-            (ids!(bluetooth_pairing), "bluetooth-settings"),
-            (ids!(email_accounts), "online-accounts"),
-        ] {
-            if self.ui.button(cx, button).clicked(actions) {
-                match self.open_client_app(cx, client, AppScreen::Home) {
-                    Ok(_) => {
-                        self.power_menu_after_reader = true;
-                        self.ui
-                            .button(cx, ids!(native_app_back))
-                            .set_text(cx, "Back to Settings");
-                    }
-                    Err(error) => {
-                        log!("mobile-os-shell: {error}");
-                        self.ui
-                            .label(cx, ids!(settings_result))
-                            .set_text(cx, &error);
-                    }
-                }
             }
         }
         for (id, action, message) in [
@@ -3210,7 +3221,12 @@ impl MatchEvent for App {
         if self.ui.button(cx, ids!(confirm_power)).clicked(actions) {
             if let Some(action) = self.pending_power.take() {
                 let message = match power::execute(action) {
-                    Ok(()) => "Device power request accepted.".to_string(),
+                    Ok(ends_shell) => {
+                        if ends_shell {
+                            cx.quit();
+                        }
+                        "Device power request accepted.".to_string()
+                    }
                     Err(error) => {
                         log!("mobile-os-shell: {error}");
                         error
@@ -3220,9 +3236,6 @@ impl MatchEvent for App {
             }
         }
         self.handle_keyboard_actions(cx, actions);
-        if self.ui.button(cx, ids!(native_app_back)).clicked(actions) {
-            self.close_native_app(cx);
-        }
         if self.ui.button(cx, ids!(slate_all_apps)).clicked(actions) {
             let expanded = !self.ui.widget(cx, ids!(app_tiles)).visible();
             self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, expanded);
@@ -3238,7 +3251,7 @@ impl MatchEvent for App {
             (ids!(slate_weather), "Weather", "weather"),
             (ids!(slate_audio), "Zephyr", "music"),
             (ids!(slate_settings), "Settings", "settings"),
-            (ids!(slate_gallery), "Gallery", "photos"),
+            (ids!(slate_gallery), "Vision", "photos"),
         ] {
             if self.ui.button(cx, button).clicked(actions) {
                 self.activate_utility(cx, name, app_id);
@@ -3248,8 +3261,6 @@ impl MatchEvent for App {
             self.activate_utility(cx, "Calendar", "calendar");
         } else if self.ui.button(cx, ids!(time_label)).clicked(actions) {
             self.activate_utility(cx, "Clock", "clock");
-        } else if self.ui.button(cx, ids!(weather_widget)).clicked(actions) {
-            self.activate_utility(cx, "Weather", "weather");
         } else if self.ui.button(cx, ids!(legacy_calendar)).clicked(actions) {
             self.show_workspace(cx, AppScreen::Calendar);
         } else if self.ui.button(cx, ids!(legacy_clock)).clicked(actions) {
@@ -3282,40 +3293,17 @@ impl MatchEvent for App {
             .clicked(actions)
         {
             if self.timer_remaining.is_some() {
-                match clock::request("stop-timer", None) {
-                    Ok(_) => {
-                        self.clock_error = None;
-                        self.refresh_clock_status(cx);
-                    }
-                    Err(error) => {
-                        self.clock_error = Some(error);
-                        self.refresh_clock_status(cx);
-                    }
-                }
+                self.ask_clock(cx, "stop-timer", "");
             } else {
-                let duration = self
-                    .ui
-                    .text_input(cx, ids!(timer_seconds_input))
-                    .text()
-                    .trim()
-                    .parse::<u64>();
-                match duration {
+                let duration = self.ui.text_input(cx, ids!(timer_seconds_input)).text();
+                match duration.trim().parse::<u64>() {
                     Ok(seconds) if (1..=604_800).contains(&seconds) => {
-                        match clock::request("start-timer", Some(&seconds.to_string())) {
-                            Ok(_) => {
-                                self.clock_error = None;
-                                self.refresh_clock_status(cx);
-                            }
-                            Err(error) => {
-                                self.clock_error = Some(error);
-                                self.refresh_clock_status(cx);
-                            }
-                        }
+                        self.ask_clock(cx, "start-timer", &seconds.to_string());
                     }
                     _ => {
                         self.clock_error =
                             Some("Enter a timer duration from 1 to 604800 seconds.".to_string());
-                        self.refresh_clock_status(cx);
+                        self.ask_clock_status(cx);
                     }
                 }
             }
@@ -3327,21 +3315,11 @@ impl MatchEvent for App {
             self.save_alarm(cx);
         }
 
-        {
-            let ordered = self.app_usage.clone().unwrap_or_default().ordered();
-            for (button_id, (app_id, name, _)) in home_app_slots().into_iter().zip(ordered) {
-                if self.ui.button(cx, button_id).clicked(actions) {
-                    self.activate_utility(cx, name, app_id);
-                    break;
-                }
+        for (slot, (app_id, name, _)) in home_app_slots().into_iter().zip(self.tiles.clone()) {
+            if self.ui.button(cx, slot).clicked(actions) {
+                self.activate_utility(cx, name, app_id);
+                break;
             }
-        }
-        if self.ui.button(cx, ids!(connectivity_button)).clicked(actions) {
-            #[cfg(target_os = "linux")]
-            let status = connectivity::status_report();
-            #[cfg(not(target_os = "linux"))]
-            let status = "Radio checks require Linux.".to_string();
-            self.ui.label(cx, ids!(utility_status)).set_text(cx, &status);
         }
     }
 }
@@ -3364,7 +3342,12 @@ impl AppMain for App {
             }
         }
         self.continue_apps_reveal(cx, event);
+        let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
+        let gesture = self.navigation_gestures.handle_event(event, size.x, size.y);
         if self.route_keyboard_pointer(cx, event) {
+            if gesture == Some(NavigationGesture::Home) {
+                self.navigate_home(cx);
+            }
             return;
         }
         if let Event::WindowCloseRequested(request) = event {
@@ -3383,14 +3366,16 @@ impl AppMain for App {
                 handled.set(true);
             }
         }
-        let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
-        match self.navigation_gestures.handle_event(event, size.x, size.y) {
-            // Dragging along Zephyr's progress line can end up looking like a swipe.
-            Some(_) if self.zephyr.scrubbing() => {}
-            Some(navigation::NavigationGesture::Home) => self.navigate_home(cx),
-            Some(navigation::NavigationGesture::Back) => self.navigate_back(cx),
-            None => {}
+        // Dragging along Zephyr's progress line can end up looking like a swipe.
+        let swiped_back = gesture == Some(NavigationGesture::Back)
+            && !self.zephyr.scrubbing()
+            && !(self.current_screen == AppScreen::Vision && self.vision.holding(cx, &self.ui));
+        let mut lifted = None;
+        if swiped_back {
+            self.navigate_back(cx);
+            lifted = navigation::lifted_outside(event);
         }
+        let event = lifted.as_ref().unwrap_or(event);
         if self
             .clock_tick
             .as_ref()
@@ -3403,23 +3388,30 @@ impl AppMain for App {
                 self.update_battery_bar(cx);
             }
             #[cfg(target_os = "linux")]
-            match fs::read_to_string("/run/mobile-os-power/request") {
-                Ok(request) if request != self.power_key_request => {
+            if let Some(request) = read_power_key_request() {
+                if request != self.power_key_request {
                     self.power_key_request = request;
                     self.open_power_settings(cx);
                 }
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    log!("mobile-os-shell: cannot read power-key request: {error}");
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(store) = &self.store {
+                // An app gets the place that Home has.
+                let bounds = self.pixels(cx, ids!(shell_content_scroll));
+                if let Err(error) = self.native_apps.keep_alarms(store.root(), bounds) {
+                    log!("mobile-os-shell: alarms will not ring: {error}");
                 }
-                _ => {}
             }
             self.poll_native_apps(cx);
+            self.poll_clock(cx);
             self.poll_hardware_settings(cx);
             if let Err(error) = self.hardware_settings.watch_radios() {
                 log!("mobile-os-shell: {error}");
             }
             self.refresh_settings_slate(cx);
             self.poll_zephyr(cx);
+            self.poll_vision(cx);
+            self.vision.tick(cx, &self.ui);
             self.poll_courier(cx);
             self.courier.tick(cx, &self.ui, self.current_screen == AppScreen::Courier);
             self.zephyr.tick(cx, &self.ui, self.current_screen == AppScreen::Zephyr);
@@ -3434,9 +3426,11 @@ impl AppMain for App {
         self.match_event(cx, event);
         if matches!(event, Event::Signal) {
             self.poll_native_apps(cx);
+            self.poll_clock(cx);
             self.poll_hardware_settings(cx);
             self.refresh_settings_slate(cx);
             self.poll_zephyr(cx);
+            self.poll_vision(cx);
             self.poll_courier(cx);
         }
         self.ui.handle_event(cx, event, &mut Scope::empty());
@@ -3447,6 +3441,13 @@ impl AppMain for App {
             if self.zephyr.handle_pointer(cx, &self.ui, event, self.store.as_ref()) {
                 self.refresh_zephyr_slate(cx);
             }
+        }
+        if self.current_screen == AppScreen::Vision {
+            self.vision.handle_event(cx, &self.ui, event);
+            self.grant_vision_wishes(cx);
+        } else if self.vision.is_open() {
+            // A call, another app or Home has taken the screen.
+            self.vision.leave(cx, &self.ui);
         }
         self.update_native_surface(cx);
         self.update_onboard(cx);
@@ -3513,13 +3514,6 @@ const MONTHS: [&str; 12] = [
 struct LocalEvent {
     timestamp: (i32, u32, u32, u32, u32),
     title: String,
-}
-
-fn calendar_week(year: i32, month: u32, day: u32) -> [(i32, u32, u32); 7] {
-    let today = makepad_civil_time::from_ymd(year, month, day);
-    let sunday_offset = (makepad_civil_time::weekday(today) + 1) % 7;
-    let sunday = today - sunday_offset as i32;
-    std::array::from_fn(|index| makepad_civil_time::to_ymd(sunday + index as i32))
 }
 
 /// Parse one local `YYYY-MM-DD HH:MM | Title` entry from events.txt.
@@ -3606,19 +3600,12 @@ fn format_local_event(event: &LocalEvent) -> String {
     let (year, month, day, hour, minute) = event.timestamp;
     let weekday =
         makepad_civil_time::weekday(makepad_civil_time::from_ymd(year, month, day)) as usize;
-    let hour12 = match hour % 12 {
-        0 => 12,
-        hour => hour,
-    };
-    let period = if hour < 12 { "AM" } else { "PM" };
     format!(
-        "{}, {} {} · {}:{:02} {} · {}",
+        "{}, {} {} · {} · {}",
         WEEKDAYS_SHORT[weekday],
         MONTHS[(month - 1) as usize],
         day,
-        hour12,
-        minute,
-        period,
+        format_clock_time(hour, minute),
         event.title
     )
 }
@@ -3639,12 +3626,9 @@ fn upcoming_events_text(
         }
     };
     if let Some(store) = store {
-        match store.list_files() {
+        match store.list_events() {
             Ok(files) => {
-                for file in files
-                    .into_iter()
-                    .filter(|file| file.kind == FileKind::Calendar)
-                {
+                for file in files {
                     match std::fs::read_to_string(&file.path) {
                         Ok(ics) => {
                             if let Some(event) = ical_event_as_legacy_text(&ics) {
@@ -3730,16 +3714,45 @@ fn valid_zip(value: &str) -> bool {
     value.len() == 5 && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-// Returns the raw scalar after `"key":`, unquoted; avoids a JSON dependency.
-fn json_value(body: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let rest = body[body.find(&needle)? + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    if let Some(quoted) = rest.strip_prefix('"') {
-        return Some(quoted[..quoted.find('"')?].to_string());
+/// What a service for the weather has answered. An error means that it has to be asked again:
+/// it is busy or has a problem, or something else has answered in its place.
+fn weather_answer(status: u16, body: &str) -> Result<Value, String> {
+    match status {
+        200 => serde_json::from_str(body).map_err(|error| error.to_string()),
+        429 | 500.. => Err(format!("HTTP status {status}")),
+        _ => Ok(Value::Null),
     }
-    let end = rest.find([',', '}', ']']).unwrap_or(rest.len());
-    Some(rest[..end].trim().to_string())
+}
+
+/// Latitude, longitude and name of a ZIP code's place, from zippopotam.us.
+fn zip_place(answer: &Value) -> Option<(f64, f64, String)> {
+    let place = &answer["places"][0];
+    let text = |name: &str| place[name].as_str().unwrap_or_default();
+    let name = format!("{}, {}", text("place name"), text("state abbreviation"));
+    Some((text("latitude").parse().ok()?, text("longitude").parse().ok()?, name))
+}
+
+/// What a station of the National Weather Service has measured, for Home and for Old Weather.
+fn observation(answer: &Value) -> Option<(String, String)> {
+    let measured = &answer["properties"];
+    let value = |name: &str| measured[name]["value"].as_f64();
+    let temperature = value("temperature")? * 9.0 / 5.0 + 32.0;
+    let precipitation = value("precipitationLastHour").unwrap_or(0.0) / 25.4;
+    let humidity = value("relativeHumidity").unwrap_or(0.0);
+    let wind = value("windSpeed").unwrap_or(0.0) * 0.621_371;
+    let sky = measured["textDescription"].as_str().filter(|text| !text.is_empty()).unwrap_or("Conditions");
+    let short: String = if sky.chars().count() > 9 {
+        sky.chars().take(8).chain(['…']).collect()
+    } else {
+        sky.to_string()
+    };
+    let station = measured["station"].as_str().and_then(|url| url.rsplit('/').next()).unwrap_or_default();
+    Some((
+        format!("{temperature:.0}°F\n{short}"),
+        format!(
+            "{temperature:.0}°F · {sky}\nPrecipitation (last hour) {precipitation:.2} in\nHumidity {humidity:.0}%\nWind {wind:.0} mph\nSource: National Weather Service station {station}."
+        ),
+    ))
 }
 
 fn nws_request(cx: &mut Cx, id: LiveId, url: String) {
@@ -3751,59 +3764,6 @@ fn nws_request(cx: &mut Cx, id: LiveId, url: String) {
         "mobile-os-shell (weather widget)".to_string(),
     );
     cx.http_request(id, request);
-}
-
-// Strips whitespace outside string literals so pretty-printed JSON matches the simple key lookups.
-fn compact_json(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let (mut in_string, mut escaped) = (false, false);
-    for ch in body.chars() {
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-        } else if ch == '"' {
-            in_string = true;
-            out.push(ch);
-        } else if !ch.is_whitespace() {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn json_string(body: &str, key: &str) -> Option<String> {
-    json_value(body, key).filter(|value| value != "null")
-}
-
-// NWS icon URLs look like .../icons/land/night/tsra_hi,40?size=medium.
-// Icon kinds for the weather_icon shader: 0 sun/moon, 1 partly cloudy, 2 cloud, 3 fog, 4 rain, 5 snow, 7 storm.
-fn weather_icon_from_nws(icon: &str) -> (f32, bool) {
-    let rest = icon.split("/icons/").nth(1).unwrap_or("");
-    let mut parts = rest.split('/').skip(1);
-    let night = parts.next() == Some("night");
-    let condition = parts
-        .next()
-        .unwrap_or("")
-        .split([',', '?'])
-        .next()
-        .unwrap_or("");
-    let kind = match condition {
-        "skc" | "few" | "wind_skc" | "wind_few" | "hot" | "cold" => 0.0,
-        "sct" | "wind_sct" => 1.0,
-        "fog" | "haze" | "smoke" | "dust" => 3.0,
-        "snow" | "blizzard" | "sleet" | "fzra" | "rain_snow" | "rain_sleet" | "snow_sleet"
-        | "rain_fzra" | "snow_fzra" => 5.0,
-        c if c.starts_with("tsra") || c == "tornado" || c == "hurricane" => 7.0,
-        c if c.starts_with("rain") => 4.0,
-        _ => 2.0,
-    };
-    (kind, night)
 }
 
 fn valid_alarm_time(value: &str) -> bool {
@@ -3830,16 +3790,9 @@ fn format_timer(seconds: u64) -> String {
 impl App {
     fn ensure_keyboard(&mut self, cx: &mut Cx) {
         #[cfg(target_os = "linux")]
-        if !self.onboard.running() {
-            let result = self
-                .store
-                .as_ref()
-                .ok_or_else(|| "Keyboard storage is unavailable.".to_string())
-                .and_then(|store| self.onboard.start(&store.root().join("keyboard/onboard")));
-            if let Err(error) = result {
-                log!("mobile-os-shell: keyboard unavailable: {error}");
-                self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
-            }
+        if let Err(error) = self.onboard.start() {
+            log!("mobile-os-shell: keyboard unavailable: {error}");
+            self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = cx;
@@ -3862,6 +3815,8 @@ impl App {
         let was_ready = self.onboard.ready();
         if let Some(reason) = self.onboard.poll() {
             log!("mobile-os-shell: keyboard unavailable: {reason}");
+            // The next tap on Keyboard or on a field starts it again.
+            self.keyboard.hide();
         }
         if self.onboard.take_hidden() {
             self.keyboard.hide();
@@ -3873,17 +3828,8 @@ impl App {
         if !self.onboard.ready() {
             return;
         }
-        let area = self.ui.widget(cx, ids!(keyboard_panel)).area();
-        let bounds = (self.keyboard.visible && !area.is_empty()).then(|| {
-            let rect = area.rect(cx);
-            let dpi = cx.get_dpi_factor_of(&area);
-            (
-                (rect.pos.x * dpi).round() as i32,
-                (rect.pos.y * dpi).round() as i32,
-                (rect.size.x * dpi).round().max(0.0) as u32,
-                (rect.size.y * dpi).round().max(0.0) as u32,
-            )
-        });
+        let drawn = !self.ui.widget(cx, ids!(keyboard_panel)).area().is_empty();
+        let bounds = (self.keyboard.visible && drawn).then(|| self.pixels(cx, ids!(keyboard_panel)));
         self.onboard.place(bounds);
     }
 
@@ -3958,8 +3904,6 @@ impl App {
 
     fn handle_keyboard_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         if self.ui.button(cx, ids!(keyboard_home)).clicked(actions) {
-            self.keyboard.hide();
-            self.keyboard_layout(cx);
             self.navigate_home(cx);
         }
         if self.ui.button(cx, ids!(keyboard_back)).clicked(actions) {
@@ -3983,6 +3927,50 @@ impl App {
             self.keyboard_layout(cx);
         }
     }
+}
+
+type SettingsButton = (&'static [LiveId], &'static str, Option<&'static [LiveId]>, &'static [LiveId]);
+
+/// These buttons of the Settings page open an app.
+const SETTINGS_APPS: [&str; 3] = ["settings", "bluetooth-settings", "online-accounts"];
+
+/// The buttons of the Settings page: what each asks for, the field that goes with it, and
+/// where the answer appears.
+fn settings_buttons() -> [SettingsButton; 22] {
+    [
+        (ids!(system_settings), "settings", None, ids!(settings_result)),
+        (ids!(settings_refresh), REFRESH, None, ids!(settings_result)),
+        (ids!(wifi_on), "wifi-on", None, ids!(wifi_answer)),
+        (ids!(wifi_off), "wifi-off", None, ids!(wifi_answer)),
+        (ids!(wifi_scan), "wifi-scan", None, ids!(wifi_answer)),
+        (ids!(wifi_connect), "wifi-connect", Some(ids!(settings_ssid)), ids!(wifi_answer)),
+        (ids!(wifi_disconnect), "wifi-disconnect", None, ids!(wifi_answer)),
+        (ids!(bluetooth_on), "bluetooth-on", None, ids!(bluetooth_answer)),
+        (ids!(bluetooth_off), "bluetooth-off", None, ids!(bluetooth_answer)),
+        (ids!(bluetooth_scan), "bluetooth-scan", None, ids!(bluetooth_answer)),
+        (
+            ids!(bluetooth_connect),
+            "bluetooth-connect",
+            Some(ids!(settings_bluetooth_address)),
+            ids!(bluetooth_answer),
+        ),
+        (
+            ids!(bluetooth_disconnect),
+            "bluetooth-disconnect",
+            Some(ids!(settings_bluetooth_address)),
+            ids!(bluetooth_answer),
+        ),
+        (ids!(bluetooth_pairing), "bluetooth-settings", None, ids!(bluetooth_answer)),
+        (ids!(email_accounts), "online-accounts", None, ids!(accounts_answer)),
+        (ids!(cellular_on), "cellular-on", None, ids!(cellular_answer)),
+        (ids!(cellular_off), "cellular-off", None, ids!(cellular_answer)),
+        (ids!(data_on), "data-on", Some(ids!(settings_apn)), ids!(data_answer)),
+        (ids!(data_off), "data-off", None, ids!(data_answer)),
+        (ids!(brightness_apply), "brightness", Some(ids!(settings_brightness)), ids!(display_answer)),
+        (ids!(volume_apply), "volume", Some(ids!(settings_volume)), ids!(display_answer)),
+        (ids!(speaker_mute), "speaker-mute", None, ids!(display_answer)),
+        (ids!(mic_mute), "mic-mute", None, ids!(display_answer)),
+    ]
 }
 
 fn shell_text_inputs() -> [&'static [LiveId]; 23] {
@@ -4046,13 +4034,7 @@ impl App {
             _ => return false,
         };
         let over = point.is_some_and(|point| inside(point, cx));
-        if start {
-            self.keyboard_pointer = over;
-        }
-        let routed = self.keyboard_pointer || over;
-        if stop {
-            self.keyboard_pointer = false;
-        }
+        let routed = self.press.is_on_keys(start, stop, over);
         if routed {
             self.ui
                 .widget(cx, ids!(keyboard_panel))
@@ -4097,14 +4079,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        calendar_week, compact_json, escape_ical, first_run_needed, format_timer,
+        escape_ical, first_run_needed, format_timer,
         battery_percentage_setting, format_clock_time, format_home_clock, format_slate_weather,
         home_slate_size,
-        ical_event_as_legacy_text, json_value, parse_local_event, shell_colors_dark,
-        upcoming_local_events, valid_alarm_time, valid_zip, weather_due, weather_icon_from_nws,
-        AppUsage, LocalEvent, Vec4, HOME_APPS,
+        ical_event_as_legacy_text, observation, parse_local_event, settings_buttons, shell_colors,
+        upcoming_local_events, valid_alarm_time, valid_zip, weather_answer, weather_due, zip_place,
+        AppUsage, LocalEvent, Value, Vec4, HOME_APPS, SETTINGS_APPS,
     };
     use makepad_civil_time::LocalDateTime;
+    use serde_json::json;
 
     #[test]
     fn app_usage_orders_by_confirmed_launches_and_keeps_default_ties() {
@@ -4173,14 +4156,12 @@ mod tests {
             }
             0.2126 * channel(color.x) + 0.7152 * channel(color.y) + 0.0722 * channel(color.z)
         }
-        {
-            let colors = shell_colors_dark();
-            for background in [colors.background, colors.hover, colors.toolbar] {
-                let text = luminance(colors.text);
-                let surface = luminance(background);
-                let ratio = (text.max(surface) + 0.05) / (text.min(surface) + 0.05);
-                assert!(ratio >= 4.5, "Dark text contrast: {ratio}");
-            }
+        let colors = shell_colors();
+        for background in [colors.background, colors.hover, colors.toolbar] {
+            let text = luminance(colors.text);
+            let surface = luminance(background);
+            let ratio = (text.max(surface) + 0.05) / (text.min(surface) + 0.05);
+            assert!(ratio >= 4.5, "Dark text contrast: {ratio}");
         }
     }
 
@@ -4192,52 +4173,47 @@ mod tests {
     }
 
     #[test]
-    fn parses_weather_json_and_zip() {
-        let geo = r#"{"post code": "97216", "places": [{"place name": "Portland", "longitude": "-122.5", "latitude": "45.5"}]}"#;
-        assert_eq!(json_value(geo, "latitude").as_deref(), Some("45.5"));
-        assert_eq!(json_value(geo, "place name").as_deref(), Some("Portland"));
-        let current = r#"{"temperature_2m":58.3,"weather_code":3}"#;
-        assert_eq!(
-            json_value(current, "temperature_2m").as_deref(),
-            Some("58.3")
-        );
-        assert_eq!(json_value(current, "weather_code").as_deref(), Some("3"));
-        assert!(valid_zip("97216") && !valid_zip("9721") && !valid_zip("9721a"));
-        assert_eq!(
-            compact_json("{\n \"temperature\": {\n \"value\": 12.5 },\n \"t\": \"a b\"\n}"),
-            "{\"temperature\":{\"value\":12.5},\"t\":\"a b\"}"
-        );
-        assert_eq!(
-            weather_icon_from_nws(
-                "https://api.weather.gov/icons/land/night/tsra_hi,40?size=medium"
-            ),
-            (7.0, true)
-        );
-        assert_eq!(
-            weather_icon_from_nws(
-                "https://api.weather.gov/icons/land/day/rain_showers,60/rain,30?size=medium"
-            ),
-            (4.0, false)
-        );
-        assert_eq!(
-            weather_icon_from_nws("https://api.weather.gov/icons/land/day/few?size=medium"),
-            (0.0, false)
-        );
+    fn weather_is_read_from_the_answers_of_the_services() {
+        assert!(valid_zip("90210") && !valid_zip("9021") && !valid_zip("9021a"));
+        let place = json!({"post code": "90210", "places": [{"place name": "Beverly Hills",
+            "longitude": "-118.5", "latitude": "34.25", "state abbreviation": "CA"}]});
+        assert_eq!(zip_place(&place), Some((34.25, -118.5, "Beverly Hills, CA".to_string())));
+        assert_eq!(zip_place(&Value::Null), None);
+        let mut answer = json!({"properties": {
+            "station": "https://api.weather.gov/stations/KSMO",
+            "textDescription": "Mostly Cloudy",
+            "temperature": {"value": 20.0},
+            "windSpeed": {"value": 16.1},
+            "relativeHumidity": {"value": 61.4},
+            "precipitationLastHour": {"value": null},
+        }});
+        let (slate, details) = observation(&answer).unwrap();
+        assert_eq!(slate, "68°F\nMostly C…");
+        assert_eq!(details, "68°F · Mostly Cloudy\nPrecipitation (last hour) 0.00 in\n\
+            Humidity 61%\nWind 10 mph\nSource: National Weather Service station KSMO.");
+        answer["properties"]["temperature"]["value"] = Value::Null;
+        assert_eq!(observation(&answer), None);
     }
 
     #[test]
-    fn calendar_week_crosses_year_boundary() {
-        let week = calendar_week(2027, 1, 1);
-        assert_eq!(week[0], (2026, 12, 27));
-        assert_eq!(week[5], (2027, 1, 1));
-        assert_eq!(week[6], (2027, 1, 2));
+    fn a_busy_weather_service_is_asked_again_and_a_clear_answer_counts() {
+        for status in [429, 500, 503] {
+            assert!(weather_answer(status, "{}").is_err(), "{status}");
+        }
+        // The page of a network that wants a sign-in first.
+        assert!(weather_answer(200, "<html></html>").is_err());
+        assert_eq!(weather_answer(200, "{\"places\": []}"), Ok(json!({"places": []})));
+        assert_eq!(weather_answer(404, "{}"), Ok(Value::Null));
     }
 
     #[test]
-    fn calendar_handles_leap_day() {
-        let week = calendar_week(2024, 2, 29);
-        assert_eq!(week[4], (2024, 2, 29));
-        assert_eq!(week[5], (2024, 3, 1));
+    fn every_settings_button_asks_for_something_else() {
+        let mut actions: Vec<_> = settings_buttons().iter().map(|button| button.1).collect();
+        assert!(SETTINGS_APPS.iter().all(|app| actions.contains(app)));
+        let count = actions.len();
+        actions.sort();
+        actions.dedup();
+        assert_eq!(actions.len(), count);
     }
 
     #[test]

@@ -635,7 +635,10 @@ script_mod! {
                 1.0,
             )
             let bias = (0.5 - luma) * self.sdf_luma_bias
-            a = clamp(a - bias, 0.0, 1.0)
+            // Like msdf(): without this, light text has a faint box around each glyph.
+            if a > self.sdf_luma_bias * 0.5 {
+                a = clamp(a - bias, 0.0, 1.0)
+            }
             return a
         }
 

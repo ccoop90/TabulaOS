@@ -1,15 +1,20 @@
-//! The connection to a helper in `scripts/` that runs as long as the shell does. Both write
-//! lines of JSON.
+//! The connection to a helper in `scripts/` that runs next to the shell.
+//!
+//! Both sides write one JSON object per line. An event with a `bytes` number is followed by
+//! that many bytes.
 
-use makepad_widgets::SignalToUI;
+use makepad_widgets::{log, SignalToUI};
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const RESTART_AFTER: Duration = Duration::from_secs(10);
+/// More than any picture that a helper sends.
+const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Service {
@@ -17,10 +22,14 @@ pub struct Service {
     last_start: Option<Instant>,
 }
 
+type Data = Option<(Value, Vec<u8>)>;
+
 struct Running {
     process: Child,
     input: ChildStdin,
     events: Receiver<Value>,
+    /// The newest event that came with bytes. Older ones are of no use.
+    data: Arc<Mutex<Data>>,
 }
 
 /// Where a helper is installed or, in development, where its source is.
@@ -30,6 +39,42 @@ pub fn helper(name: &str) -> PathBuf {
         installed
     } else {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts").join(name)
+    }
+}
+
+/// Reads events until the helper closes its output or nobody listens any more.
+fn read_events(
+    output: impl Read,
+    data: &Mutex<Data>,
+    mut tell: impl FnMut(Value) -> bool,
+) -> io::Result<()> {
+    let mut output = BufReader::with_capacity(64 * 1024, output);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if output.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let event: Value = match serde_json::from_str(&line) {
+            Ok(event) => event,
+            Err(error) => {
+                log!("mobile-os-shell: bad event from a service: {error}");
+                continue;
+            }
+        };
+        if let Some(size) = event["bytes"].as_u64() {
+            if size > MAX_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "too many bytes"));
+            }
+            let mut bytes = Vec::with_capacity(size as usize);
+            if output.by_ref().take(size).read_to_end(&mut bytes)? as u64 != size {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            *data.lock().unwrap_or_else(|lock| lock.into_inner()) = Some((event, bytes));
+        } else if !tell(event) {
+            return Ok(());
+        }
+        SignalToUI::set_ui_signal();
     }
 }
 
@@ -53,25 +98,19 @@ impl Service {
             return Err(format!("{name} has no connection."));
         };
         let (sender, events) = mpsc::channel();
+        let data = Arc::new(Mutex::new(None));
+        let (shared, script) = (data.clone(), name.to_string());
         std::thread::Builder::new()
             .name("service-events".to_string())
             .spawn(move || {
-                for line in BufReader::new(output).lines().map_while(Result::ok) {
-                    match serde_json::from_str(&line) {
-                        Ok(event) => {
-                            if sender.send(event).is_err() {
-                                break;
-                            }
-                        }
-                        Err(error) => eprintln!("mobile-os-shell: bad event from a service: {error}"),
-                    }
-                    SignalToUI::set_ui_signal();
+                if let Err(error) = read_events(output, &shared, |event| sender.send(event).is_ok()) {
+                    log!("mobile-os-shell: {script}: {error}");
                 }
                 drop(sender);
                 SignalToUI::set_ui_signal();
             })
             .map_err(|error| format!("{name} has no reader: {error}"))?;
-        self.running = Some(Running { process, input, events });
+        self.running = Some(Running { process, input, events, data });
         Ok(())
     }
 
@@ -97,6 +136,12 @@ impl Service {
         }
     }
 
+    /// The newest event that came with bytes, once.
+    pub fn take_data(&mut self) -> Data {
+        let data = &self.running.as_ref()?.data;
+        data.lock().unwrap_or_else(|lock| lock.into_inner()).take()
+    }
+
     pub fn ask(&mut self, request: Value) -> Result<(), String> {
         let running = self
             .running
@@ -105,5 +150,47 @@ impl Service {
         writeln!(running.input, "{request}")
             .and_then(|()| running.input.flush())
             .map_err(|error| format!("The service does not answer: {error}"))
+    }
+
+    /// Lets the service finish what it is doing and end. It can be started again right away.
+    pub fn stop(&mut self) {
+        self.last_start = None;
+        let Some(Running { mut process, input, events, .. }) = self.running.take() else {
+            return;
+        };
+        // The end of its input tells it to stop.
+        drop(input);
+        let waiting = std::thread::Builder::new().name("service-end".to_string()).spawn(move || {
+            while events.recv().is_ok() {}
+            let _ = process.wait();
+        });
+        if let Err(error) = waiting {
+            log!("mobile-os-shell: a service is left to itself: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_and_bytes_are_told_apart() {
+        let output = b"{\"event\":\"a\"}\n{\"event\":\"frame\",\"bytes\":3}\n{\n}nonsense\n{\"event\":\"b\"}\n";
+        let (data, mut told) = (Mutex::new(None), Vec::new());
+        read_events(&output[..], &data, |event| {
+            told.push(event["event"].as_str().unwrap().to_string());
+            true
+        })
+        .unwrap();
+        assert_eq!(told, ["a", "b"]);
+        assert_eq!(data.lock().unwrap().take().unwrap().1, b"{\n}");
+    }
+
+    #[test]
+    fn a_picture_that_is_cut_off_or_absurd_is_an_error() {
+        for output in ["{\"bytes\":9}\nabc", "{\"bytes\":99999999999}\nabc"] {
+            assert!(read_events(output.as_bytes(), &Mutex::new(None), |_| true).is_err());
+        }
     }
 }

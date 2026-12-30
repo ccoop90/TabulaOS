@@ -49,7 +49,7 @@ sh "$SCRIPT_DIR/install-runtime.sh" "" --check
 
 select_abi_packages() {
     ABI_PACKAGES=
-    for base in libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2; do
+    for base in libasound2 libssl3; do
         selected=
         for package in "${base}t64" "$base"; do
             if ! policy=$(LC_ALL=C apt-cache policy "$package"); then
@@ -73,28 +73,8 @@ select_abi_packages() {
 apt-get update
 select_abi_packages
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    binutils \
-    bluez \
-    dbus \
-    network-manager \
-    modemmanager \
-    xserver-xorg xinit xauth openbox dunst pulseaudio pulseaudio-utils sound-theme-freedesktop blueman \
-    libdrm-tests \
-    systemd-resolved \
-    util-linux
-DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    python3-gi python3-dbus python3-qrcode libglib2.0-bin gir1.2-gtk-3.0 gir1.2-atspi-2.0 gir1.2-gstreamer-1.0 \
-    gir1.2-gcr-3 \
-    gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-    gstreamer1.0-plugins-bad at-spi2-core dbus-x11 polkitd \
-    wmctrl xdotool x11-utils onboard onboard-data mousepad evince ristretto vlc xarchiver libreoffice libreoffice-gtk3 \
-    epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
-    xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk \
-    thunar gnome-maps gnote gnome-calculator gthumb \
-    cheese \
-    evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
-    libnss3 libnspr4 libgbm1 libx11-6 libxi6 \
-    libxcomposite1 libxdamage1 libxrandr2 libxkbcommon0 $ABI_PACKAGES
+    $(sh "$SCRIPT_DIR/install-runtime.sh" "" --packages) \
+    util-linux dbus-x11 $ABI_PACKAGES
 
 if [ ! -x /usr/bin/xinit ]; then
     echo "error: expected the X11 session launcher at /usr/bin/xinit" >&2
@@ -102,7 +82,7 @@ if [ ! -x /usr/bin/xinit ]; then
 fi
 
 if ! getent passwd mobile >/dev/null 2>&1; then
-    useradd --create-home --comment "Mobile User" --shell /bin/sh mobile
+    useradd --uid 1000 --create-home --comment "Mobile User" --shell /bin/sh mobile
 fi
 # Mail account setup requires a nonempty login display name to construct its account form.
 case "$(getent passwd mobile | cut -d: -f5 | cut -d, -f1)" in
@@ -129,12 +109,6 @@ install -D -m 0755 "$SHELL_BINARY" /usr/local/bin/mobile-os-shell
 install -D -m 0755 "$SCRIPT_DIR/update-userspace.sh" /usr/local/sbin/mobile-os-update
 install -D -m 0644 "$SCRIPT_DIR/mobile-os-shell.service" \
     /etc/systemd/system/mobile-os-shell.service
-install -D -m 0755 "$SCRIPT_DIR/tabula-native-stage" \
-    /usr/local/sbin/tabula-native-stage
-install -D -m 0644 "$SCRIPT_DIR/tabula-native-stage.service" \
-    /etc/systemd/system/tabula-native-stage.service
-install -D -m 0644 "$SCRIPT_DIR/tabula-display-diag.service" \
-    /etc/systemd/system/tabula-display-diag.service
 install -D -m 0644 "$SCRIPT_DIR/Xwrapper.config" \
     /etc/X11/Xwrapper.config
 sh "$SCRIPT_DIR/install-native.sh" ""
@@ -146,10 +120,7 @@ fi
 systemctl enable NetworkManager.service
 systemctl enable bluetooth.service
 systemctl enable ModemManager.service
-systemctl enable systemd-resolved.service
 systemctl enable mobile-os-shell.service
-systemctl enable tabula-native-stage.service
-systemctl enable tabula-display-diag.service
 systemctl enable mobile-os-power-keys.service
 systemctl enable mobile-os-clock.service
 systemctl set-default graphical.target

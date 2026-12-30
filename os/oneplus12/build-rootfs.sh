@@ -89,38 +89,17 @@ EOF
 chroot "$ROOTFS_DIR" apt-get update
 case "$SUITE" in
     bookworm)
-        ABI_PACKAGES="libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2 libssl3"
+        ABI_PACKAGES="libasound2 libssl3"
         ;;
     *)
-        ABI_PACKAGES="libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libssl3t64"
+        ABI_PACKAGES="libasound2t64 libssl3t64"
         ;;
 esac
+# native-hardware.sh sets the clock with chrony. The battery, the sound and the modem need
+# pd-mapper, and with it comes libqrtr1 for the modem's helpers.
 chroot "$ROOTFS_DIR" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    binutils \
-    bluez \
-    dbus \
-    network-manager \
-    modemmanager \
-    xserver-xorg xinit xauth openbox dunst pulseaudio pulseaudio-utils sound-theme-freedesktop blueman \
-    libdrm-tests \
-    systemd-resolved \
-    systemd-sysv \
-    util-linux \
-    udev \
-    kmod
-chroot "$ROOTFS_DIR" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    python3-gi python3-dbus python3-qrcode libglib2.0-bin gir1.2-gtk-3.0 gir1.2-atspi-2.0 gir1.2-gstreamer-1.0 \
-    gir1.2-gcr-3 \
-    gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-    gstreamer1.0-plugins-bad at-spi2-core dbus-x11 polkitd \
-    wmctrl xdotool x11-utils onboard onboard-data mousepad evince ristretto vlc xarchiver libreoffice libreoffice-gtk3 \
-    epiphany-browser gnome-online-accounts gnome-control-center gnome-keyring gnome-calendar gnome-clocks gnome-weather \
-    xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk \
-    thunar gnome-maps gnote gnome-calculator gthumb \
-    cheese \
-    evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
-    libnss3 libnspr4 libgbm1 libx11-6 libxi6 libxcursor1 libwayland-client0 libwayland-egl1 \
-    libxcomposite1 libxdamage1 libxrandr2 libxkbcommon0 $ABI_PACKAGES
+    $(sh "$SCRIPT_DIR/install-runtime.sh" "" --packages) \
+    systemd-sysv udev kmod util-linux dbus-x11 chrony protection-domain-mapper $ABI_PACKAGES
 
 sh "$SCRIPT_DIR/install-runtime.sh" "$ROOTFS_DIR"
 chroot "$ROOTFS_DIR" glib-compile-schemas /usr/share/glib-2.0/schemas
@@ -130,12 +109,6 @@ install -D -m 0755 "$SCRIPT_DIR/update-userspace.sh" \
     "$ROOTFS_DIR/usr/local/sbin/mobile-os-update"
 install -D -m 0644 "$SCRIPT_DIR/mobile-os-shell.service" \
     "$ROOTFS_DIR/etc/systemd/system/mobile-os-shell.service"
-install -D -m 0755 "$SCRIPT_DIR/tabula-native-stage" \
-    "$ROOTFS_DIR/usr/local/sbin/tabula-native-stage"
-install -D -m 0644 "$SCRIPT_DIR/tabula-native-stage.service" \
-    "$ROOTFS_DIR/etc/systemd/system/tabula-native-stage.service"
-install -D -m 0644 "$SCRIPT_DIR/tabula-display-diag.service" \
-    "$ROOTFS_DIR/etc/systemd/system/tabula-display-diag.service"
 install -D -m 0644 "$SCRIPT_DIR/Xwrapper.config" \
     "$ROOTFS_DIR/etc/X11/Xwrapper.config"
 sh "$SCRIPT_DIR/install-native.sh" "$ROOTFS_DIR"
@@ -148,7 +121,7 @@ chroot "$ROOTFS_DIR" /lib/ld-linux-aarch64.so.1 --verify /usr/local/bin/mobile-o
 chroot "$ROOTFS_DIR" /lib/ld-linux-aarch64.so.1 --list /usr/local/bin/mobile-os-shell \
     > "$OUTPUT_DIR/shell-library-check.txt"
 
-chroot "$ROOTFS_DIR" useradd --create-home --comment "Mobile User" --shell /bin/sh mobile
+chroot "$ROOTFS_DIR" useradd --uid 1000 --create-home --comment "Mobile User" --shell /bin/sh mobile
 for group in video render input audio; do
     if chroot "$ROOTFS_DIR" getent group "$group" >/dev/null 2>&1; then
         chroot "$ROOTFS_DIR" usermod --append --groups "$group" mobile
@@ -159,10 +132,7 @@ systemctl --root="$ROOTFS_DIR" enable dbus.service
 systemctl --root="$ROOTFS_DIR" enable NetworkManager.service
 systemctl --root="$ROOTFS_DIR" enable bluetooth.service
 systemctl --root="$ROOTFS_DIR" enable ModemManager.service
-systemctl --root="$ROOTFS_DIR" enable systemd-resolved.service
 systemctl --root="$ROOTFS_DIR" enable mobile-os-shell.service
-systemctl --root="$ROOTFS_DIR" enable tabula-native-stage.service
-systemctl --root="$ROOTFS_DIR" enable tabula-display-diag.service
 systemctl --root="$ROOTFS_DIR" enable mobile-os-power-keys.service
 systemctl --root="$ROOTFS_DIR" enable mobile-os-clock.service
 systemctl --root="$ROOTFS_DIR" set-default graphical.target

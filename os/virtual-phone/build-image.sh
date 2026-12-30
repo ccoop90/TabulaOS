@@ -32,7 +32,7 @@ if ! grep -a -q '/usr/local/lib/mobile-os-shell/assets' "$binary"; then
     exit 1
 fi
 for app in Xorg xinit openbox dunst xdotool wmctrl onboard paplay nmcli bluetoothctl mmcli blueman-manager thunar gnome-maps \
-    gnote gnome-calculator gthumb cheese epiphany gnome-control-center gnome-calendar gnome-clocks gnome-weather; do
+    gnote gnome-calculator epiphany gnome-control-center gnome-calendar gnome-clocks gnome-weather; do
     command -v "$app" >/dev/null || { echo "error: missing app/runtime $app" >&2; exit 1; }
 done
 [[ -x /usr/bin/paplay ]] || { echo "error: /usr/bin/paplay is missing (pulseaudio-utils)" >&2; exit 1; }
@@ -100,14 +100,7 @@ chroot "$root" passwd -l mobile
 
 install -D -m 0755 "$binary" "$root/usr/local/bin/mobile-os-shell"
 strip --strip-debug "$root/usr/local/bin/mobile-os-shell"
-mkdir -p "$root/usr/local/lib/mobile-os-shell/assets/makepad_widgets"
-cp -a "$source_dir/makepad/widgets/resources" \
-    "$root/usr/local/lib/mobile-os-shell/assets/makepad_widgets/"
 sh "$source_dir/os/oneplus12/install-runtime.sh" "$root"
-install -m 0755 "$source_dir/os/virtual-phone/mobile-os-session.sh" \
-    "$root/usr/local/lib/mobile-os-shell/mobile-os-session.sh"
-install -m 0644 "$source_dir/os/virtual-phone/openbox.xml" \
-    "$root/usr/local/lib/mobile-os-shell/openbox.xml"
 install -m 0644 "$source_dir/os/virtual-phone/mobile-os-session.service" \
     "$root/etc/systemd/system/mobile-os-session.service"
 for app in mobile-os-shell; do

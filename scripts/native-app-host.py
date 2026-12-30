@@ -2,16 +2,11 @@
 """Run full apps edge-to-edge within the Mobile OS client area."""
 import argparse
 import ctypes as C
-import errno
 import importlib.util
-import json
 import os
 from pathlib import Path
 import shutil
 import signal
-import socket
-import stat
-import struct
 import subprocess
 import sys
 import tempfile
@@ -32,7 +27,6 @@ APP_NAMES = {
     "office": "LibreOffice",
     "pdf": "Document Reader",
     "text": "Text Editor",
-    "image": "Photo Viewer",
     "media": "VLC",
     "archive": "Archive Manager",
 }
@@ -44,9 +38,7 @@ CLIENT_APPS = {
     "maps": "GNOME Maps",
     "notes": "Gnote",
     "calculator": "GNOME Calculator",
-    "photos": "gThumb",
     "remus": "Remus",
-    "camera": "Cheese",
     "calendar": "GNOME Calendar",
     "clock": "GNOME Clocks",
     "weather": "GNOME Weather",
@@ -55,7 +47,7 @@ CLIENT_APPS = {
     "online-accounts": "Online accounts",
 }
 
-def client_command_for(kind, profile):
+def client_command_for(kind):
     if kind in ("calendar", "clock", "weather", "settings"):
         return [{
             "calendar": "gnome-calendar",
@@ -77,12 +69,8 @@ def client_command_for(kind, profile):
         return ["gnote"]
     if kind == "calculator":
         return ["gnome-calculator"]
-    if kind == "photos":
-        return ["gthumb"]
     if kind == "remus":
         return ["tabula-remus"]
-    if kind == "camera":
-        return ["cheese"]
     raise ValueError("Unsupported client application: " + kind)
 
 def display_name(kind):
@@ -92,9 +80,6 @@ def client_environment(environment, kind):
     result = environment.copy()
     if kind == "office":
         result["SAL_USE_VCLPLUGIN"] = "gtk3"
-    # At 3x, gThumb's toolbar alone needs over 2100 pixels on the 1440px panel.
-    if kind == "photos" and result.get("GDK_SCALE") == "3":
-        result["GDK_SCALE"] = "2"
     return result
 
 def configure_gtk_theme(environment, roots):
@@ -113,15 +98,20 @@ def configure_gtk_theme(environment, roots):
             return
     print("Mobile OS theme assets are missing; using Adwaita.", file=sys.stderr, flush=True)
 
+def last_words(output):
+    """The end of what the apps printed, where the reason for a failure is."""
+    # The apps write at the position that they share with this file, so it must not move.
+    descriptor = output.fileno()
+    start = max(0, os.fstat(descriptor).st_size - 2048)
+    return os.pread(descriptor, 2048, start).decode("utf-8", errors="replace")
+
 def report_handoff_exit(process, name, output, checked, notify):
     result = process.poll()
     if result is None or process.pid in checked:
         return
     checked.add(process.pid)
     if result:
-        output.seek(0)
-        detail = output.read(2048).decode("utf-8", errors="replace")
-        notify(f"{name} handoff failed ({result}): {detail}")
+        notify(f"{name} handoff failed ({result}): {last_words(output)}")
 
 APP_WINDOW_TIMEOUT = 180
 
@@ -139,6 +129,44 @@ def expire_handoffs(pending, now, notify):
         if now >= deadline:
             del pending[pid]
             notify(f"{name} did not create a window within {APP_WINDOW_TIMEOUT} seconds.")
+
+def handed_on(process, launchers, names):
+    """Whether a program that has ended left its task to its app in another host.
+
+    An app that is already running takes over what a second start of it was asked to do.
+    """
+    return process.poll() == 0 and not any(
+        names[other.pid] == names[process.pid] and session_processes(other.pid)
+        for other in launchers if other is not process)
+
+class StateFile:
+    """A file for the shell. One that could not be written, as the storage was full, is still due."""
+
+    def __init__(self, path):
+        self.path = path
+        self.wanted = self.written = None
+        self.failed = False
+
+    def publish(self, text=None):
+        if text is not None:
+            self.wanted = text
+        if self.wanted == self.written:
+            return
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        try:
+            temporary.write_text(self.wanted)
+            temporary.replace(self.path)
+        except OSError as error:
+            if not self.failed:
+                print(f"Mobile OS app host: cannot write {self.path.name}: {error}",
+                      file=sys.stderr, flush=True)
+            self.failed = True
+            return
+        self.written, self.failed = self.wanted, False
+
+    def remove(self):
+        self.path.unlink(missing_ok=True)
+        self.path.with_name(self.path.name + ".tmp").unlink(missing_ok=True)
 
 def editable_contains_point(editor, x, y):
     component = editor.get_component_iface()
@@ -229,26 +257,7 @@ class AppHandoff:
     def __init__(self, path=None):
         self.default_path = app_open.socket_path()
         self.path = path or self.default_path
-        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        bound = False
-        try:
-            try:
-                self.server.bind(str(self.path))
-            except OSError as error:
-                if error.errno != errno.EADDRINUSE or not self.stale_socket():
-                    raise
-                # A host that crashed or was killed cannot unlink its socket.
-                self.path.unlink()
-                self.server.bind(str(self.path))
-            bound = True
-            os.chmod(self.path, 0o600)
-            self.server.listen(4)
-            self.server.setblocking(False)
-        except OSError:
-            self.server.close()
-            if bound:
-                self.path.unlink()
-            raise
+        self.server = app_open.listen(self.path)
 
     def activate(self):
         if self.path == self.default_path:
@@ -263,62 +272,32 @@ class AppHandoff:
             if temporary.is_symlink():
                 temporary.unlink()
 
-    def stale_socket(self):
-        if not stat.S_ISSOCK(self.path.lstat().st_mode):
-            return False
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-            try:
-                probe.connect(str(self.path))
-            except ConnectionRefusedError:
-                return True
-        return False
-
     def poll(self, launch):
-        try:
-            connection, _ = self.server.accept()
-        except BlockingIOError:
-            return
-        with connection:
-            connection.settimeout(1)
-            try:
-                _, uid, _ = struct.unpack("3i", connection.getsockopt(
-                    socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
-                ))
-                if uid != os.getuid():
-                    raise ValueError("App handoff belongs to a different user.")
-                data = bytearray()
-                while not data.endswith(b"\n"):
-                    chunk = connection.recv(4096)
-                    if not chunk or len(data) + len(chunk) > app_open.MAX_REQUEST_BYTES:
-                        raise ValueError("Invalid app handoff request.")
-                    data.extend(chunk)
-                request = json.loads(data)
-                if not isinstance(request, dict):
-                    raise ValueError("App handoff must be an object.")
-                if "service" in request:
-                    if not isinstance(request["service"], str):
-                        raise ValueError("App handoff service must be text.")
-                    validated = app_open.request_for_service(request["service"])
-                elif "uri" in request:
-                    if not isinstance(request["uri"], str):
-                        raise ValueError("App handoff URI must be text.")
-                    validated = app_open.request_for(request["uri"])
-                elif "file" in request:
-                    if not isinstance(request["file"], str):
-                        raise ValueError("App handoff file must be text.")
-                    validated = app_open.request_for(Path(request["file"]).as_uri())
-                else:
-                    raise ValueError("Missing app handoff URI.")
-                if validated["kind"] in app_open.COURIER_KINDS:
-                    raise ValueError("Tabula Courier opens this kind of link.")
-                if request != validated:
-                    raise ValueError("App handoff type does not match its URI.")
-                launch(validated)
-                response = {"status": "accepted"}
-            except (OSError, ValueError, RuntimeError) as error:
-                print(f"Mobile OS app handoff: {error}", file=sys.stderr, flush=True)
-                response = {"error": str(error)}
-            connection.sendall(json.dumps(response).encode() + b"\n")
+        def accept(request):
+            if "service" in request:
+                if not isinstance(request["service"], str):
+                    raise ValueError("App handoff service must be text.")
+                validated = app_open.request_for_service(request["service"])
+            elif "uri" in request:
+                if not isinstance(request["uri"], str):
+                    raise ValueError("App handoff URI must be text.")
+                validated = app_open.request_for(request["uri"])
+            elif "file" in request:
+                if not isinstance(request["file"], str):
+                    raise ValueError("App handoff file must be text.")
+                validated = app_open.request_for(Path(request["file"]).as_uri())
+            elif isinstance(request.get("kind"), str) and request["kind"] in CLIENT_APPS:
+                # The shell wants to see this app, which a link has started here.
+                validated = {"kind": request["kind"]}
+            else:
+                raise ValueError("Missing app handoff URI.")
+            app = app_open.SHELL_APPS.get(validated["kind"])
+            if app:
+                raise ValueError(f"Tabula {app.capitalize()} opens this itself.")
+            if request != validated:
+                raise ValueError("App handoff type does not match its URI.")
+            launch(validated)
+        app_open.answer(self.server, accept)
 
     def close(self):
         self.server.close()
@@ -327,10 +306,7 @@ class AppHandoff:
         self.path.unlink()
 
 def required_executables(command):
-    required = [command[0], "wmctrl", "xdotool", "xprop"]
-    if command[0] == "dbus-run-session":
-        required.append(command[2])
-    return required
+    return [command[0], "wmctrl", "xdotool"]
 
 def command_for(kind, path, profile):
     if kind == "office":
@@ -339,8 +315,6 @@ def command_for(kind, path, profile):
         return ["evince", str(path)]
     if kind == "text":
         return ["mousepad", "--disable-server", "--opening-mode=window", str(path)]
-    if kind == "image":
-        return ["ristretto", str(path)]
     if kind == "media":
         return ["vlc", "--no-one-instance", "--no-video-title-show", "--no-qt-video-autoresize", "--no-qt-privacy-ask", "--no-metadata-network-access", str(path)]
     if kind == "archive":
@@ -350,13 +324,15 @@ def command_for(kind, path, profile):
 
 def handoff_command_for(request, profile):
     kind = request["kind"]
+    if len(request) == 1:
+        return client_command_for(kind)
     if kind == "files":
         return ["thunar", request["file"]]
     if "service" in request:
         # Activated by the session bus; the client then receives the caller's action.
-        return [client_command_for(kind, profile)[0], "--gapplication-service"]
+        return [client_command_for(kind)[0], "--gapplication-service"]
     if kind in CLIENT_APPS:
-        command = client_command_for(kind, profile)
+        command = client_command_for(kind)
         if kind == "browser":
             command.append("--new-window")
         command.append(request["uri"])
@@ -366,14 +342,10 @@ def handoff_command_for(request, profile):
     return command_for(kind, Path(request["file"]), profile)
 
 
-def window_list():
-    result = subprocess.run(["wmctrl", "-lp"], capture_output=True, text=True, check=True)
-    windows = []
-    for line in result.stdout.splitlines():
-        fields = line.split(None, 4)
-        if len(fields) >= 4:
-            windows.append((fields[0], int(fields[2])))
-    return windows
+def window_list(x):
+    """The windows that the window manager looks after, each with its process or 0."""
+    return [(f"0x{window:08x}", next(iter(x.numbers(window, b"_NET_WM_PID")), 0))
+            for window in x.numbers(x.root, b"_NET_CLIENT_LIST")]
 
 def belongs_to(pid, ancestor):
     visited = set()
@@ -498,7 +470,7 @@ RAW_BUTTON_RELEASE, RAW_TOUCH_BEGIN, RAW_TOUCH_END = 16, 22, 24
 # A finger that travels further than this (in layout pixels) scrolls; it does not select a field.
 TAP_TRAVEL = 16
 
-# Resident apps (e.g. GNOME Calls) hide their last window instead of exiting.
+# Resident apps (e.g. GNOME Clocks) hide their last window instead of exiting.
 WINDOWLESS_TERM_AFTER = 5.0
 WINDOWLESS_KILL_AFTER = 10.0
 
@@ -593,6 +565,9 @@ class XConnection:
                 C.POINTER(C.c_int), C.POINTER(C.c_int), C.POINTER(C.c_ulong)], C.c_int),
             "XGetWindowAttributes": ([C.c_void_p, C.c_ulong, C.POINTER(XWindowAttributes)], C.c_int),
             "XGetTransientForHint": ([C.c_void_p, C.c_ulong, C.POINTER(C.c_ulong)], C.c_int),
+            "XGetWindowProperty": ([C.c_void_p, C.c_ulong, C.c_ulong, C.c_long, C.c_long, C.c_int,
+                C.c_ulong, C.POINTER(C.c_ulong), C.POINTER(C.c_int), C.POINTER(C.c_ulong),
+                C.POINTER(C.c_ulong), C.POINTER(C.POINTER(C.c_ulong))], C.c_int),
             "XQueryTree": ([C.c_void_p, C.c_ulong, C.POINTER(C.c_ulong), C.POINTER(C.c_ulong),
                 C.POINTER(C.POINTER(C.c_ulong)), C.POINTER(C.c_uint)], C.c_int),
             "XFree": ([C.c_void_p], C.c_int),
@@ -757,6 +732,21 @@ class XConnection:
             return False
         return attributes.map_state == 2 or (include_unviewable and attributes.map_state == 1)
 
+    def numbers(self, window, name):
+        """The numbers in a property of a window. Asking for them here is far cheaper than starting
+        a program, which would happen several times a second for as long as an app is open."""
+        kind, size, count, rest = C.c_ulong(), C.c_int(), C.c_ulong(), C.c_ulong()
+        data = C.POINTER(C.c_ulong)()
+        failed = self.call("XGetWindowProperty", window, self.call("XInternAtom", name, 0), 0, 4096,
+                           0, 0, C.byref(kind), C.byref(size), C.byref(count), C.byref(rest),
+                           C.byref(data))
+        if failed or not data:
+            return []
+        try:
+            return data[:count.value] if size.value == 32 else []
+        finally:
+            self.lib.XFree(data)
+
     def transient_for(self, window):
         parent = C.c_ulong()
         if not self.call("XGetTransientForHint", window, C.byref(parent)):
@@ -786,7 +776,7 @@ def wait_for_withdrawal(x, window):
         if not found:
             print("Mobile OS app window closed during withdrawal.", file=sys.stderr, flush=True)
             return False
-        tracked = any(int(wid, 16) == int(window, 16) for wid, _ in window_list())
+        tracked = any(int(wid, 16) == int(window, 16) for wid, _ in window_list(x))
         if found and parent.value == root.value and not tracked:
             return True
         if time.monotonic() >= deadline:
@@ -889,19 +879,18 @@ def main():
     parser.add_argument("--geometry", type=Path, required=True)
     args = parser.parse_args()
     args.profile.mkdir(parents=True, exist_ok=True)
+    profile = args.profile.resolve()
     if args.kind in CLIENT_APPS:
         if args.file is not None:
             raise ValueError(f"{CLIENT_APPS[args.kind]} does not open a file argument.")
-        profile = args.profile.resolve()
-        profile.mkdir(parents=True, exist_ok=True)
-        command = client_command_for(args.kind, profile)
+        command = client_command_for(args.kind)
     else:
         if args.file is None:
             raise ValueError(f"{APP_NAMES[args.kind]} requires --file.")
         path = args.file.resolve(strict=True)
         if not path.is_file():
             raise ValueError("Selected path is not a regular file.")
-        command = command_for(args.kind, path, args.profile.resolve())
+        command = command_for(args.kind, path, profile)
     for executable in required_executables(command):
         if not shutil.which(executable):
             raise RuntimeError(f"Native app dependency is missing: {executable}")
@@ -934,12 +923,15 @@ def main():
     launcher_names = {}
     checked_launchers = set()
     pending_handoffs = {}
-    activity = args.geometry.with_suffix(".activity")
-    last_activity = None
+    handoff_kinds = {}
+    activity = StateFile(args.geometry.with_suffix(".activity"))
     active_window = None
     handoff = None
+    takes_links = False
     error_dialogs = []
-    input_state = args.geometry.with_suffix(".input")
+    show = args.geometry.with_suffix(".show")
+    holds = StateFile(args.geometry.with_suffix(".holds"))
+    input_state = StateFile(args.geometry.with_suffix(".input"))
     focus_serial = 0
     editable = False
     focused_editor = None
@@ -950,9 +942,7 @@ def main():
                 launcher_names[window_sessions[active_window]] == display_name("browser"))
 
     def publish_input():
-        temporary = input_state.with_suffix(".input.tmp")
-        temporary.write_text(f"{focus_serial} {int(editable)} {focused_window}")
-        temporary.replace(input_state)
+        input_state.publish(f"{focus_serial} {int(editable)} {focused_window}")
     def notify_handoff_error(message):
         print(f"Mobile OS app handoff: {message}", file=sys.stderr, flush=True)
         dialog = Gtk.MessageDialog(
@@ -1058,9 +1048,11 @@ def main():
             environment.pop("WAYLAND_DISPLAY", None)
             become_subreaper()
             clear_ambient_capabilities()
-            handoff = AppHandoff(app_open.socket_path().with_name(
+            handoff = AppHandoff(app_open.runtime_socket(
                 f"mobile-os-app-open-{args.geometry.stem}.sock"))
-            handoff.activate()
+            if not hidden.is_file():
+                handoff.activate()
+                takes_links = True
             environment["MOBILE_OS_APP_SOCKET"] = str(handoff.path)
             child = subprocess.Popen(
                 command, env=client_environment(environment, args.kind),
@@ -1069,7 +1061,10 @@ def main():
             launcher_names[child.pid] = display_name(args.kind)
             def launch_handoff(request):
                 kind = request["kind"]
-                requested = handoff_command_for(request, args.profile.resolve())
+                if len(request) == 1 and resume_client(
+                        navigation, window_sessions, launcher_names, display_name(kind)):
+                    return
+                requested = handoff_command_for(request, profile)
                 for executable in required_executables(requested):
                     if not shutil.which(executable):
                         raise RuntimeError(f"Native app dependency is missing: {executable}")
@@ -1079,6 +1074,7 @@ def main():
                 )
                 launchers.append(process)
                 launcher_names[process.pid] = display_name(kind)
+                handoff_kinds[process.pid] = kind
                 pending_handoffs[process.pid] = (
                     time.monotonic() + APP_WINDOW_TIMEOUT, display_name(kind), frozenset(navigation))
                 if kind == "maps":
@@ -1089,6 +1085,7 @@ def main():
             while True:
                 handoff.poll(launch_handoff)
                 status = child.poll()
+                elsewhere = None
                 for process in launchers:
                     result = process.poll()
                     if result is not None:
@@ -1100,6 +1097,18 @@ def main():
                             )
                             if result:
                                 pending_handoffs.pop(process.pid, None)
+                            elif (process.pid in pending_handoffs and process.pid in handoff_kinds
+                                    and not session_processes(process.pid)):
+                                kind = handoff_kinds.pop(process.pid)
+                                if handed_on(process, launchers, launcher_names):
+                                    elsewhere = kind
+                # The shell finds an app here that a link has started in this host.
+                holds.publish("\n".join(sorted(
+                    {handoff_kinds[process.pid] for process in launchers
+                     if process.pid in handoff_kinds and process.poll() is None})))
+                if elsewhere is not None:
+                    # The shell removes this file and shows that app instead.
+                    StateFile(show).publish(elsewhere)
                 dispatch_accessibility(context)
                 for px, py in x.pointer_selections():
                     field_selected(px, py)
@@ -1112,7 +1121,7 @@ def main():
                 window_pids = {window: pid for window, pid in window_pids.items()
                                if window in children}
                 unclaimed = []
-                for window, pid in window_list():
+                for window, pid in window_list(x):
                     owner = next((process.pid for process in launchers
                                   if owns_process(pid, process.pid)), None)
                     if pid == os.getpid() and error_dialogs:
@@ -1147,8 +1156,12 @@ def main():
                                    check=False, capture_output=True)
                 # Recheck after slow startup/withdrawal and before exposing any client.
                 hide = hidden.is_file()
-                if backgrounded and not hide:
+                if hide:
+                    # Nobody is waiting here for what a link was to open.
+                    pending_handoffs.clear()
+                elif not takes_links:
                     handoff.activate()
+                takes_links = not hide
                 was_backgrounded = backgrounded
                 backgrounded = set_container_backgrounded(
                     x, container, hide, backgrounded, children.values(), suspended_windows)
@@ -1179,13 +1192,9 @@ def main():
                             active_window = visible_navigation[-1]
                             focused_window = str(children[active_window])
                             publish_input()
-                    current_activity = navigation_activity(
-                        visible_navigation, window_sessions, launcher_names)
-                    if current_activity != last_activity:
-                        temporary = activity.with_suffix(".activity.tmp")
-                        temporary.write_text(current_activity)
-                        temporary.replace(activity)
-                        last_activity = current_activity
+                    activity.publish(navigation_activity(
+                        visible_navigation, window_sessions, launcher_names))
+                input_state.publish()
                 updated = geometry_from(args.geometry)
                 if updated != bounds:
                     if focused_editor is not None and updated[3] < bounds[3]:
@@ -1232,10 +1241,8 @@ def main():
                     x.request_close(children[visible_navigation[-1]])
                     close_request = request
                 if not opened and time.monotonic() > deadline:
-                    output.seek(0)
-                    detail = output.read(2048).decode("utf-8", errors="replace")
                     raise RuntimeError(f"The reader app did not create a window within {APP_WINDOW_TIMEOUT} seconds. "
-                                       + detail)
+                                       + last_words(output))
                 if status is not None and not children and not any(
                         session_processes(process.pid) for process in launchers):
                     break
@@ -1257,9 +1264,8 @@ def main():
                     terminated = action
                 time.sleep(0.15)
             if child.returncode and not terminated:
-                output.seek(0)
                 raise RuntimeError(f"{display_name(args.kind)} exited with code {child.returncode}: "
-                    + output.read(2048).decode("utf-8", errors="replace"))
+                                   + last_words(output))
             if not opened:
                 raise RuntimeError("The app exited without opening a reader window.")
     finally:
@@ -1279,8 +1285,8 @@ def main():
                 reap_session(process.pid)
                 time.sleep(0.15)
         listener.deregister("object:state-changed:focused")
-        if input_state.exists():
-            input_state.unlink()
+        for state in (input_state, activity, holds, StateFile(show)):
+            state.remove()
         x.call("XDestroyWindow", container)
         x.call("XFlush")
         if x.exists(parent):

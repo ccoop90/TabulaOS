@@ -1,32 +1,41 @@
 #!/usr/bin/env python3
 """Request an app handoff inside the currently active Mobile OS surface."""
+import contextlib
+import errno
 import json
 import os
 from pathlib import Path
 import socket
+import stat
+import struct
 import sys
 from urllib.parse import unquote, urlsplit
 
 MAX_REQUEST_BYTES = 16384
-# Tabula Courier is part of the shell. It fills in what the link says, and the user sends or calls.
-COURIER_KINDS = ("calls", "messages", "email")
+# These kinds are opened by apps that are part of the shell. Courier fills in what the link says,
+# and the user sends or calls.
+SHELL_APPS = {"calls": "courier", "messages": "courier", "email": "courier", "vision": "vision"}
+# Files are sent here by their MIME type, as mobile-os-open.desktop and mobileos-mimeapps.list say.
+FILE_KINDS = {extension: kind for kind, extensions in {
+    "pdf": ".pdf",
+    "text": ".txt .md .csv",
+    "vision": ".png .jpg .jpeg .webp .gif .bmp .mp4 .m4v .mov .webm .mkv .avi .3gp",
+    "media": ".mp3 .ogg .oga .opus",
+    "archive": ".zip .tar .gz .tgz",
+    "office": ".doc .docx .odt .rtf .xls .xlsx .ods .ppt .pptx .odp",
+}.items() for extension in extensions.split()}
 
 
-def courier_socket_path():
+def runtime_socket(name):
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if not runtime:
         raise RuntimeError("The local session has no XDG_RUNTIME_DIR.")
-    return Path(runtime) / "tabula-courier.sock"
+    return Path(runtime) / name
 
 
 def socket_path():
     selected = os.environ.get("MOBILE_OS_APP_SOCKET")
-    if selected:
-        return Path(selected)
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if not runtime:
-        raise RuntimeError("The local session has no XDG_RUNTIME_DIR.")
-    return Path(runtime) / "mobile-os-app-open.sock"
+    return Path(selected) if selected else runtime_socket("mobile-os-app-open.sock")
 
 
 def request_for(uri):
@@ -60,16 +69,7 @@ def request_for(uri):
             return {"kind": "files", "file": str(path)}
         if not path.is_file():
             raise ValueError("The requested attachment is not a regular file.")
-        kinds = {
-            ".pdf": "pdf", ".txt": "text", ".md": "text", ".csv": "text",
-            ".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image",
-            ".gif": "image", ".mp4": "media", ".mp3": "media", ".ogg": "media",
-            ".zip": "archive", ".tar": "archive", ".gz": "archive",
-            ".doc": "office", ".docx": "office", ".odt": "office", ".rtf": "office",
-            ".xls": "office", ".xlsx": "office", ".ods": "office",
-            ".ppt": "office", ".pptx": "office", ".odp": "office",
-        }
-        kind = kinds.get(path.suffix.lower())
+        kind = FILE_KINDS.get(path.suffix.lower())
         if not kind:
             raise ValueError("No contained app is configured for this attachment type.")
         return {"kind": kind, "file": str(path)}
@@ -92,10 +92,10 @@ def send_request(value):
     request = json.dumps(value).encode() + b"\n"
     if len(request) > MAX_REQUEST_BYTES:
         raise ValueError("The app URI is too long.")
+    app = SHELL_APPS.get(value["kind"])
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(5)
-        courier = value["kind"] in COURIER_KINDS
-        connection.connect(str(courier_socket_path() if courier else socket_path()))
+        connection.connect(str(runtime_socket(f"tabula-{app}.sock") if app else socket_path()))
         connection.sendall(request)
         response = bytearray()
         while not response.endswith(b"\n"):
@@ -108,6 +108,82 @@ def send_request(value):
             raise RuntimeError(result["error"])
         if result.get("status") != "accepted":
             raise RuntimeError("The app handoff was not accepted.")
+
+
+def listen(path):
+    """Opens a socket for requests from this user's programs."""
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        try:
+            server.bind(str(path))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE or not is_abandoned(path):
+                raise
+            # A program that crashed or was killed cannot unlink its socket.
+            path.unlink()
+            server.bind(str(path))
+        try:
+            path.chmod(0o600)
+            server.listen(4)
+            server.setblocking(False)
+        except OSError:
+            path.unlink()
+            raise
+    except OSError:
+        server.close()
+        raise
+    return server
+
+
+def is_abandoned(path):
+    if not stat.S_ISSOCK(path.lstat().st_mode):
+        return False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        try:
+            probe.connect(str(path))
+        except ConnectionRefusedError:
+            return True
+    return False
+
+
+def complain(error):
+    # The log may lie on a full storage, and the next request must be answered all the same.
+    with contextlib.suppress(OSError):
+        print(f"Mobile OS app handoff: {error}", file=sys.stderr, flush=True)
+
+
+def answer(server, accept):
+    """Answers one waiting request, if there is one. `accept` raises what is wrong with it."""
+    try:
+        connection, _ = server.accept()
+    except BlockingIOError:
+        return
+    with connection:
+        connection.settimeout(1)
+        try:
+            _, uid, _ = struct.unpack("3i", connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+            if uid != os.getuid():
+                raise ValueError("App handoff belongs to a different user.")
+            data = bytearray()
+            while not data.endswith(b"\n"):
+                chunk = connection.recv(4096)
+                if not chunk or len(data) + len(chunk) > MAX_REQUEST_BYTES:
+                    raise ValueError("Invalid app handoff request.")
+                data.extend(chunk)
+            request = json.loads(data)
+            if not isinstance(request, dict):
+                raise ValueError("App handoff must be an object.")
+            accept(request)
+            response = {"status": "accepted"}
+        except (OSError, ValueError, RuntimeError) as error:
+            complain(error)
+            response = {"error": str(error)}
+        try:
+            connection.sendall(json.dumps(response).encode() + b"\n")
+        except OSError as error:
+            # Whoever asked did not wait for the answer.
+            complain(error)
 
 
 def start_service(name, has_owner=None, clock=None, sleep=None):
@@ -135,12 +211,16 @@ def start_service(name, has_owner=None, clock=None, sleep=None):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--service":
+    if len(sys.argv) == 3 and sys.argv[1] in ("--service", "--client"):
         try:
-            start_service(sys.argv[2])
+            if sys.argv[1] == "--service":
+                start_service(sys.argv[2])
+            else:
+                # The shell wants to see an app that a link has started inside another one.
+                send_request({"kind": sys.argv[2]})
             return 0
         except (OSError, ValueError, RuntimeError) as error:
-            print(f"Mobile OS service handoff: {error}", file=sys.stderr)
+            complain(error)
             return 1
     try:
         if len(sys.argv) != 2:
@@ -149,7 +229,7 @@ def main():
         send_request(value)
         return 0
     except (OSError, ValueError, RuntimeError) as error:
-        print(f"Mobile OS app handoff: {error}", file=sys.stderr)
+        complain(error)
         import gi
         gi.require_version("Gtk", "3.0")
         from gi.repository import Gtk

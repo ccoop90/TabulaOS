@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Change the volume of sounds or of a phone call with the volume keys and show the level."""
+import contextlib
 import glob
 import os
 from pathlib import Path
@@ -18,6 +19,12 @@ HOLD_DELAY, REPEAT_DELAY = 0.45, 0.12
 RESCAN_DELAY = 5
 SINK = "@DEFAULT_SINK@"
 CALL_SOUND = "/run/tabula-audio/call"
+
+
+def log(message):
+    # The log may lie on a full storage, which must not end this.
+    with contextlib.suppress(OSError):
+        print(f"Volume keys: {message}", flush=True)
 
 
 def device_keys(capabilities):
@@ -143,7 +150,7 @@ class Devices:
                 continue
             except OSError as error:
                 if name not in self.failed:
-                    print(f"Volume keys: cannot read {name}: {error}", flush=True)
+                    log(f"cannot read {name}: {error}")
                     self.failed.add(name)
 
     def read(self, timeout):
@@ -190,13 +197,13 @@ def main():
             try:
                 level = change_volume(step)
             except (OSError, subprocess.SubprocessError, ValueError) as error:
-                print(f"Volume keys: could not change the volume: {error}", flush=True)
+                log(f"could not change the volume: {error}")
                 continue
             try:
                 popup = popup or Popup()
                 popup.show(level)
             except Exception as error:
-                print(f"Volume keys: could not show the volume: {error}", flush=True)
+                log(f"could not show the volume: {error}")
 
 
 if __name__ == "__main__":

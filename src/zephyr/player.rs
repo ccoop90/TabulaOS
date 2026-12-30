@@ -1,9 +1,11 @@
 //! Decodes one track at a time on its own thread, a little ahead of the speaker.
 
-use makepad_audio_decode::{flac::FlacDecoder, mp3::Mp3Decoder, vorbis::VorbisDecoder};
+mod seek;
+
+use makepad_audio_decode::{flac, mp3::Mp3Decoder, vorbis::VorbisDecoder};
 use makepad_audio_decode::{sniff, AudioError, AudioFormat, Limits};
 use makepad_widgets::makepad_platform::audio::{AudioBuffer, AudioInfo};
-use makepad_widgets::SignalToUI;
+use makepad_widgets::{log, SignalToUI};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -12,6 +14,8 @@ const DEFAULT_RATE: u32 = 48_000;
 /// Enough to ride out a busy phone.
 const BUFFER_SECONDS: usize = 2;
 const MAX_FILE_BYTES: u64 = 1 << 30;
+/// No music is slower. A header that says 1 Hz would turn one block into an hour of sound.
+const LOWEST_RATE: u32 = 4_000;
 /// Pausing fades for this long, because a sudden stop clicks.
 const FADE_SECONDS: f32 = 0.008;
 
@@ -102,7 +106,7 @@ impl Player {
                 }
                 state.decoded_all = true;
                 if let Err(error) = result {
-                    eprintln!("mobile-os-shell: Zephyr: {}: {error}", path.display());
+                    log!("mobile-os-shell: Zephyr: {}: {error}", path.display());
                     // A damaged ending still counts as a played track.
                     if !heard {
                         state.failure = Some(error);
@@ -200,7 +204,8 @@ struct Sink<'a> {
     shared: &'a Shared,
     generation: u64,
     start: f64,
-    skip: Option<u64>,
+    /// So many samples come before the start.
+    skip: u64,
     resampler: Option<Resampler>,
     mixed: Vec<Frame>,
     ready: Vec<Frame>,
@@ -213,7 +218,7 @@ impl<'a> Sink<'a> {
             shared,
             generation,
             start,
-            skip: None,
+            skip: 0,
             resampler: None,
             mixed: Vec::new(),
             ready: Vec::new(),
@@ -221,18 +226,31 @@ impl<'a> Sink<'a> {
         }
     }
 
+    /// The number of the first sample that is wanted.
+    fn target(&self, rate: u32) -> u64 {
+        (self.start * rate as f64) as u64
+    }
+
     /// Returns false once another track has taken over.
-    fn push(&mut self, format: AudioFormat, rate: u32, channels: usize, samples: &[f32]) -> bool {
-        if rate == 0 || channels == 0 {
-            return true;
+    fn push(
+        &mut self,
+        format: AudioFormat,
+        rate: u32,
+        channels: usize,
+        samples: &[f32],
+    ) -> Result<bool, AudioError> {
+        if rate < LOWEST_RATE {
+            return Err(AudioError::Unsupported("sample rate below 4 kHz"));
+        }
+        if channels == 0 {
+            return Ok(true);
         }
         let count = samples.len() / channels;
-        let skip = self.skip.get_or_insert((self.start * rate as f64) as u64);
-        let skipped = (*skip).min(count as u64) as usize;
-        *skip -= skipped as u64;
+        let skipped = self.skip.min(count as u64) as usize;
+        self.skip -= skipped as u64;
         if skipped == count {
-            // Seeking far into a long track must still notice a new one.
-            return self.shared.lock().generation == self.generation;
+            // This must still notice a new track.
+            return Ok(self.shared.lock().generation == self.generation);
         }
         self.mixed.clear();
         self.mixed.extend(
@@ -248,7 +266,7 @@ impl<'a> Sink<'a> {
         if let Some(resampler) = &mut self.resampler {
             resampler.push(&self.mixed, &mut self.ready);
         }
-        self.deliver()
+        Ok(self.deliver())
     }
 
     fn finish(&mut self) {
@@ -281,35 +299,56 @@ fn decode_file(path: &Path, sink: &mut Sink) -> Result<(), String> {
         return Err("The file is too large.".to_string());
     }
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    decode(&bytes, sink).map_err(|error| error.to_string())
+    decode(bytes, sink).map_err(|error| error.to_string())
 }
 
-fn decode(bytes: &[u8], sink: &mut Sink) -> Result<(), AudioError> {
-    let format = sniff(bytes).ok_or(AudioError::UnknownFormat)?;
+fn decode(mut bytes: Vec<u8>, sink: &mut Sink) -> Result<(), AudioError> {
+    let format = sniff(&bytes).ok_or(AudioError::UnknownFormat)?;
     // Room for audiobooks and long mixes; nothing is held in memory for it.
     let limits = Limits::with_max_frames(48_000 * 60 * 60 * 48);
     match format {
         AudioFormat::Mp3 => {
-            let mut decoder = Mp3Decoder::with_limits(bytes, limits)?;
+            let decoder = Mp3Decoder::with_limits(&bytes, limits)?;
+            let (at, skip) = seek::mp3(&bytes, &decoder, sink.target(decoder.rate()));
+            sink.skip = skip;
+            let mut decoder = match Mp3Decoder::with_limits(&bytes[at..], limits) {
+                // The start lies after the end.
+                Err(AudioError::Empty) => return Ok(()),
+                decoder => decoder?,
+            };
             while let Some(frame) = decoder.next_frame()? {
-                if !sink.push(format, frame.rate, frame.channels as usize, frame.pcm) {
+                if !sink.push(format, frame.rate, frame.channels as usize, frame.pcm)? {
                     return Ok(());
                 }
             }
         }
         AudioFormat::Flac => {
-            let mut decoder = FlacDecoder::with_limits(bytes, limits)?;
-            while let Some(frame) = decoder.next_frame()? {
-                if !sink.push(format, frame.rate, frame.channels as usize, frame.pcm) {
+            let meta = flac::metadata::parse_metadata(&bytes, limits.max_channels)?;
+            let info = &meta.info;
+            let (mut at, skip) = seek::flac(&bytes, &meta, sink.target(info.sample_rate));
+            sink.skip = skip;
+            let (mut samples, mut parts) = seek::flac_room(info);
+            let loudest = (1u64 << (info.bits_per_sample - 1)) as f32;
+            let mut pcm = Vec::new();
+            // FlacDecoder can begin only with the first frame.
+            while at < bytes.len() {
+                let (_, length) =
+                    flac::frame::decode_frame(&bytes[at..], info, &mut samples, &mut parts)?;
+                at += length;
+                pcm.clear();
+                pcm.extend(samples.iter().map(|sample| *sample as f32 / loudest));
+                if !sink.push(format, info.sample_rate, info.channels as usize, &pcm)? {
                     return Ok(());
                 }
             }
         }
         AudioFormat::OggVorbis => {
-            let mut decoder = VorbisDecoder::with_limits(bytes, limits)?;
-            let (rate, channels) = (decoder.rate(), decoder.channels() as usize);
+            let rate = VorbisDecoder::with_limits(&bytes, limits)?.rate();
+            sink.skip = seek::vorbis(&mut bytes, sink.target(rate));
+            let mut decoder = VorbisDecoder::with_limits(&bytes, limits)?;
+            let channels = decoder.channels() as usize;
             while let Some(block) = decoder.next_block()? {
-                if !sink.push(format, rate, channels, block) {
+                if !sink.push(format, rate, channels, block)? {
                     return Ok(());
                 }
             }
@@ -534,6 +573,27 @@ mod tests {
         player.fill(info(48_000.0), &mut AudioBuffer::new_with_size(480, 2));
         assert_eq!(player.poll(), Some(Outcome::Finished));
         assert_eq!(player.poll(), None);
+    }
+
+    #[test]
+    fn a_damaged_header_does_not_fill_the_memory() {
+        let player = Player::default();
+        let mut sink = Sink::new(&player.0, 0, 0.0);
+        for rate in [0, 1, 3_999] {
+            assert!(sink.push(AudioFormat::Flac, rate, 1, &[0.5; 16]).is_err(), "{rate}");
+        }
+        assert_eq!(sink.push(AudioFormat::Flac, 8_000, 1, &[0.5; 160]), Ok(true));
+        assert!(!player.0.lock().frames.is_empty());
+    }
+
+    #[test]
+    fn a_jump_into_a_file_begins_with_the_wanted_sample() {
+        let player = Player::default();
+        let mut sink = Sink::new(&player.0, 0, 7.5);
+        decode(seek::tests::flac_file(100, false), &mut sink).unwrap();
+        let state = player.0.lock();
+        assert_eq!(state.frames.len(), 100 * 4096 - 360_000);
+        assert_eq!(state.frames[0][0], 360_000u32 as i16 as f32 / 32_768.0);
     }
 
     #[test]

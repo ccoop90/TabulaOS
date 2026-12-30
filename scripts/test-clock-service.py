@@ -2,10 +2,12 @@ import importlib.util
 import calendar
 import json
 import os
-import shutil
+import select
+import subprocess
+import sys
+import tempfile
 import time
 import unittest
-import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -16,18 +18,12 @@ spec.loader.exec_module(clock)
 
 class ClockTestCase(unittest.TestCase):
     def setUp(self):
-        self.root = Path.cwd() / (".clock-test-" + uuid.uuid4().hex)
-        # Windows can exercise persistence and scheduling, but not Linux locking.
-        if clock.fcntl is None:
-            self.lock_patch = mock.patch.object(clock, "fcntl", mock.Mock(LOCK_EX=1))
-            self.lock_patch.start()
-            self.addCleanup(self.lock_patch.stop)
-        self.heartbeat_patch = mock.patch.object(clock, "heartbeat", side_effect=lambda root, role: root / role)
-        self.heartbeat_patch.start()
-
-    def tearDown(self):
-        self.heartbeat_patch.stop()
-        shutil.rmtree(self.root, ignore_errors=True)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name) / "data"
+        heartbeat_patch = mock.patch.object(clock, "heartbeat", side_effect=lambda root, role: root / role)
+        heartbeat_patch.start()
+        self.addCleanup(heartbeat_patch.stop)
 
 
 class ClockServiceTests(ClockTestCase):
@@ -41,55 +37,59 @@ class ClockServiceTests(ClockTestCase):
         clock.command(self.root, "stop-timer", now=131)
         self.assertEqual(clock.command(self.root, "worker", now=150)["pending"], [])
 
-    def test_legacy_alarm_migrates_and_missed_alarm_is_queued(self):
-        boot = mock.patch.object(clock, "boot_clock", return_value=(None, None))
-        boot.start()
-        self.addCleanup(boot.stop)
-        legacy = self.root / "state"
-        legacy.mkdir(parents=True)
-        local = time.localtime()
-        value = "%02d:%02d" % (local.tm_hour, local.tm_min)
-        (legacy / "clock-alarm.txt").write_text(value, encoding="utf-8")
-        status = clock.command(self.root, "status")
-        self.assertEqual(status["alarm"], value)
-        due = status["alarm_due"]
-        status = clock.command(self.root, "worker", now=due + 60)
-        self.assertEqual(status["pending"], ["Daily alarm: " + value])
-        self.assertGreater(status["alarm_due"], due + 60)
-        clock.command(self.root, "set-alarm", "off", now=due + 61)
-        self.assertIsNone(clock.command(self.root, "status")["alarm_due"])
+    def test_only_alerts_that_were_shown_are_dismissed(self):
+        self.root.mkdir()
+        (self.root / "clock-service.json").write_text(json.dumps({
+            "alarm": None, "alarm_due": None, "timer_due": None, "pending": ["a", "b", "c"]}))
+        self.assertEqual(clock.command(self.root, "dismiss", 2)["pending"], ["c"])
 
-    def test_invalid_legacy_alarm_is_reported_until_corrected(self):
-        legacy = self.root / "state"
-        legacy.mkdir(parents=True)
-        (legacy / "clock-alarm.txt").write_text("24:90", encoding="utf-8")
-        status = clock.command(self.root, "status")
-        self.assertTrue(status["alarm_legacy_invalid"])
-        self.assertIsNone(status["alarm"])
-        self.assertTrue(clock.command(self.root, "worker")["alarm_legacy_invalid"])
-        with self.assertRaises(ValueError):
-            clock.command(self.root, "set-alarm", "bad")
-        self.assertTrue(clock.command(self.root, "status")["alarm_legacy_invalid"])
-        self.assertNotIn("alarm_legacy_invalid", clock.command(self.root, "set-alarm", "off"))
-        self.assertNotIn("alarm_legacy_invalid", clock.command(self.root, "status"))
+    def test_alarms_ring_with_a_full_storage(self):
+        def full(source, _target):
+            raise OSError(28, "No space left on device", str(source))
+        clock.command(self.root, "start-timer", "10", now=100)
+        size = (self.root / "clock-service.json").stat().st_size
+        with mock.patch.object(clock.os, "replace", side_effect=full):
+            self.assertEqual(clock.command(self.root, "worker", now=110)["pending"], ["Timer finished"])
+            self.assertEqual(clock.command(self.root, "status")["pending"], ["Timer finished"])
+            clock.command(self.root, "dismiss")
+            clock.command(self.root, "stop-timer")
+            self.assertEqual(clock.command(self.root, "worker", now=111)["pending"], [])
+            self.assertRaises(OSError, clock.command, self.root / "new", "start-timer", "10")
+        self.assertGreaterEqual((self.root / "clock-service.json").stat().st_size, size)
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
 
-    def test_legacy_off_is_a_valid_disabled_alarm(self):
-        legacy = self.root / "state"
-        legacy.mkdir(parents=True)
-        (legacy / "clock-alarm.txt").write_text(" OFF \n", encoding="utf-8")
-        status = clock.command(self.root, "status")
-        self.assertIsNone(status["alarm"])
-        self.assertIsNone(status["alarm_due"])
-        self.assertNotIn("alarm_legacy_invalid", status)
+    def test_the_scheduler_goes_on_after_an_error(self):
+        class Stopped(BaseException):
+            pass
+        with mock.patch.object(clock, "command", side_effect=[OSError("disk"), OSError("disk"), {}]) as command, \
+                mock.patch.object(clock.time, "sleep", side_effect=[None, None, Stopped]), \
+                mock.patch("sys.stderr") as stderr:
+            self.assertRaises(Stopped, clock.run, self.root)
+        self.assertEqual(command.call_count, 3)
+        self.assertEqual(sum("disk" in str(call) for call in stderr.write.call_args_list), 1)
 
-    def test_invalid_legacy_alarm_can_be_replaced_by_a_time(self):
-        legacy = self.root / "state"
-        legacy.mkdir(parents=True)
-        (legacy / "clock-alarm.txt").write_text("", encoding="utf-8")
-        self.assertTrue(clock.command(self.root, "status")["alarm_legacy_invalid"])
-        status = clock.command(self.root, "set-alarm", "07:30")
-        self.assertEqual(status["alarm"], "07:30")
-        self.assertNotIn("alarm_legacy_invalid", status)
+    def test_a_second_scheduler_waits_until_the_first_has_ended(self):
+        script = Path(clock.__file__)
+        program = ("import importlib.util, sys, time\nfrom pathlib import Path\n"
+                   "spec = importlib.util.spec_from_file_location('clock', sys.argv[1])\n"
+                   "clock = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(clock)\n"
+                   "with clock.alone(Path(sys.argv[2]), 'run'):\n"
+                   "    print('running', flush=True)\n    sys.stdin.read()\n")
+        first, second = (subprocess.Popen(
+            [sys.executable, "-c", program, str(script), str(self.root)], text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE) for _ in range(2))
+        try:
+            ready, _, _ = select.select([first.stdout, second.stdout], [], [], 10)
+            self.assertEqual(len(ready), 1)
+            running, waiting = (first, second) if ready == [first.stdout] else (second, first)
+            self.assertEqual(running.stdout.readline(), "running\n")
+            self.assertEqual(select.select([waiting.stdout], [], [], 0.5)[0], [])
+            running.kill()
+            self.assertEqual(waiting.stdout.readline(), "running\n")
+        finally:
+            for process in (first, second):
+                process.kill()
+                process.communicate()
 
     def test_rejects_bad_inputs_without_destroying_schedule(self):
         clock.command(self.root, "start-timer", "5", now=100)
@@ -151,7 +151,115 @@ class ClockServiceTests(ClockTestCase):
         self.assertIn("permission denied", error)
 
 
-@unittest.skipUnless(hasattr(time, "tzset"), "timezone-change tests require POSIX tzset")
+class PresenterTests(ClockTestCase):
+    def setUp(self):
+        super().setUp()
+        self.runtime = self.root.parent / "runtime"
+        self.runtime.mkdir()
+        self.players = []
+        self.length = 6  # seconds that the sound takes
+
+        def play():
+            player = mock.Mock(started=self.now)
+            player.poll.side_effect = lambda: 0 if self.now >= player.started + self.length else None
+            self.players.append(player)
+            return player, None
+        for patcher in (mock.patch.object(clock, "start_alert_sound", side_effect=play),
+                        mock.patch.object(clock, "boot_clock", return_value=(None, None)),
+                        mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.runtime)})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.now = 0
+        self.window = mock.Mock()
+        self.presenter = clock.Presenter(self.root, self.window)
+
+    def alert(self, late=0):
+        now = time.time()
+        clock.command(self.root, "start-timer", "1", now=now - late - 1)
+        clock.command(self.root, "worker", now=now)
+
+    def pass_time(self, seconds):
+        for _ in range(seconds):
+            self.presenter.step(self.now)
+            self.now += 1
+
+    def screen_requests(self):
+        found = sorted(path.name for path in self.runtime.iterdir())
+        for path in self.runtime.iterdir():
+            path.unlink()
+        return found
+
+    def test_an_alert_sounds_until_it_is_answered(self):
+        self.pass_time(5)
+        self.window.show.assert_not_called()
+        self.alert()
+        self.pass_time(60)
+        self.window.show.assert_called_once_with("Timer finished")
+        self.assertEqual(self.screen_requests(), ["tabula-wake-clock"])
+        self.assertGreaterEqual(len(self.players), 8)
+        self.presenter.answered()
+        self.window.close.assert_called_once_with()
+        self.players[-1].kill.assert_called_once_with()
+        count = len(self.players)
+        self.pass_time(20)
+        self.assertEqual(len(self.players), count)
+        self.window.show.assert_called_once()
+        self.assertEqual(clock.command(self.root, "status")["pending"], [])
+        # The next one comes as the first did.
+        self.alert()
+        self.pass_time(3)
+        self.assertEqual((self.window.show.call_count, len(self.players)), (2, count + 1))
+
+    def test_an_alert_that_nobody_answers_falls_silent_and_the_next_one_sounds(self):
+        self.alert()
+        self.pass_time(clock.RING_SECONDS + 30)
+        self.assertEqual(self.screen_requests(), ["tabula-rest-clock", "tabula-wake-clock"])
+        count = len(self.players)
+        self.pass_time(60)
+        self.assertEqual(len(self.players), count)
+        self.window.close.assert_not_called()
+        due = clock.command(self.root, "set-alarm", "07:30")["alarm_due"]
+        clock.command(self.root, "worker", now=due)
+        self.pass_time(10)
+        self.window.show.assert_called_with("Timer finished\nDaily alarm: 07:30")
+        self.assertGreater(len(self.players), count)
+        self.presenter.answered()
+        self.assertEqual(clock.command(self.root, "status")["pending"], [])
+
+    def test_an_alert_that_was_due_while_the_phone_was_off_is_only_shown(self):
+        self.alert(late=3 * 3600)
+        self.pass_time(30)
+        self.window.show.assert_called_once_with("Timer finished")
+        self.assertEqual((self.players, self.screen_requests()), ([], []))
+        # It rings for the rest of the time if the phone was off only for a moment.
+        self.alert(late=clock.RING_SECONDS - 10)
+        self.pass_time(30)
+        self.assertEqual((len(self.players), self.screen_requests()),
+                         (2, ["tabula-rest-clock", "tabula-wake-clock"]))
+        self.presenter.answered()
+        self.assertEqual(clock.command(self.root, "status")["pending"], [])
+
+    def test_a_sound_that_fails_is_tried_again_and_reported_once(self):
+        self.alert()
+        with mock.patch.object(clock, "start_alert_sound", return_value=(None, "no paplay")) as start, \
+                mock.patch("sys.stderr"):
+            self.pass_time(21)
+        self.assertEqual(start.call_count, 4)
+        self.window.note.assert_called_once_with("Sound playback failed: no paplay")
+        self.assertEqual(clock.command(self.root, "status")["audio_error"], "no paplay")
+        self.pass_time(15)
+        self.window.note.assert_called_with("")
+        self.assertNotIn("audio_error", clock.command(self.root, "status"))
+
+    def test_an_alert_that_cannot_be_dismissed_does_not_come_back(self):
+        self.alert()
+        self.pass_time(3)
+        with mock.patch.object(clock, "command", side_effect=OSError("read-only")):
+            self.assertRaises(OSError, self.presenter.answered)
+        self.pass_time(5)
+        self.window.show.assert_called_once()
+
+
 class ClockChangeTests(ClockTestCase):
     def setUp(self):
         super().setUp()
@@ -286,12 +394,37 @@ class ClockChangeTests(ClockTestCase):
         self.assertEqual(state["pending"], ["Daily alarm: 07:30"])
         self.assertEqual(state["alarm_due"], self.epoch(6, 7, 30))
 
-    def test_dst_gap_skipped_and_repeated_hour_only_fires_once(self):
+    def test_a_date_from_a_clock_that_was_ahead_does_not_hold_the_alarm_back(self):
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                clock.command(self.root, "set-alarm", "off", now=self.epoch(5, 5, 0))
+                clock.command(self.root, "set-alarm", "07:30", now=self.epoch(5, 6, 0))
+                self.uptime += 10
+                clock.command(self.root, "worker", now=self.epoch(25, 7, 0))
+                self.uptime += 1800
+                state = clock.command(self.root, "worker", now=self.epoch(25, 7, 30))
+                self.assertEqual(state["alarm_last_date"], "2026-12-25")
+                clock.command(self.root, "dismiss")
+                if restarted:
+                    self.boot_id, self.uptime = "boot-b", 20
+                self.uptime += 10
+                state = clock.command(self.root, "worker", now=self.epoch(5, 7, 0))
+                self.assertEqual(state["alarm_due"], self.epoch(5, 7, 30))
+                state = clock.command(self.root, "set-alarm", "07:30", now=self.epoch(5, 7, 1))
+                self.assertEqual(state["alarm_due"], self.epoch(5, 7, 30))
+
+    def test_skipped_hour_rings_later_and_repeated_hour_only_fires_once(self):
         os.environ["TZ"] = "America/New_York"
         spring = calendar.timegm((2026, 3, 8, 6, 0, 0))
         clock.command(self.root, "set-alarm", "02:30", now=spring)
-        self.assertEqual(clock.command(self.root, "status", now=spring)["alarm_due"],
-                         calendar.timegm((2026, 3, 9, 6, 30, 0)))
+        # There is no 2:30 on this day. An hour and a half after 1:00 it is 3:30.
+        due = calendar.timegm((2026, 3, 8, 7, 30, 0))
+        self.assertEqual(clock.command(self.root, "status", now=spring)["alarm_due"], due)
+        self.uptime += due - spring
+        state = clock.command(self.root, "worker", now=due)
+        self.assertEqual(state["pending"], ["Daily alarm: 02:30"])
+        self.assertEqual(state["alarm_due"], calendar.timegm((2026, 3, 9, 6, 30, 0)))
+        clock.command(self.root, "dismiss")
 
         fall = calendar.timegm((2026, 11, 1, 5, 40, 0))
         clock.command(self.root, "set-alarm", "01:30", now=fall)

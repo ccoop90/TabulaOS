@@ -6,7 +6,9 @@ mod library;
 mod player;
 mod queue;
 
-use crate::list::{pointer, Place, Pointer, Row, SlateList, Style};
+use crate::folders::user_folder;
+use crate::list::{choose_tab, count, pointer, scrub, shorten, show_note};
+use crate::list::{Place, Pointer, Row, Scrub, SlateList, Style};
 use crate::storage::DataStore;
 use library::{Group, Library, Track};
 use makepad_widgets::makepad_platform::audio::AudioDeviceId;
@@ -17,16 +19,15 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const STATE: &str = "zephyr";
 /// Back restarts a track that has played for longer than this.
 const RESTART_SECONDS: f64 = 3.0;
 /// A silent speaker is let go after this many seconds, because it costs power.
 const SPEAKER_IDLE_SECONDS: u32 = 5;
-
-/// Remus's ink and secondary text.
-const TAB_CHOSEN: Vec4 = vec4(236.0 / 255.0, 234.0 / 255.0, 228.0 / 255.0, 1.0);
-const TAB_OTHER: Vec4 = vec4(163.0 / 255.0, 168.0 / 255.0, 179.0 / 255.0, 1.0);
+/// While music plays, its place is kept this often, in case the phone stops.
+const KEEP_PLACE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
@@ -96,6 +97,7 @@ pub struct Zephyr {
     speaker_idle: u32,
     scrubbing: Option<f64>,
     restore: Option<Saved>,
+    place_kept: Option<Instant>,
 }
 
 /// The default speaker, through the sound server where there is one: opening the hardware
@@ -121,23 +123,6 @@ fn choose_output(devices: &AudioDevicesEvent) -> Vec<AudioDeviceId> {
         shared
     };
     AudioDevicesEvent { descs }.default_output()
-}
-
-fn format_time(seconds: f64) -> String {
-    let seconds = seconds.max(0.0) as u64;
-    if seconds >= 3600 {
-        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
-    } else {
-        format!("{}:{:02}", seconds / 60, seconds % 60)
-    }
-}
-
-fn shorten(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{}…", kept.trim_end())
 }
 
 /// Breaks a name between words so that it fits a slate.
@@ -208,7 +193,7 @@ impl Zephyr {
     /// Looks through the music folder every time, since files come and go.
     pub fn open(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         if self.scan.is_none() {
-            match library::music_folder() {
+            match user_folder("MUSIC", "Music") {
                 Ok(folder) => {
                     self.folder = folder.clone();
                     let (sender, receiver) = mpsc::channel();
@@ -310,12 +295,6 @@ impl Zephyr {
     }
 
     fn toggle(&mut self, cx: &mut Cx) {
-        if self.queue.current().is_none() {
-            if self.shown.is_empty() {
-                return;
-            }
-            self.queue.set(self.shown.clone(), 0, seed());
-        }
         self.message.clear();
         if self.player.playing() {
             self.set_playing(cx, false);
@@ -324,6 +303,15 @@ impl Zephyr {
         } else {
             self.start(cx, self.resume_at, true);
         }
+    }
+
+    /// Makes room for the sound of something else. Returns true if music was playing.
+    pub fn pause(&mut self, cx: &mut Cx) -> bool {
+        let playing = self.player.playing();
+        if playing {
+            self.set_playing(cx, false);
+        }
+        playing
     }
 
     fn stop_at_end(&mut self) {
@@ -395,6 +383,10 @@ impl Zephyr {
                 self.show_list(cx, ui, Place::Keep);
             }
             changed = true;
+        }
+        if self.player.playing() && !self.place_kept.is_some_and(|kept| kept.elapsed() < KEEP_PLACE) {
+            self.place_kept = Some(Instant::now());
+            self.save(store);
         }
         if changed && open {
             self.show_player(cx, ui);
@@ -539,18 +531,14 @@ impl Zephyr {
             self.scrubbing = None;
             return;
         };
-        let rect = ui.widget(cx, ids!(zephyr_progress)).area().rect(cx);
-        let place = |at: Vec2d| ((at.x - rect.pos.x) / rect.size.x.max(1.0)).clamp(0.0, 1.0) * length;
-        match pointer {
-            Pointer::Down(at) if rect.contains(at) => self.scrubbing = Some(place(at)),
-            Pointer::Move(at) if self.scrubbing.is_some() => self.scrubbing = Some(place(at)),
-            Pointer::Up(at) if self.scrubbing.is_some() => {
-                self.scrubbing = None;
-                self.start(cx, place(at), self.player.playing());
+        let line = ui.widget(cx, ids!(zephyr_progress)).area().rect(cx);
+        match scrub(&mut self.scrubbing, line, length, pointer) {
+            Scrub::Nothing => return,
+            Scrub::Held => {}
+            Scrub::LetGo(place) => {
+                self.start(cx, place, self.player.playing());
                 self.save(store);
             }
-            Pointer::Cancel if self.scrubbing.is_some() => self.scrubbing = None,
-            _ => return,
         }
         self.show_progress(cx, ui);
     }
@@ -570,14 +558,7 @@ impl Zephyr {
             (ids!(zephyr_tab_albums), "ALBUMS", Tab::Albums),
             (ids!(zephyr_tab_artists), "ARTISTS", Tab::Artists),
         ] {
-            let mut button = ui.widget(cx, id);
-            let chosen = if self.tab == tab { 1.0f32 } else { 0.0 };
-            let ink = if self.tab == tab { TAB_CHOSEN } else { TAB_OTHER };
-            script_apply_eval!(cx, button, {
-                draw_bg.chosen: #(chosen),
-                draw_text.color: #(ink),
-                draw_text.color_hover: #(ink)
-            });
+            choose_tab(cx, ui, id, self.tab == tab);
             ui.button(cx, id).set_text(cx, text);
         }
         self.groups = match self.tab {
@@ -616,7 +597,7 @@ impl Zephyr {
                 .map(|track| Row {
                     title: track.title.clone(),
                     detail: format!("{} · {}", track.artist, track.album),
-                    side: track.seconds.map(format_time).unwrap_or_default(),
+                    side: track.seconds.map(format_clock).unwrap_or_default(),
                     style: if current == Some(&track.path) { Style::Marked } else { Style::Plain },
                 })
                 .collect()
@@ -647,10 +628,10 @@ impl Zephyr {
     fn summary(&self) -> String {
         let mut parts = Vec::new();
         if !self.library.tracks.is_empty() {
-            parts.push(library::count(self.library.tracks.len(), "track"));
+            parts.push(count(self.library.tracks.len(), "track"));
         }
         if self.library.unsupported > 0 {
-            parts.push(format!("{} not playable", library::count(self.library.unsupported, "file")));
+            parts.push(format!("{} not playable", count(self.library.unsupported, "file")));
         }
         if self.library.unreadable > 0 {
             parts.push(format!("{} unreadable", self.library.unreadable));
@@ -691,16 +672,15 @@ impl Zephyr {
         let progress = length.map_or(0.0, |length| position / length) as f32;
         script_apply_eval!(cx, line, {draw_bg.progress: #(progress)});
         line.redraw(cx);
-        ui.label(cx, ids!(zephyr_elapsed)).set_text(cx, &format_time(position));
+        ui.label(cx, ids!(zephyr_elapsed)).set_text(cx, &format_clock(position));
         ui.label(cx, ids!(zephyr_length))
-            .set_text(cx, &length.map(format_time).unwrap_or_default());
+            .set_text(cx, &length.map(format_clock).unwrap_or_default());
         let message = if self.player.playing() && self.outputs.is_empty() {
             "No working speaker or headphones were found."
         } else {
             &self.message
         };
-        ui.label(cx, ids!(zephyr_message)).set_text(cx, message);
-        ui.widget(cx, ids!(zephyr_message)).set_visible(cx, !message.is_empty());
+        show_note(cx, ui, ids!(zephyr_message), message);
     }
 }
 
@@ -739,13 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn times_and_long_names_fit_their_places() {
-        assert_eq!(format_time(5.9), "0:05");
-        assert_eq!(format_time(754.0), "12:34");
-        assert_eq!(format_time(3725.0), "1:02:05");
-        assert_eq!(format_time(-1.0), "0:00");
-        assert_eq!(shorten("Zephyr", 6), "Zephyr");
-        assert_eq!(shorten("Zéphyr song", 8), "Zéphyr…");
+    fn long_names_fit_their_places() {
         assert_eq!(two_lines("Breakwater", 15), "Breakwater");
         assert_eq!(two_lines("The Long Way Home", 15), "The Long Way\nHome");
         assert_eq!(two_lines("A Very Long Song Title That", 15), "A Very Long\nSong Title That");

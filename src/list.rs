@@ -1,8 +1,17 @@
+//! What Tabula's own apps share: following a finger, lists, tabs and short texts.
+
 use makepad_widgets::makepad_platform::event::TouchState;
 use makepad_widgets::*;
 
 /// A finger that strays further than this is scrolling.
-const TAP_DISTANCE: f64 = 12.0;
+pub const TAP_DISTANCE: f64 = 12.0;
+
+/// Characters in one row of a long text, about a screenful.
+const PIECE: usize = 1500;
+
+/// Remus's ink and secondary text.
+const TAB_CHOSEN: Vec4 = vec4(236.0 / 255.0, 234.0 / 255.0, 228.0 / 255.0, 1.0);
+const TAB_OTHER: Vec4 = vec4(163.0 / 255.0, 168.0 / 255.0, 179.0 / 255.0, 1.0);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pointer {
@@ -35,6 +44,111 @@ pub fn pointer(event: &Event) -> Option<Pointer> {
     }
 }
 
+/// What a finger rests on, until it lets go or strays too far for a tap.
+#[derive(Default)]
+pub struct Press<T>(Option<(T, Vec2d)>);
+
+impl<T: Copy> Press<T> {
+    pub fn on(&self) -> Option<T> {
+        self.0.map(|(what, _)| what)
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// Returns what was tapped. `at` tells what is at a point.
+    pub fn follow(&mut self, pointer: Pointer, at: impl FnOnce(Vec2d) -> Option<T>) -> Option<T> {
+        let near = |start: Vec2d, now: Vec2d| (now - start).length() <= TAP_DISTANCE;
+        match pointer {
+            Pointer::Down(now) => self.0 = at(now).map(|what| (what, now)),
+            Pointer::Move(now) => self.0 = self.0.filter(|(_, start)| near(*start, now)),
+            Pointer::Up(now) => {
+                return self.0.take().filter(|(_, start)| near(*start, now)).map(|(what, _)| what);
+            }
+            Pointer::Cancel => self.0 = None,
+        }
+        None
+    }
+}
+
+/// What a finger does to a progress line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scrub {
+    Nothing,
+    Held,
+    LetGo(f64),
+}
+
+/// Follows a finger along a progress line. `held` is the second that it points at.
+pub fn scrub(held: &mut Option<f64>, line: Rect, length: f64, pointer: Pointer) -> Scrub {
+    let second = |at: Vec2d| fraction_at(at.x, line.pos.x, line.size.x) * length;
+    match pointer {
+        Pointer::Down(at) if line.contains(at) => *held = Some(second(at)),
+        Pointer::Move(at) if held.is_some() => *held = Some(second(at)),
+        Pointer::Up(at) if held.is_some() => {
+            *held = None;
+            return Scrub::LetGo(second(at));
+        }
+        Pointer::Cancel if held.is_some() => *held = None,
+        _ => return Scrub::Nothing,
+    }
+    Scrub::Held
+}
+
+/// Shows whether this is the chosen one of several tabs.
+pub fn choose_tab(cx: &mut Cx, ui: &WidgetRef, id: &[LiveId], chosen: bool) {
+    let mut button = ui.widget(cx, id);
+    let ink = if chosen { TAB_CHOSEN } else { TAB_OTHER };
+    let chosen = if chosen { 1.0f32 } else { 0.0 };
+    script_apply_eval!(cx, button, {
+        draw_bg.chosen: #(chosen),
+        draw_text.color: #(ink),
+        draw_text.color_hover: #(ink)
+    });
+}
+
+/// Shows a text where there is one, and takes no room without it.
+pub fn show_note(cx: &mut Cx, ui: &WidgetRef, id: &[LiveId], text: &str) {
+    ui.label(cx, id).set_text(cx, text);
+    ui.widget(cx, id).set_visible(cx, !text.is_empty());
+}
+
+pub fn count(number: usize, thing: &str) -> String {
+    format!("{number} {thing}{}", if number == 1 { "" } else { "s" })
+}
+
+pub fn shorten(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
+
+/// Cuts a long text into rows: between two lines, or else two sentences or two words. A list then
+/// need not draw all of it, which can be more than the shell has room for.
+pub fn pieces(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while let Some((most, _)) = rest.char_indices().nth(PIECE) {
+        let start = &rest[..most];
+        let sentence = || start.rfind(". ").map(|end| end + 1);
+        match start.rfind('\n').or_else(sentence).or_else(|| start.rfind(' ')) {
+            Some(end) => {
+                pieces.push(&rest[..end]);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                pieces.push(start);
+                rest = &rest[most..];
+            }
+        }
+    }
+    pieces.push(rest);
+    pieces
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     pub title: String,
@@ -52,6 +166,10 @@ pub enum Style {
     /// The two sides of a conversation.
     Received,
     Sent,
+    /// The parts of an email.
+    Subject,
+    Sender,
+    Lines,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +190,7 @@ pub struct SlateList {
     #[rust]
     drawn: Vec<(usize, WidgetRef)>,
     #[rust]
-    pressed: Option<(usize, Vec2d)>,
+    pressed: Press<usize>,
     #[rust]
     tapped: Option<usize>,
 }
@@ -86,6 +204,10 @@ impl SlateList {
             Place::Keep if self.rows == rows => return,
             Place::Keep => {}
         }
+        if self.pressed.on().is_some_and(|index| self.rows.get(index) != rows.get(index)) {
+            // Another row has come under the finger.
+            self.pressed.clear();
+        }
         self.rows = rows;
         self.view.redraw(cx);
     }
@@ -94,41 +216,18 @@ impl SlateList {
         self.tapped.take()
     }
 
-    fn press(&mut self, cx: &mut Cx, pressed: Option<(usize, Vec2d)>) {
-        if self.pressed.map(|(index, _)| index) != pressed.map(|(index, _)| index) {
-            self.view.redraw(cx);
-        }
-        self.pressed = pressed;
-    }
-
     fn follow(&mut self, cx: &mut Cx, pointer: Pointer) {
-        match pointer {
-            Pointer::Down(at) => {
-                self.tapped = None;
-                let list = self.view.portal_list(cx, ids!(rows));
-                // A touch that stops a moving list is not meant for a row.
-                let ready = !list.was_scrolling() && list.area().rect(cx).contains(at);
-                let row = self
-                    .drawn
-                    .iter()
-                    .find(|(_, row)| ready && row.area().rect(cx).contains(at))
-                    .map(|(index, _)| (*index, at));
-                self.press(cx, row);
-            }
-            Pointer::Move(at) => {
-                if self.pressed.is_some_and(|(_, start)| (at - start).length() > TAP_DISTANCE) {
-                    self.press(cx, None);
-                }
-            }
-            Pointer::Up(at) => {
-                if let Some((index, start)) = self.pressed {
-                    if (at - start).length() <= TAP_DISTANCE && index < self.rows.len() {
-                        self.tapped = Some(index);
-                    }
-                }
-                self.press(cx, None);
-            }
-            Pointer::Cancel => self.press(cx, None),
+        let before = self.pressed.on();
+        let list = self.view.portal_list(cx, ids!(rows));
+        let drawn = &self.drawn;
+        self.tapped = self.pressed.follow(pointer, |at| {
+            // A touch that stops a moving list is not meant for a row.
+            let ready = !list.was_scrolling() && list.area().rect(cx).contains(at);
+            let row = drawn.iter().find(|(_, row)| ready && row.area().rect(cx).contains(at))?;
+            Some(row.0)
+        });
+        if self.pressed.on() != before {
+            self.view.redraw(cx);
         }
     }
 }
@@ -145,10 +244,13 @@ impl Widget for SlateList {
                 let Some(row) = self.rows.get(index) else {
                     continue;
                 };
-                let pressed = self.pressed.is_some_and(|(pressed, _)| pressed == index);
+                let pressed = self.pressed.on() == Some(index);
                 let template = match row.style {
                     Style::Received => id!(ReceivedRow),
                     Style::Sent => id!(SentRow),
+                    Style::Subject => id!(SubjectRow),
+                    Style::Sender => id!(SenderRow),
+                    Style::Lines => id!(LinesRow),
                     _ if pressed => id!(PressedRow),
                     Style::Marked => id!(MarkedRow),
                     Style::Plain => id!(PlainRow),
@@ -167,9 +269,78 @@ impl Widget for SlateList {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
         if !self.view.visible() {
-            self.pressed = None;
+            self.pressed.clear();
         } else if let Some(pointer) = pointer(event) {
             self.follow(cx, pointer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tap_stays_near_and_a_drag_is_none() {
+        let mut press = Press::<usize>::default();
+        let there = |at: Vec2d| (at.x < 100.0).then_some(7);
+        for (way, tapped) in [(10.0, Some(7)), (13.0, None)] {
+            assert_eq!(press.follow(Pointer::Down(dvec2(50.0, 50.0)), there), None);
+            assert_eq!(press.on(), Some(7));
+            assert_eq!(press.follow(Pointer::Move(dvec2(50.0, 50.0 + way)), there), None);
+            assert_eq!(press.on(), tapped);
+            assert_eq!(press.follow(Pointer::Up(dvec2(50.0, 50.0)), there), tapped);
+            assert_eq!(press.on(), None);
+        }
+        press.follow(Pointer::Down(dvec2(150.0, 50.0)), there);
+        assert_eq!(press.follow(Pointer::Up(dvec2(50.0, 50.0)), there), None);
+        press.follow(Pointer::Down(dvec2(50.0, 50.0)), there);
+        press.follow(Pointer::Cancel, there);
+        assert_eq!(press.follow(Pointer::Up(dvec2(50.0, 50.0)), there), None);
+    }
+
+    #[test]
+    fn a_progress_line_is_followed_beyond_its_ends() {
+        let line = Rect { pos: dvec2(10.0, 0.0), size: dvec2(100.0, 20.0) };
+        let mut held = None;
+        let mut follow = |pointer| (scrub(&mut held, line, 60.0, pointer), held);
+        assert_eq!(follow(Pointer::Move(dvec2(60.0, 10.0))), (Scrub::Nothing, None));
+        assert_eq!(follow(Pointer::Down(dvec2(60.0, 30.0))), (Scrub::Nothing, None));
+        assert_eq!(follow(Pointer::Down(dvec2(60.0, 10.0))), (Scrub::Held, Some(30.0)));
+        assert_eq!(follow(Pointer::Move(dvec2(300.0, 90.0))), (Scrub::Held, Some(60.0)));
+        assert_eq!(follow(Pointer::Up(dvec2(0.0, 90.0))), (Scrub::LetGo(0.0), None));
+        follow(Pointer::Down(dvec2(60.0, 10.0)));
+        assert_eq!(follow(Pointer::Cancel), (Scrub::Held, None));
+        assert_eq!(follow(Pointer::Up(dvec2(60.0, 10.0))), (Scrub::Nothing, None));
+    }
+
+    #[test]
+    fn a_long_text_is_cut_where_it_does_not_show() {
+        assert_eq!(pieces(""), [""]);
+        assert_eq!(pieces("Hello\nthere"), ["Hello\nthere"]);
+        let line = "word ".repeat(100);
+        let lines = [line.as_str(); 20].join("\n");
+        let parts = pieces(&lines);
+        assert!(parts.len() > 5 && parts.iter().all(|part| part.len() <= PIECE));
+        assert_eq!(parts.join("\n"), lines);
+        for (sentence, end) in [("One word follows the other. ", '.'), ("word ", 'd')] {
+            let paragraph = sentence.repeat(1000);
+            let parts = pieces(&paragraph);
+            assert!(parts.iter().all(|part| part.len() <= PIECE));
+            assert!(parts[..parts.len() - 1].iter().all(|part| part.ends_with(end)));
+            assert_eq!(parts.join(" "), paragraph);
+        }
+        let signs = "語".repeat(PIECE * 2 + 1);
+        assert_eq!(pieces(&signs).iter().map(|part| part.chars().count()).collect::<Vec<_>>(), [PIECE, PIECE, 1]);
+        assert_eq!(pieces(&signs).concat(), signs);
+        let empty = "\n".repeat(PIECE * 2);
+        assert_eq!(pieces(&empty).join("\n"), empty);
+    }
+
+    #[test]
+    fn short_texts_fit_their_places() {
+        assert_eq!([0, 1, 2].map(|number| count(number, "photo")), ["0 photos", "1 photo", "2 photos"]);
+        assert_eq!(shorten("Zephyr", 6), "Zephyr");
+        assert_eq!(shorten("Zéphyr song", 8), "Zéphyr…");
     }
 }

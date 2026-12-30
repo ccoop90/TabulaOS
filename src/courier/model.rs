@@ -1,6 +1,6 @@
 //! What the service reports, in the shape the screens need.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Call {
@@ -34,6 +34,8 @@ pub struct Thread {
     pub incoming: bool,
     pub status: String,
     pub unread: u64,
+    /// Own texts that failed since the conversation was last on screen.
+    pub unsent: u64,
     pub at: f64,
     pub when: String,
 }
@@ -80,6 +82,8 @@ pub struct Text {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub call_problem: String,
+    /// There is a modem that may take an emergency number even so.
+    pub tries_emergencies: bool,
     pub text_problem: String,
     pub mail_problem: String,
     /// Email waits, since signing in would open the keyring's prompt over everything.
@@ -109,6 +113,7 @@ impl State {
     pub fn read(value: &Value) -> Self {
         Self {
             call_problem: text(value, "call_problem"),
+            tries_emergencies: flag(value, "tries_emergencies"),
             text_problem: text(value, "text_problem"),
             mail_problem: text(value, "mail_problem"),
             keyring_locked: flag(value, "keyring_locked"),
@@ -159,6 +164,10 @@ impl State {
         self.threads.iter().map(|thread| thread.unread).sum()
     }
 
+    pub fn unsent_texts(&self) -> u64 {
+        self.threads.iter().map(|thread| thread.unsent).sum()
+    }
+
     pub fn unread_mails(&self) -> usize {
         self.mails.iter().filter(|mail| !mail.seen).count()
     }
@@ -173,6 +182,7 @@ pub fn read_threads(value: &Value) -> Vec<Thread> {
         incoming: flag(thread, "incoming"),
         status: text(thread, "status"),
         unread: thread["unread"].as_u64().unwrap_or(0),
+        unsent: thread["unsent"].as_u64().unwrap_or(0),
         at: thread["at"].as_f64().unwrap_or(0.0),
         when: text(thread, "when"),
     })
@@ -218,6 +228,62 @@ pub fn number_key(number: &str) -> String {
     digits[digits.len().saturating_sub(10)..].iter().collect()
 }
 
+/// Whether calls and texts can go there. Some texts come from a name.
+pub fn is_dialable(number: &str) -> bool {
+    let cleaned: String =
+        number.chars().filter(|one| !one.is_whitespace() && !"().-/".contains(*one)).collect();
+    let digits = cleaned.strip_prefix('+').unwrap_or(&cleaned);
+    (1..=40).contains(&digits.len()) && digits.chars().all(|one| one.is_ascii_digit() || "*#".contains(one))
+}
+
+/// New texts that were left before they were sent: to whom, and what. The newest is the last.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewTexts(Vec<(String, String)>);
+
+impl NewTexts {
+    pub fn read(drafts: &Value) -> Self {
+        let mut texts = Self::default();
+        for one in drafts["older"].as_array().into_iter().flatten().chain([&drafts["new"]]) {
+            texts.keep(text(one, "to"), text(one, "body"));
+        }
+        texts
+    }
+
+    /// The newest one, which is all that older versions of Courier know, and the others.
+    pub fn split(&self) -> (Value, Value) {
+        let mut texts: Vec<_> =
+            self.0.iter().map(|(to, body)| json!({"to": to, "body": body})).collect();
+        (texts.pop().unwrap_or(Value::Null), texts.into())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn keep(&mut self, to: String, body: String) {
+        self.forget(&to, &body);
+        if !body.trim().is_empty() {
+            self.0.push((to, body));
+        }
+    }
+
+    pub fn forget(&mut self, to: &str, body: &str) {
+        self.0.retain(|(number, text)| number_key(number) != number_key(to) || text != body);
+    }
+
+    /// Takes out the newest one, to go on with it.
+    pub fn take(&mut self) -> Option<(String, String)> {
+        self.0.pop()
+    }
+
+    /// Takes out what was last written to this number.
+    pub fn take_for(&mut self, number: &str) -> Option<String> {
+        let key = number_key(number);
+        let place = self.0.iter().rposition(|(to, _)| !key.is_empty() && number_key(to) == key)?;
+        Some(self.0.remove(place).1)
+    }
+}
+
 impl Address {
     /// `words` are in lower case.
     fn contains(&self, words: &str) -> bool {
@@ -257,7 +323,6 @@ pub fn matching<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn state_is_read_and_counted() {
@@ -266,10 +331,11 @@ mod tests {
             "call": {"path": "/1", "number": "5", "state": "active", "answered": 3.5, "muted": true},
             "calls": [{"number": "1", "seen": 0, "answered": 0, "incoming": 1},
                       {"number": "2", "seen": 1, "answered": 1, "seconds": 61}],
-            "threads": [{"key": "1", "unread": 2}, {"key": "2", "unread": 1}],
+            "threads": [{"key": "1", "unread": 2}, {"key": "2", "unread": 1, "unsent": 4}],
             "mails": [{"id": 7, "seen": 0}, {"id": 8, "seen": 1}]
         }));
         assert_eq!((state.missed(), state.unread_texts(), state.unread_mails()), (1, 3, 1));
+        assert_eq!(state.unsent_texts(), 4);
         assert_eq!(state.accounts, Some(vec![("a".into(), "me@x".into())]));
         let call = state.call.unwrap();
         assert!(call.muted && !call.speaker && call.answered == Some(3.5));
@@ -280,6 +346,39 @@ mod tests {
         let state = State::read(&json!({"call": null, "accounts": null}));
         assert_eq!(state, State::default());
         assert!(read_texts(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn no_unsent_text_takes_the_place_of_another() {
+        let mut texts = NewTexts::default();
+        for (to, body) in [("555 0100", "One"), ("", "To whom?"), ("555-0101", "Two"), ("555-0101", "  ")] {
+            texts.keep(to.into(), body.into());
+        }
+        let (newest, older) = texts.split();
+        assert_eq!(newest, json!({"to": "555-0101", "body": "Two"}));
+        assert_eq!(older.as_array().unwrap().len(), 2);
+        assert_eq!(NewTexts::read(&json!({"new": newest, "older": older})), texts);
+        // An older version of Courier wrote only the newest one, or nothing.
+        assert_eq!(NewTexts::read(&json!({"new": newest})).split(), (newest, json!([])));
+        assert!(NewTexts::read(&json!({"new": null})).is_empty());
+
+        assert_eq!(texts.take_for("5550100"), Some("One".into()));
+        assert_eq!((texts.take_for("5550100"), texts.take_for("")), (None, None));
+        texts.forget("5550101", "Something else");
+        texts.keep(String::new(), "To whom?".into());
+        assert_eq!(texts.take(), Some((String::new(), "To whom?".into())));
+        texts.forget("5550101", "Two");
+        assert_eq!(texts.take(), None);
+    }
+
+    #[test]
+    fn numbers_that_can_be_answered_are_told_from_names() {
+        for number in ["+1 (555) 010-0100", "911", "*100#", "555.0100/2"] {
+            assert!(is_dialable(number), "{number}");
+        }
+        for name in ["", "+", "Example Bank", "BANK24", "Unknown", "+1+2", &"1".repeat(41)] {
+            assert!(!is_dialable(name), "{name}");
+        }
     }
 
     #[test]

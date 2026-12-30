@@ -35,12 +35,6 @@ class NativeAppHostTests(unittest.TestCase):
         self.assertGreater(full, 787)
         self.assertLess(reduced, 741)
 
-    def test_gallery_scale_does_not_leak_to_other_clients(self):
-        environment = {"GDK_SCALE": "3"}
-        self.assertEqual(host.client_environment(environment, "photos")["GDK_SCALE"], "2")
-        self.assertEqual(host.client_environment(environment, "remus")["GDK_SCALE"], "3")
-        self.assertNotIn("GDK_SCALE", host.client_environment({}, "photos"))
-
     def test_dialog_keeps_its_size_until_the_keyboard_reduces_available_space(self):
         bounds = (0, 9, 480, 860)
         self.assertEqual(host.client_bounds(bounds), (0, 0, 480, 860))
@@ -350,6 +344,14 @@ class NativeAppHostTests(unittest.TestCase):
             self.assertEqual(command[-1], "/tmp/file")
         self.assertRaises(ValueError, host.command_for, "unknown", Path("/tmp/file"), Path("/tmp/profile"))
 
+    def test_programs_that_open_files_are_installed(self):
+        installer = Path(__file__).parents[1] / "os/oneplus12/install-runtime.sh"
+        packages = subprocess.run(["sh", str(installer), "", "--packages"],
+                                  capture_output=True, text=True, check=True).stdout.split()
+        for kind in ("office", "pdf", "text", "media", "archive"):
+            program = host.command_for(kind, Path("/tmp/file"), Path("/tmp/profile"))[0]
+            self.assertIn(program, packages)
+
     def test_windows_nobody_claims_are_shown_once_after_a_second(self):
         waiting = {}
         self.assertEqual(host.unclaimed_too_long(waiting, ["0x1"], 10.0), [])
@@ -365,20 +367,16 @@ class NativeAppHostTests(unittest.TestCase):
         self.assertEqual(host.windowless_action(100.0, 105.0), "term")
         self.assertEqual(host.windowless_action(100.0, 110.0), "kill")
 
-    def test_client_apps_use_private_profiles_and_no_shell(self):
-        profile = Path("/tmp/private profile")
-        self.assertEqual(host.client_command_for("files", profile),
-            ["thunar", str(Path.home())])
-        self.assertEqual(host.client_command_for("browser", profile), ["epiphany"])
-        self.assertEqual(host.client_command_for("remus", profile), ["tabula-remus"])
+    def test_client_apps_use_no_shell(self):
+        self.assertEqual(host.client_command_for("files"), ["thunar", str(Path.home())])
+        self.assertEqual(host.client_command_for("browser"), ["epiphany"])
+        self.assertEqual(host.client_command_for("remus"), ["tabula-remus"])
         for kind in host.CLIENT_APPS:
-            command = host.client_command_for(kind, profile)
+            command = host.client_command_for(kind)
             self.assertIsInstance(command, list)
             self.assertIn(command[0], host.required_executables(command))
-            if command[0] == "dbus-run-session":
-                self.assertIn(command[2], host.required_executables(command))
         self.assertTrue(set(host.CLIENT_APPS).isdisjoint(host.APP_NAMES))
-        self.assertRaises(ValueError, host.client_command_for, "unknown", profile)
+        self.assertRaises(ValueError, host.client_command_for, "unknown")
 
     def test_replacement_apps_are_launched_directly(self):
         for kind, executable in (("calendar", "gnome-calendar"),
@@ -386,15 +384,7 @@ class NativeAppHostTests(unittest.TestCase):
                                  ("weather", "gnome-weather"),
                                  ("settings", "gnome-control-center")):
             with self.subTest(kind=kind):
-                self.assertEqual(host.client_command_for(kind, Path("/tmp/profile")), [executable])
-
-    def test_mobile_clients_and_online_accounts_do_not_launch_legacy_clients(self):
-        self.assertEqual(host.client_command_for("online-accounts", Path("/tmp/profile")),
-                         ["gnome-control-center", "online-accounts"])
-        commands = [host.client_command_for(kind, Path("/tmp/profile"))
-                    for kind in host.CLIENT_APPS]
-        self.assertFalse(any("thunderbird" in command or "firefox-esr" in command
-                             for command in commands))
+                self.assertEqual(host.client_command_for(kind), [executable])
 
     def test_process_ownership_limits_captured_windows(self):
         self.assertTrue(host.belongs_to(os.getpid(), os.getpid()))
@@ -461,6 +451,58 @@ class NativeAppHostTests(unittest.TestCase):
         with patch.object(host, "window_list", return_value=[("0x123", 10)]), \
                 patch.object(host.time, "monotonic", side_effect=[0, 11]):
             self.assertRaises(RuntimeError, host.wait_for_withdrawal, x, "0x123")
+
+    def test_windows_are_read_from_the_window_manager_without_starting_a_program(self):
+        x = host.XConnection.__new__(host.XConnection)
+        x.root, x.lib = 1, Mock()
+        atoms = {b"_NET_CLIENT_LIST": 10, b"_NET_WM_PID": 11}
+        properties = {(1, 10): (ctypes.c_ulong * 2)(0x1a00003, 0x2200007),
+                      (0x1a00003, 11): (ctypes.c_ulong * 1)(4321)}
+
+        def call(name, *args):
+            if name == "XInternAtom":
+                return atoms[args[0]]
+            window, atom = args[:2]
+            found = properties.get((window, atom), ())
+            size, count, data = args[7]._obj, args[8]._obj, args[10]._obj
+            size.value, count.value = 32 if found else 0, len(found)
+            if found:
+                data.contents = ctypes.c_ulong.from_buffer(found)
+            return 0
+        x.call = call
+        with patch.object(host.subprocess, "run") as run:
+            # The second window does not say which process it belongs to.
+            self.assertEqual(host.window_list(x), [("0x01a00003", 4321), ("0x02200007", 0)])
+            run.assert_not_called()
+        self.assertEqual(x.lib.XFree.call_count, 2)
+        x.call = lambda name, *args: 1  # The window has gone.
+        self.assertEqual(x.numbers(5, b"_NET_WM_PID"), [])
+
+    def test_state_that_could_not_be_written_is_written_later(self):
+        with tempfile.TemporaryDirectory() as folder, patch("sys.stderr") as stderr:
+            state = host.StateFile(Path(folder) / "surface-1-notes.input")
+            obstacle = Path(folder) / "surface-1-notes.input.tmp"
+            obstacle.mkdir()
+            state.publish("1 0 5")
+            for _ in range(3):
+                state.publish()
+            self.assertFalse(state.path.exists())
+            self.assertEqual(sum("cannot write" in str(call) for call in stderr.write.call_args_list), 1)
+            obstacle.rmdir()
+            state.publish()
+            self.assertEqual(state.path.read_text(), "1 0 5")
+            state.publish("2 0 5")
+            self.assertEqual(state.path.read_text(), "2 0 5")
+            state.remove()
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_failures_show_the_end_of_what_the_app_printed(self):
+        with tempfile.TemporaryFile("w+b", buffering=0) as output:
+            output.write(b"a warning\n" * 500 + b"cannot open display\n")
+            self.assertTrue(host.last_words(output).endswith("a warning\ncannot open display\n"))
+            # The app goes on writing where it was.
+            output.write(b"more\n")
+            self.assertTrue(host.last_words(output).endswith("cannot open display\nmore\n"))
 
     def test_window_destroyed_during_startup_is_not_contained(self):
         x = Mock()

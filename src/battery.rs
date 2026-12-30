@@ -44,37 +44,54 @@ pub fn read_state(root: &Path) -> Result<Option<State>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("Cannot read battery devices: {error}")),
     };
-    let mut capacity = None;
-    let mut charging = false;
+    let mut phone: Option<State> = None;
+    let mut failure = None;
     for entry in devices {
         let device = entry.map_err(|error| format!("Cannot read battery entry: {error}"))?;
-        let path = device.path();
-        let kind = fs::read_to_string(path.join("type"))
-            .map_err(|error| format!("Cannot read {} battery type: {error}", path.display()))?;
-        if kind.trim() != "Battery" {
-            continue;
+        match read_battery(&device.path()) {
+            Ok(Some(state)) => {
+                phone = Some(phone.map_or(state, |other| State {
+                    percentage: other.percentage.min(state.percentage),
+                    charging: other.charging || state.charging,
+                }));
+            }
+            Ok(None) => {}
+            Err(error) => failure = Some(error),
         }
-        let value = fs::read_to_string(path.join("capacity"))
-            .map_err(|error| format!("Cannot read {} battery capacity: {error}", path.display()))?;
-        let value = value
-            .trim()
-            .parse::<u8>()
-            .ok()
-            .filter(|value| *value <= 100)
-            .ok_or_else(|| format!("Invalid battery capacity in {}", path.display()))?;
-        let status = fs::read_to_string(path.join("status"))
-            .map_err(|error| format!("Cannot read {} battery status: {error}", path.display()))?;
-        charging |= match status.trim() {
-            "Charging" => true,
-            "Discharging" | "Not charging" | "Full" | "Unknown" => false,
-            _ => return Err(format!("Invalid battery status in {}", path.display())),
-        };
-        capacity = Some(capacity.map_or(value, |current: u8| current.min(value)));
     }
-    Ok(capacity.map(|percentage| State {
-        percentage,
-        charging,
-    }))
+    // A supply that has just gone away does not hide the battery.
+    match failure {
+        Some(error) if phone.is_none() => Err(error),
+        _ => Ok(phone),
+    }
+}
+
+/// The state of a power supply, if it is a battery of the phone.
+fn read_battery(path: &Path) -> Result<Option<State>, String> {
+    let kind = fs::read_to_string(path.join("type"))
+        .map_err(|error| format!("Cannot read {} battery type: {error}", path.display()))?;
+    // Headsets, pens and mice have batteries too.
+    let of_a_device = fs::read_to_string(path.join("scope"))
+        .is_ok_and(|scope| scope.trim() == "Device");
+    if kind.trim() != "Battery" || of_a_device {
+        return Ok(None);
+    }
+    let value = fs::read_to_string(path.join("capacity"))
+        .map_err(|error| format!("Cannot read {} battery capacity: {error}", path.display()))?;
+    let percentage = value
+        .trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|value| *value <= 100)
+        .ok_or_else(|| format!("Invalid battery capacity in {}", path.display()))?;
+    let status = fs::read_to_string(path.join("status"))
+        .map_err(|error| format!("Cannot read {} battery status: {error}", path.display()))?;
+    let charging = match status.trim() {
+        "Charging" => true,
+        "Discharging" | "Not charging" | "Full" | "Unknown" => false,
+        _ => return Err(format!("Invalid battery status in {}", path.display())),
+    };
+    Ok(Some(State { percentage, charging }))
 }
 
 #[cfg(test)]
@@ -162,5 +179,28 @@ mod tests {
         fs::write(root.join("battery/capacity"), "101").unwrap();
         assert!(read_state(&root).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn other_supplies_do_not_hide_the_battery_of_the_phone() {
+        let root = std::env::temp_dir().join(format!("mobile-os-supplies-{}", std::process::id()));
+        for (supply, file, text) in [
+            ("battery", "type", "Battery\n"),
+            ("battery", "scope", "System\n"),
+            ("battery", "capacity", "80\n"),
+            ("battery", "status", "Discharging\n"),
+            ("headset", "type", "Battery\n"),
+            ("headset", "scope", "Device\n"),
+            ("headset", "capacity", "5\n"),
+            ("headset", "status", "Charging\n"),
+        ] {
+            fs::create_dir_all(root.join(supply)).unwrap();
+            fs::write(root.join(supply).join(file), text).unwrap();
+        }
+        // This one goes away while it is read.
+        fs::create_dir(root.join("adapter")).unwrap();
+        let state = read_state(&root);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(state, Ok(Some(State { percentage: 80, charging: false })));
     }
 }

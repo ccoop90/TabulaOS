@@ -8,6 +8,7 @@ set -euo pipefail
 
 root=${1:?usage: provision-build-root.sh TARGET_DIR}
 mirror=${2:-http://ports.ubuntu.com/ubuntu-ports}
+source_dir=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 
 [[ $(id -u) == 0 ]] || { echo 'error: run as root' >&2; exit 1; }
 command -v debootstrap >/dev/null || { echo 'error: install debootstrap' >&2; exit 1; }
@@ -63,24 +64,10 @@ kernel_release=${kernels[0]##*/vmlinuz-}
 run apt-get install -y "linux-modules-extra-$kernel_release"
 printf 'rtc-pl031\n' >> "$root/etc/initramfs-tools/modules"
 run update-initramfs -u -k "$kernel_release"
-# Networking, audio and session services selected for the image.
+# The session, the shell and its apps.
 run apt-get install -y \
-    network-manager modemmanager bluez openssh-server openssh-client \
-    pulseaudio pulseaudio-utils sound-theme-freedesktop
-# X11 session, window manager, keyboard and shell integration tools.
-run apt-get install -y \
-    xserver-xorg xinit x11-xserver-utils x11-utils xauth \
-    openbox dunst xdotool wmctrl onboard \
-    python3-gi python3-gi-cairo python3-qrcode gir1.2-gtk-3.0 gir1.2-atspi-2.0 gir1.2-gstreamer-1.0 \
-    gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-    gstreamer1.0-plugins-bad \
-    xdg-desktop-portal xdg-desktop-portal-gtk
-# Native application clients launched by Home.
-run apt-get install -y \
-    thunar gnome-maps gnote gnome-calculator gthumb \
-    cheese epiphany-browser evolution-data-server \
-    gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
-    gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
+    $(sh "$source_dir/os/oneplus12/install-runtime.sh" "" --packages) \
+    python3-gi-cairo openssh-server openssh-client
 # Build tools and development libraries; these also serve as the
 # cross-compilation sysroot for building the shell on the host.
 run apt-get install -y \

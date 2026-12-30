@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
+import base64
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import socket
 import subprocess
@@ -11,7 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import gi
 gi.require_version("Gio", "2.0")
@@ -33,7 +36,8 @@ MODEM_PATH = "/org/freedesktop/ModemManager1/Modem/0"
 NODE = """<node>
 <interface name="org.freedesktop.DBus.ObjectManager">
   <method name="GetManagedObjects"><arg type="a{oa{sa{sv}}}" direction="out"/></method></interface>
-<interface name="org.freedesktop.ModemManager1.Modem"><property name="State" type="i" access="read"/></interface>
+<interface name="org.freedesktop.ModemManager1.Modem"><property name="State" type="i" access="read"/>
+  <method name="SetPowerState"><arg type="u" direction="in"/></method></interface>
 <interface name="org.freedesktop.ModemManager1.Modem.Messaging">
   <method name="List"><arg type="ao" direction="out"/></method>
   <method name="Create"><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
@@ -57,11 +61,13 @@ class FakeModem:
     def __init__(self, bus, state=8):
         self.bus, self.state = bus, state
         self.objects, self.log, self.count = {}, [], 0
-        self.fail_send = False
+        self.fail_send = self.end_at_send = False
+        self.complete_when_read = None
         self.refuse_delete = 0  # How often it refuses for each text.
         self.node = Gio.DBusNodeInfo.new_for_xml(NODE)
         self.register("/org/freedesktop/ModemManager1", "org.freedesktop.DBus.ObjectManager")
-        self.register(MODEM_PATH, courier.MESSAGING, courier.VOICE)
+        self.register(MODEM_PATH, courier.MODEM, courier.MESSAGING, courier.VOICE)
+        self.refuse_power = self.refuse_calls = False
         Gio.bus_own_name_on_connection(bus, MM, Gio.BusNameOwnerFlags.NONE, None, None)
 
     def register(self, path, *interfaces):
@@ -78,10 +84,10 @@ class FakeModem:
     def signal(self, path, interface, member, arguments):
         self.bus.emit_signal(None, path, interface, member, arguments)
 
-    def set_state(self, state):
+    def set_state(self, state, **others):
         self.state = state
         self.signal(MODEM_PATH, courier.PROPERTIES, "PropertiesChanged", GLib.Variant(
-            "(sa{sv}as)", (courier.MODEM, {"State": GLib.Variant("i", state)}, [])))
+            "(sa{sv}as)", (courier.MODEM, {"State": GLib.Variant("i", state), **others}, [])))
 
     def set_call(self, path, state):
         old = self.objects[path]["State"].unpack()
@@ -123,14 +129,30 @@ class FakeModem:
             invocation.return_value(None)
         elif method == "GetAll":
             invocation.return_value(GLib.Variant("(a{sv})", (self.objects[path],)))
+            if self.complete_when_read:
+                # The rest of a long text comes just after its state was looked at.
+                self.objects[path].update(State=GLib.Variant("u", 3), Text=self.complete_when_read)
+                self.complete_when_read = None
+                self.signal(path, courier.PROPERTIES, "PropertiesChanged", GLib.Variant(
+                    "(sa{sv}as)", (courier.SMS, {"State": GLib.Variant("u", 3)}, [])))
         elif method == "Create":
             invocation.return_value(GLib.Variant("(o)", (self.add("SMS", courier.SMS, {}),)))
+        elif method == "SetPowerState" and self.refuse_power is None:
+            pass  # It never answers.
+        elif method == "SetPowerState" and self.refuse_power:
+            invocation.return_dbus_error(MM + ".Error.Core.WrongState", "modem in locked state")
+        elif method == "SetPowerState":
+            GLib.timeout_add(100, lambda: self.log.append(("Powered",)) or invocation.return_value(None))
+        elif method == "CreateCall" and self.refuse_calls:
+            invocation.return_dbus_error(MM + ".Error.Core.Unauthorized", "only emergency calls allowed")
         elif method == "CreateCall":
             invocation.return_value(GLib.Variant("(o)", (self.add("Call", courier.CALL, {
                 "Number": GLib.Variant("s", values[0]["number"]), "Direction": GLib.Variant("i", 2),
                 "State": GLib.Variant("i", 0)}),)))
         elif method == "Send" and self.fail_send:
             invocation.return_dbus_error(MM + ".Error.Message.NetworkTimeout", "Network timeout")
+        elif method == "Send" and self.end_at_send:
+            GLib.timeout_add(50, lambda: self.bus.close_sync(None) and False)
         else:
             invocation.return_value(None)
             following = {"Start": 1, "Accept": 4, "Hangup": 7}.get(method)
@@ -212,17 +234,17 @@ class ModemTests(unittest.TestCase):
         self.modem = FakeModem(connection)
         self.start()
 
-    def start(self):
+    def start(self, *command):
         environment = {
             **self.environment, "DBUS_SYSTEM_BUS_ADDRESS": self.system.address,
             "DBUS_SESSION_BUS_ADDRESS": self.session.address}
-        self.process = subprocess.Popen([sys.executable, str(SERVICE)], stdin=subprocess.PIPE,
+        self.process = subprocess.Popen([sys.executable, *command, str(SERVICE)], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                         text=True, env=environment)
         self.events, self.seen = [], []
         self.reader = threading.Thread(target=self.read, args=(self.process,), daemon=True)
         self.reader.start()
-        self.wait(lambda e: e["event"] == "state" and not e["call_problem"])
+        return self.wait(lambda e: e["event"] == "state" and not e["call_problem"])
 
     def read(self, process):
         for line in process.stdout:
@@ -504,12 +526,94 @@ class ModemTests(unittest.TestCase):
         thread = self.wait(lambda e: e["event"] == "thread")
         self.assertEqual([text["body"] for text in thread["texts"]], ["Part and rest"])
 
+    def test_long_text_is_shown_if_its_last_part_comes_while_it_is_looked_at(self):
+        self.modem.complete_when_read = GLib.Variant("s", "Part and rest")
+        self.modem.incoming_text("+15550100100", "Part", state=2)
+        thread = self.wait(lambda e: e["event"] == "thread")
+        self.assertEqual([text["body"] for text in thread["texts"]], ["Part and rest"])
+        self.settle()
+        self.assertEqual(self.modem.objects, {})
+
+    def test_text_that_the_modem_did_not_confirm_may_have_been_sent(self):
+        self.modem.end_at_send = True
+        self.ask(do="text", number="+15550100100", body="Hi")
+        problem = self.wait(lambda e: e["event"] == "problem")
+        self.assertIn("may have been sent", problem["message"])
+        self.wait(lambda e: e["event"] == "thread" and e["texts"][0]["status"] == "unknown")
+        self.wait(lambda e: e["event"] == "state" and e["threads"][0]["unsent"])
+
+    def test_calls_and_texts_go_on_while_nothing_can_be_saved(self):
+        def files_may_grow(size):
+            resource.prlimit(self.process.pid, resource.RLIMIT_FSIZE, (size, resource.RLIM_INFINITY))
+        self.stop()
+        self.start("-c", "import importlib.util as i, sys; s = i.spec_from_file_location('c', sys.argv[1]); "
+                         "c = i.module_from_spec(s); s.loader.exec_module(c); c.STORAGE_SECONDS = 1; c.main()")
+        self.modem.incoming_text("+15550100100", "Before")
+        self.wait(lambda e: e["event"] == "thread")
+        self.settle()
+        files_may_grow(0)
+        path = self.modem.incoming_call("+15550100101")
+        self.wait(lambda e: (e.get("call") or {}).get("state") == "incoming")
+        self.modem.set_call(path, 7)
+        self.wait(lambda e: e["event"] == "problem" and "storage" in e["message"])
+        self.wait(lambda e: e["event"] == "state" and e["calls"] and not e["call"])
+        text = self.modem.incoming_text("+15550100102", "Meanwhile", at="2026-12-20T10:05:00+00")
+        self.wait(lambda e: e["event"] == "thread" and e["texts"][0]["body"] == "Meanwhile")
+        self.ask(do="read_thread", number="+15550100102")
+        self.wait(lambda e: e["event"] == "state" and e["threads"][0]["unread"] == 0)
+        self.ask(do="text", number="+15550100103", body="Out")
+        self.wait(lambda e: e["event"] == "thread" and e["texts"][0]["status"] == "sent")
+        self.settle()
+        self.assertIn(text, self.modem.objects)
+        self.assertEqual(sum(e["event"] == "problem" for e in self.seen), 1)
+        files_may_grow(resource.RLIM_INFINITY)
+        deadline = time.monotonic() + 10
+        while text in self.modem.objects and time.monotonic() < deadline:
+            self.settle()
+        self.assertNotIn(text, self.modem.objects)
+        self.stop()
+        state = self.start()
+        self.assertEqual([one["body"] for one in state["threads"]], ["Out", "Meanwhile", "Before"])
+        self.assertEqual([one["number"] for one in state["calls"]], ["+15550100101"])
+
+    def test_calls_work_with_a_damaged_store(self):
+        self.stop()
+        (self.folder / "courier/courier.db").write_bytes(b"garbage" * 1000)
+        self.start()
+        told = [e["message"] for e in self.seen if e["event"] == "problem"]
+        self.assertEqual((len(told), "damaged" in told[0]), (1, True))
+        self.modem.incoming_call("+15550100100")
+        self.wait(lambda e: (e.get("call") or {}).get("state") == "incoming")
+
     def test_text_that_fails_says_so_and_stays(self):
         self.modem.fail_send = True
         self.ask(do="text", number="+15550100100", body="Hi")
         problem = self.wait(lambda e: e["event"] == "problem" and "not sent" in e["message"])
-        self.assertEqual(problem["message"], "The text was not sent. Network timeout")
+        self.assertEqual(problem["message"], "The text to +15550100100 was not sent. Network timeout")
         self.wait(lambda e: e["event"] == "thread" and e["texts"][0]["status"] == "failed")
+        # It is news until its conversation has been on screen.
+        state = self.wait(lambda e: e["event"] == "state")
+        self.assertEqual([(one["unsent"], one["unread"]) for one in state["threads"]], [(1, 0)])
+        self.ask(do="read_thread", number="+15550100100")
+        self.wait(lambda e: e["event"] == "state" and not e["threads"][0]["unsent"])
+
+    def test_a_text_is_taken_once_it_is_saved(self):
+        self.ask(do="text", number="+1 (555) 010-0100", body="Hi ")
+        taken = self.wait(lambda e: e["event"] == "text_taken")
+        self.assertEqual((taken["key"], taken["number"], taken["body"]), ("5550100100", "+15550100100", "Hi "))
+        self.wait(lambda e: e["event"] == "thread" and e["texts"][0]["status"] == "sent")
+        for number, body in (("Example Bank", "Hi"), ("+15550100100", " ")):
+            self.ask(do="text", number=number, body=body)
+            self.wait(lambda e: e["event"] == "problem")
+        self.assertEqual(sum(e["event"] == "text_taken" for e in self.seen), 1)
+
+    def test_a_text_that_was_on_its_way_at_the_end_is_news(self):
+        self.stop()
+        store = courier.Store(self.folder / "courier")
+        store.add_text("+15550100100", "Hi", False, 1, "sending", True)
+        store.db.close()
+        thread, = self.start()["threads"]
+        self.assertEqual((thread["status"], thread["unsent"], thread["unread"]), ("unknown", 1, 0))
 
     def test_failed_text_is_sent_once_when_retried_twice(self):
         self.modem.fail_send = True
@@ -538,7 +642,7 @@ class ModemTests(unittest.TestCase):
         self.assertEqual(state["threads"][0]["number"], "+15550100101")
 
     def test_a_call_asks_for_the_screen_and_gives_it_back_if_missed(self):
-        wake, rest = (self.folder / name for name in ("tabula-wake", "tabula-rest"))
+        wake, rest = (self.folder / name for name in ("tabula-wake-call", "tabula-rest-call"))
         path = self.modem.incoming_call("+15550100100")
         self.wait(lambda e: (e.get("call") or {}).get("state") == "incoming")
         self.assertTrue(wake.exists() and not rest.exists())
@@ -561,16 +665,58 @@ class ModemTests(unittest.TestCase):
         self.ask(do="dial", number="5550100100")
         self.wait(lambda e: e["event"] == "problem" and "locked" in e["message"])
         self.modem.bus.close_sync(None)
-        self.wait(lambda e: e["event"] == "state" and "No cellular modem" in e["call_problem"])
+        state = self.wait(lambda e: e["event"] == "state" and "No cellular modem" in e["call_problem"])
+        self.assertFalse(state["tries_emergencies"])
 
     def test_emergency_numbers_are_tried_without_a_working_sim(self):
         self.modem.signal(MODEM_PATH, courier.PROPERTIES, "PropertiesChanged", GLib.Variant(
             "(sa{sv}as)", (courier.MODEM, {"State": GLib.Variant("i", 2)}, [])))
-        self.wait(lambda e: e["event"] == "state" and "locked" in e["call_problem"])
+        self.wait(lambda e: e["event"] == "state" and "locked" in e["call_problem"] and e["tries_emergencies"])
         self.ask(do="dial", number="112")
         self.wait(lambda e: (e.get("call") or {}).get("number") == "112")
         self.settle()
         self.assertEqual(sum(entry[0] == "Start" for entry in self.modem.log), 1)
+
+    def test_an_emergency_number_switches_the_radio_on(self):
+        # ModemManager does not allow it with a locked SIM card, or may be too slow.
+        for refuse, answer in (False, ["Powered"]), (True, []), (None, []):
+            with self.subTest(refuse=refuse):
+                self.modem.refuse_power = refuse
+                self.modem.set_state(3, PowerState=GLib.Variant("u", 2))
+                self.wait(lambda e: e["event"] == "state" and "radio is off" in e["call_problem"])
+                self.modem.log.clear()
+                self.ask(do="dial", number="5550100100")
+                self.wait(lambda e: e["event"] == "problem" and "radio is off" in e["message"])
+                begun = time.monotonic()
+                for _ in range(2):  # A second tap does not start another call.
+                    self.ask(do="dial", number="911")
+                self.wait(lambda e: e["event"] == "problem" and "Turning the cellular radio on" in e["message"])
+                self.wait(lambda e: e["event"] == "problem" and "just starting" in e["message"])
+                call = self.wait(lambda e: (e.get("call") or {}).get("number") == "911")["call"]
+                self.assertLess(time.monotonic() - begun, 8)
+                self.settle()
+                self.assertEqual([entry[0] for entry in self.modem.log],
+                                 ["SetPowerState", *answer, "CreateCall", "Start"])
+                self.assertEqual(self.modem.log[0][1], 3)
+                self.modem.set_call(call["path"], 7)
+                self.wait(lambda e: e["event"] == "state" and not e["call"])
+
+    def test_with_the_radio_on_an_emergency_number_is_called_at_once(self):
+        self.modem.set_state(7, PowerState=GLib.Variant("u", 3))
+        self.wait(lambda e: e["event"] == "state" and "Looking" in e["call_problem"])
+        self.modem.log.clear()
+        self.ask(do="dial", number="911")
+        self.wait(lambda e: (e.get("call") or {}).get("number") == "911")
+        self.settle()
+        self.assertEqual([entry[0] for entry in self.modem.log], ["CreateCall", "Start"])
+
+    def test_the_next_call_works_after_one_that_could_not_be_made(self):
+        self.modem.refuse_calls = True
+        self.ask(do="dial", number="5550100100")
+        self.wait(lambda e: e["event"] == "problem" and "only emergency calls" in e["message"])
+        self.modem.refuse_calls = False
+        self.ask(do="dial", number="5550100100")
+        self.wait(lambda e: (e.get("call") or {}).get("number") == "5550100100")
 
     def test_a_request_that_breaks_does_not_stop_the_service(self):
         self.ask(do="retry_text", id={"not": "a number"})
@@ -644,9 +790,10 @@ class ModemTests(unittest.TestCase):
 class FakeImap(threading.Thread):
     """One inbox, on a server that can neither move mail nor expunge a single one."""
 
-    def __init__(self, mails):
+    def __init__(self, mails, greeting=b"PREAUTH"):
         super().__init__(daemon=True)
         self.mails, self.trash = {uid: [raw, set()] for uid, raw in mails.items()}, []
+        self.greeting, self.asked, self.sent = greeting, [], []
         self.server = socket.create_server(("127.0.0.1", 0))
         self.start()
 
@@ -663,31 +810,47 @@ class FakeImap(threading.Thread):
         def say(line):
             stream.write(line + b"\r\n")
             stream.flush()
-        say(b"* PREAUTH ready")
+        say(b"* " + self.greeting + b" ready")
         for line in stream:
             tag, command, *rest = line.split()
-            if command == b"UID":
+            self.asked.append(line.partition(b" ")[2].strip())
+            by_uid = command == b"UID"
+            if by_uid:
                 command, *rest = rest
             if command == b"CAPABILITY":
                 say(b"* CAPABILITY IMAP4rev1")
+            elif command == b"AUTHENTICATE":
+                say(b"+ ")
+                self.asked.append(base64.b64decode(stream.readline()))
             elif command in (b"SELECT", b"EXAMINE"):
                 say(b"* %d EXISTS" % len(self.mails))
                 say(b"* OK [UIDVALIDITY 7] ok")
             elif command == b"LIST":
                 say(b'* LIST (\\HasNoChildren \\Trash) "/" "Papierkorb 1"')
+                say(b'* LIST (\\HasNoChildren \\Sent) "/" {9}\r\nMy "Sent"')
             elif command == b"SEARCH":
                 shown = [uid for uid, (_, flags) in self.mails.items()
                          if rest[0] != b"UNDELETED" or b"\\Deleted" not in flags]
                 say(b"* SEARCH " + b" ".join(b"%d" % uid for uid in shown))
             elif command == b"FETCH":
-                for uid in map(int, rest[0].split(b",")):
-                    raw, flags = self.mails[uid]
-                    if b"SIZE" in line:
-                        say(b"* 1 FETCH (UID %d RFC822.SIZE %d)" % (uid, len(raw)))
+                wanted = [tuple(map(int, one.split(b":"))) for one in rest[0].split(b",")]
+                for place, uid in enumerate(sorted(self.mails), 1):
+                    number = uid if by_uid else place
+                    if not any(one[0] <= number <= one[-1] for one in wanted):
                         continue
-                    part = raw.split(b"\n\n")[0] + b"\n\n" if b"HEADER" in line else raw
-                    say(b"* 1 FETCH (UID %d FLAGS (%s) BODY[] {%d}" % (uid, b" ".join(flags), len(part)))
-                    say(part + b")")
+                    raw, flags = self.mails[uid]
+                    about = b"* %d FETCH (UID %d FLAGS (%s)" % (place, uid, b" ".join(flags))
+                    if b"SIZE" in line:
+                        say(about + b" RFC822.SIZE %d)" % len(raw))
+                    elif b"BODY" in line:
+                        part = raw.split(b"\n\n")[0] + b"\n\n" if b"HEADER" in line else raw
+                        say(about + b" BODY[] {%d}\r\n%s)" % (len(part), part))
+                    else:
+                        say(about + b")")
+            elif command == b"APPEND":
+                say(b"+ go")
+                size = int(line.rpartition(b"{")[2].rstrip(b"}\r\n"))
+                self.sent.append((line[line.index(b'"'):line.index(b" (")], stream.read(size + 2)[:size]))
             elif command == b"COPY":
                 self.trash.append((int(rest[0]), b" ".join(rest[1:])))
             elif command == b"STORE":
@@ -695,6 +858,46 @@ class FakeImap(threading.Thread):
             say(tag + b" OK done")
             if command == b"LOGOUT":
                 return
+
+
+class FakeSmtp(threading.Thread):
+    """Takes one email, perhaps slowly, and gives its last answer late or not at all."""
+
+    def __init__(self, answer=b"250 ok", late=0, rate=1e9):
+        super().__init__(daemon=True)
+        self.answer, self.late, self.rate = answer, late, rate
+        self.mails, self.asked = [], []
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        self.start()
+
+    def run(self):
+        connection, _ = self.server.accept()
+        with connection, connection.makefile("rwb") as stream:
+            def say(line):
+                stream.write(line + b"\r\n")
+                stream.flush()
+            say(b"220 ready")
+            for line in stream:
+                self.asked.append(line.strip())
+                command = line[:4].upper()
+                if command == b"DATA":
+                    say(b"354 go")
+                    data = bytearray()
+                    while not data.endswith(b"\r\n.\r\n"):
+                        piece = stream.read1(65536)
+                        if not piece:
+                            return
+                        data += piece
+                        time.sleep(len(piece) / self.rate)
+                    self.mails.append(bytes(data[:-3]))
+                    time.sleep(self.late)
+                    if not self.answer:
+                        return
+                    say(self.answer)
+                else:
+                    say({b"QUIT": b"221 bye", b"AUTH": b"235 in", b"EHLO": b"250-hi\r\n250 AUTH PLAIN"}.get(
+                        command, b"250 ok"))
 
 
 class MailTests(unittest.TestCase):
@@ -713,14 +916,53 @@ class MailTests(unittest.TestCase):
         self.mail = courier.Mail(Listener(), None)
         # Real accounts are only ever used with encryption; see the test of that below.
         self.account = type("Account", (), {
-            "id": "a", "imap": lambda _: courier.imaplib.IMAP4("127.0.0.1", port, timeout=5)})()
+            "id": "a", "imap": lambda _: courier.imaplib.IMAP4("127.0.0.1", port, timeout=5),
+            "address": "me@example.com", "name": "Me", "mail": {"ImapHost": "example.com"}, "smtp": self.smtp})()
         self.mail.account = lambda _: self.account
         self.mail.accounts = lambda: [self.account]
+
+    def smtp(self):
+        port = self.outgoing.server.getsockname()[1]
+        server = courier.smtplib.SMTP("127.0.0.1", port, timeout=courier.NETWORK_SECONDS)
+        server.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        return server
+
+    def send(self, server, reply=(), **request):
+        """What the server got, and what the shell is told."""
+        self.outgoing = server
+        self.addCleanup(server.server.close)
+        self.told.clear()
+        self.mail.do(self.mail.send, {"account": "a", "to": "dana@example.com", "subject": "Hi", "body": "Hello",
+                                      **request}, dict(reply), failed=self.mail.courier.mail_failed)
+        self.work()
+        return (server.mails or [b""])[0], self.told
+
+    def work(self):
+        """Does the jobs that wait, as the thread of the mail would."""
+        jobs = self.mail.jobs
+
+        class Done(BaseException):
+            pass
+
+        def get():
+            if jobs.empty():
+                raise Done
+            return courier.queue.Queue.get(jobs)
+        with patch.object(jobs, "get", get), patch.object(courier, "log"), self.assertRaises(Done):
+            self.mail.run()
+        while GLib.MainContext.default().iteration(False):
+            pass
 
     def heard(self, name):
         while GLib.MainContext.default().iteration(False):
             pass
         return next(values for told, *values in self.told if told == name)
+
+    def headers_asked(self):
+        """Whose headers the server was asked for since the last time."""
+        asked = [line.split()[2] for line in self.server.asked if b"HEADER" in line]
+        self.server.asked.clear()
+        return asked
 
     def test_inbox_is_read_opened_and_marked_as_seen(self):
         validity, headers, uids = self.mail.inbox(self.account)
@@ -738,6 +980,141 @@ class MailTests(unittest.TestCase):
         self.assertEqual(self.heard("mail_deleted"), [1])
         self.assertEqual(self.server.trash, [(4, b'"Papierkorb 1"')])
         self.assertEqual(self.mail.inbox(self.account)[2], [9])
+
+    def test_only_the_newest_mails_are_asked_for_and_each_header_once(self):
+        self.mail.inbox(self.account)
+        self.assertEqual(self.headers_asked(), [b"4,9"])
+        for uid in range(10, 500):
+            self.server.mails[uid] = [b"From: list@example.com\nSubject: %d\n\n" % uid, set()]
+        _, headers, uids = self.mail.inbox(self.account)
+        self.assertEqual((uids, headers[-1]["subject"]), (list(range(450, 500)), "499"))
+        self.assertLess(len(b" ".join(self.server.asked)), 500)
+        self.headers_asked()
+        # Another program marks the newest ones as deleted, and one older email as read.
+        for uid in range(440, 500):
+            self.server.mails[uid][1].add(b"\\Deleted")
+        self.server.mails[439][1].add(b"\\Seen")
+        _, headers, uids = self.mail.inbox(self.account)
+        self.assertEqual(uids, list(range(390, 440)))
+        self.assertEqual([one["uid"] for one in headers if one["seen"]], [439])
+        self.headers_asked()
+        self.server.mails[500] = [b"From: lee@example.com\nSubject: New\n\n", set()]
+        self.assertEqual(self.mail.inbox(self.account)[1][-1]["subject"], "New")
+        self.assertEqual(self.headers_asked(), [b"500"])
+        self.server.mails.clear()
+        self.assertEqual(self.mail.inbox(self.account), ("7", [], []))
+
+    def test_a_mail_with_a_malformed_header_hides_no_other(self):
+        for uid, line in enumerate((b"From: " + b"(" * 1500, b"From:\r\n .NET Weekly <news@example.com>",
+                                    b"Date: " + b"(" * 1500), 10):
+            self.server.mails[uid] = [line + b"\nSubject: s\n\n", set()]
+        _, headers, _ = self.mail.inbox(self.account)
+        self.assertEqual([one["uid"] for one in headers], [4, 9, 10, 11, 12])
+        self.assertEqual(headers[3]["name"], ".NET Weekly")
+
+    def test_a_mail_opens_whatever_its_id(self):
+        for identifier, kept in ((b"<>", ""), (b"<<1@x>>", "<1@x>"), (b"<@x>", "<@x>"), (b"<1@[x>", "<1@[x>"),
+                                 (b"1@x", ""), (b"\xff", ""), (b"<1@x> (added)", "<1@x>")):
+            self.server.mails[9][0] = (
+                b"From: lee@example.com\nReply-To: <a@[x>\nMessage-ID: " + identifier + b"\n\nHello")
+            self.told.clear()
+            self.mail.open({"id": 1, "account": "a", "uid": 9, "address": "x"})
+            _, body, reply, _ = self.heard("mail_opened")
+            self.assertEqual((body, json.loads(reply)), (
+                "Hello", {"to": "lee@example.com", "id": kept, "references": kept}), identifier)
+
+    def test_of_many_attachments_the_first_are_listed(self):
+        self.server.mails[9][0] = b"Content-Type: multipart/mixed; boundary=B\n\n--B\n\nHello\n" + \
+            b"--B\nContent-Type: a/b\n\nx\n" * 150 + b"--B--\n"
+        self.mail.open({"id": 1, "account": "a", "uid": 9, "address": "x"})
+        _, body, _, files = self.heard("mail_opened")
+        self.assertEqual((body, len(files)), ("Hello\n\n[50 more files are not listed]", 100))
+
+    def test_a_file_is_saved_by_its_name_and_size(self):
+        self.server.mails[9][0] = b"Content-Type: multipart/mixed; boundary=B\n\n" + b"".join(
+            b"--B\nContent-Type: a/b; name=%s\n\n%s\n" % one for one in (
+                (b"a.txt", b"1"), (b"b.txt", b"22"), (b"b.txt", b"33"))) + b"--B--\n"
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(courier, "downloads_folder", return_value=Path(folder)):
+            for place, name, size, data in ((0, "a.txt", 1, b"1"), (2, "b.txt", 2, b"33"), (0, "b.txt", 2, b"22")):
+                self.told.clear()
+                self.mail.save_file({"id": 1, "account": "a", "uid": 9},
+                                    {"place": place, "name": name, "size": size})
+                identifier, path = self.heard("file_saved")
+                self.assertEqual((identifier, path.read_bytes()), (1, data))
+            self.assertRaisesRegex(ValueError, "no longer there", self.mail.save_file,
+                                   {"account": "a", "uid": 9}, {"place": 0, "name": "a.txt", "size": 9})
+
+    def test_an_id_from_before_the_server_numbered_its_mails_anew_is_not_used(self):
+        old = {"id": 1, "account": "a", "uid": 4, "address": "x", "validity": "6"}
+        for job in (self.mail.open, self.mail.delete, lambda mail: self.mail.save_file(mail, {})):
+            self.assertRaisesRegex(ValueError, "no longer in the inbox", job, old)
+        self.assertEqual((self.told, self.server.trash, self.server.mails[4][1]), ([], [], set()))
+        self.mail.delete({**old, "validity": "7"})
+        self.assertEqual(len(self.server.trash), 1)
+
+    def test_an_answer_keeps_its_thread_and_a_copy_in_sent(self):
+        ids = [f"<{'A' * 60}{number}@AM9PR08MB6737.eurprd08.prod.outlook.example>" for number in range(30)]
+        self.server.mails[9][0] = f"From: lee@example.com\nMessage-ID: {ids[-1]}\nReferences: {' '.join(ids[:-1])}" \
+            "\n\nHello".encode()
+        self.mail.open({"id": 1, "account": "a", "uid": 9, "address": "x"})
+        reply = json.loads(self.heard("mail_opened")[2])
+        sent, told = self.send(FakeSmtp(), reply, subject="Gr\u00fc\u00dfe " * 40)
+        self.assertEqual(told, [("mail_sent", "")])
+        head = sent.partition(b"\r\n\r\n")[0].decode()
+        self.assertIn(f"\r\nIn-Reply-To: {ids[-1]}\r\n", head)
+        self.assertIn(f"\r\nReferences: " + "\r\n ".join([ids[0], *ids[10:]]) + "\r\n", head)
+        self.assertLess(max(len(line) for line in head.split("\r\n") if "outlook" not in line), 79)
+        self.assertEqual(self.server.sent, [(b'"My \\"Sent\\""', sent)])
+
+    def test_an_id_from_an_older_version_is_cleaned_before_it_is_sent(self):
+        sent, _ = self.send(FakeSmtp(), {"id": "<1@x> (added)", "references": "<0@x>, <1@x> (added)"})
+        self.assertIn(b"\r\nIn-Reply-To: <1@x>\r\nReferences: <0@x>\r\n <1@x>\r\n", sent)
+        sent, _ = self.send(FakeSmtp(), {"id": "<>", "references": "<>"})
+        self.assertNotIn(b"Reply", sent)
+
+    def test_a_large_mail_may_take_longer_than_one_answer(self):
+        with tempfile.NamedTemporaryFile(suffix=".bin") as file, patch.object(courier, "NETWORK_SECONDS", 0.5):
+            file.write(os.urandom(900_000))
+            file.flush()
+            # The server takes 1.2 seconds for all of it, and then thinks about it.
+            sent, told = self.send(FakeSmtp(rate=1e6, late=0.8), files=[file.name])
+        self.assertEqual(told, [("mail_sent", "")])
+        self.assertGreater(len(sent), 1_200_000)
+
+    def test_a_mail_without_a_last_answer_may_have_been_sent(self):
+        sent, told = self.send(FakeSmtp(answer=None))
+        self.assertTrue(sent)
+        self.assertEqual([name for name, *_ in told], ["mail_unconfirmed"])
+        self.assertIn("may have arrived", told[0][1])
+        self.assertEqual(self.server.sent, [])
+
+    def test_a_mail_that_the_server_refuses_was_not_sent(self):
+        _, told = self.send(FakeSmtp(answer=b"554 no"))
+        self.assertEqual([name for name, *_ in told], ["mail_failed"])
+
+    def test_attached_files_arrive_as_they_are(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = {Path(folder, name): b"Subject: Hi\r\n\r\n\xc3\xbc\xff\n"
+                     for name in ("Gr\u00f6\u00dfe.eml", "plain.txt", "all.tar.gz", "none")}
+            for path, data in files.items():
+                path.write_bytes(data)
+            sent, _ = self.send(FakeSmtp(), files=[str(path) for path in files])
+        mail = courier.email.message_from_bytes(sent, policy=courier.READING)
+        self.assertEqual(courier.attachments(mail), [(path.name, data) for path, data in files.items()])
+
+    def test_attachments_are_looked_at_before_they_are_read(self):
+        with tempfile.TemporaryDirectory() as folder:
+            large, pipe = Path(folder, "large"), Path(folder, "pipe")
+            with open(large, "wb") as file:
+                file.truncate(3 << 30)
+            os.mkfifo(pipe)
+            for path, message in ((large, "larger than 20 MB"), (pipe, "no longer there"),
+                                  (Path(folder, "gone.pdf"), "gone.pdf is no longer there")):
+                with patch.object(Path, "read_bytes", side_effect=AssertionError):
+                    _, told = self.send(FakeSmtp(), files=[str(path)])
+                self.assertEqual([name for name, *_ in told], ["mail_failed"])
+                self.assertIn(message, told[0][1])
 
 
 class PlainTests(unittest.TestCase):
@@ -803,12 +1180,62 @@ class PlainTests(unittest.TestCase):
             b"Content-Type: text/html\n\n<html><head><title>x</title><body>Hello", policy=courier.email.policy.default)
         self.assertEqual(courier.mail_text(message), "Hello")
 
-    def test_broken_mail_does_not_raise(self):
+    def test_text_and_files_are_found_wherever_a_mail_has_them(self):
+        def part(kind, *parts, about=""):
+            head = f"Content-Type: {kind}{about}\n"
+            if not kind.startswith("multipart"):
+                return f"{head}\n{''.join(parts)}\n"
+            mark = f"B{len(''.join(parts))}"
+            inside = "".join(f"--{mark}\n{one}\n" for one in parts)
+            return f"{head[:-1]}; boundary={mark}\n\n{inside}--{mark}--\n"
+        plain, html = part("text/plain", "Hello"), part("text/html", "<p>Hello</p>")
+        pdf = part("application/pdf", "%PDF", about="; name=a.pdf")
+        photo = part("image/png", "PNG", about="\nContent-Disposition: inline")
+        for title, mail, text, files in (
+                ("a scanner sends only the file", pdf, "[This email has no text]", ["a.pdf"]),
+                ("Apple Mail", part("multipart/alternative", plain, part("multipart/mixed", html, pdf, html)),
+                 "Hello", ["a.pdf"]),
+                ("signed", part("multipart/signed", part("multipart/mixed", plain, pdf),
+                                part("application/pgp-signature", "x", about="; name=s.asc")),
+                 "Hello", ["a.pdf", "s.asc"]),
+                ("with the footer of a list", part("multipart/mixed", part("multipart/mixed", plain, pdf),
+                                                   part("text/plain", "Footer")), "Hello\n\nFooter", ["a.pdf"]),
+                ("an empty plain text", part("multipart/alternative", part("text/plain", " "), html), "Hello", []),
+                ("pictures of a page", part("multipart/related", html, photo), "Hello", ["attachment.png"]),
+                ("forms that cannot be shown", part("multipart/alternative", plain, part("text/x-amp-html", "x"), html,
+                                                    part("text/calendar", "x")), "Hello", ["attachment.ics"]),
+                ("a text with a name", part("multipart/mixed", plain, part(
+                    "text/plain", "Notes", about="; name=n.txt")), "Hello\n\nNotes", ["n.txt"]),
+                ("an attached page", part("multipart/mixed", plain, part(
+                    "text/html", "x", about="\nContent-Disposition: attachment")), "Hello", ["attachment.html"]),
+                ("no parts at all", "Content-Type: multipart/mixed\n\nHello", "Hello", [])):
+            message = courier.email.message_from_string(mail, policy=courier.READING)
+            self.assertEqual((courier.mail_text(message), [name for name, _ in courier.attachments(message)]),
+                             (text, files), title)
+
+    def test_an_attached_mail_is_kept_as_it_is(self):
+        inner = b"From: \xff <a@[x>\nSubject: " + b"word " * 40 + b"\n\nHello\n"
         message = courier.email.message_from_bytes(
-            b"Content-Type: text/plain; charset=nonsense\n\n\xff\xfe", policy=courier.email.policy.default)
-        self.assertTrue(courier.mail_text(message))
-        header = courier.read_header(b"From: \xff\xff <\nDate: soon\nSubject: =?bad?\n\n", 1, False)
-        self.assertTrue(header["name"] and header["subject"])
+            b"Content-Type: multipart/mixed; boundary=B\n\n--B\n"
+            b"Content-Type: message/rfc822\n\n" + inner + b"\n--B--\n", policy=courier.READING)
+        self.assertEqual(courier.attachments(message), [("attachment.eml", inner)])
+
+    def test_broken_mail_does_not_raise(self):
+        begun = time.monotonic()
+        for raw, text in ((b"Content-Type: text/plain; charset=nonsense\n\n\xff\xfe", "\ufffd\ufffd"),
+                          (b"Content-Type: text/plain; charset=utf-8\0\n\nHello \xff", "Hello \ufffd"),
+                          (b"Content-Type: text/plain; charset=utf-7\n\n+2AA-", "?"),
+                          (b"Content-Type: text/plain; charset=Punycode\n\n" + b"zz9a" * 400_000, "zz9a"),
+                          (b"Content-Type: text/html\n\n<p>Hello<![x[>&#xd800;", "Hello\ufffd")):
+            message = courier.email.message_from_bytes(raw, policy=courier.READING)
+            self.assertEqual(courier.mail_text(message)[:len(text)], text)
+            self.assertEqual(courier.attachments(message), [])
+        for raw in (b"From: \xff\xff <\nDate: soon\nSubject: =?bad?\n\n", b"From: " + b"," * 32000 + b"\n\n",
+                    b"From: a@[ <\nDate: Mon, 99 (\n\n", b"Subject: =?utf-7?q?+2AA-?=\nFrom:  . x@[\n\n"):
+            header = courier.read_header(raw, 1, False)
+            self.assertTrue(header["name"] and header["subject"])
+            json.dumps(header, ensure_ascii=False).encode()
+        self.assertLess(time.monotonic() - begun, 5)
 
     def test_mail_dates_without_a_zone_are_utc(self):
         for zone in ("-0000", "+0000", "GMT"):
@@ -860,6 +1287,206 @@ class PlainTests(unittest.TestCase):
             store.forget_mailboxes([])
             self.assertEqual(store.mails(), [])
             store.db.close()
+
+    def test_an_id_is_not_used_again_and_an_older_store_keeps_everything(self):
+        def mail(uid):
+            return {"uid": uid, "name": "A", "address": "a@b", "subject": "S", "at": uid, "seen": False}
+
+        def everything(db):
+            return {table: [tuple(row) for row in db.execute(f"SELECT * FROM {table}")]
+                    for table in ("calls", "texts", "mails", "mailboxes", "files", "drafts")}
+        with tempfile.TemporaryDirectory() as folder:
+            older = courier.MAILS.replace(" AUTOINCREMENT", "")
+            with patch.object(courier, "MAILS", older), patch.object(courier.Store, "renew_mails"):
+                store = courier.Store(Path(folder))
+            store.update_mailbox("one", "1", [mail(1), mail(2)], [1, 2])
+            store.keep_mail(2, "Body", '{"to": "a@b"}', [("a.pdf", 5)])
+            store.add_text("+15550100100", "Hello", True, 1, "received", False)
+            store.run("INSERT INTO calls(number, incoming, at, answered, seconds, seen) VALUES('1',1,1,1,1,1)")
+            store.run("INSERT INTO drafts VALUES(1, '{}')")
+            before = everything(store.db)
+            self.assertEqual([len(rows) for rows in before.values()], [1, 1, 2, 1, 1, 1])
+            # Without room for a second table the first one stays.
+            pages = store.db.execute("PRAGMA page_count").fetchone()[0]
+            store.db.execute(f"PRAGMA max_page_count = {pages}")
+            with patch.object(courier, "log"):
+                store.renew_mails()
+            self.assertEqual((everything(store.db), store.lasting), (before, True))
+            store.db.close()
+            store = courier.Store(Path(folder))
+            self.assertEqual(everything(store.db), before)
+            # The newest email leaves the inbox, with its files, and another one comes.
+            store.update_mailbox("one", "1", [mail(1), mail(3)], [1, 3])
+            newest, oldest = store.mails()
+            self.assertEqual((newest["at"], oldest["id"]), (3, 1))
+            self.assertGreater(newest["id"], 2)
+            self.assertEqual((store.mail(2), store.files(2)), (None, []))
+            store.db.close()
+
+    def test_the_store_goes_on_in_memory_and_returns(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(courier, "log"):
+            told = []
+            store = courier.Store(Path(folder), told.append)
+            store.add_text("1", "Before", True, 1, "received", False)
+            pages = store.db.execute("PRAGMA page_count").fetchone()[0]
+            store.db.execute(f"PRAGMA max_page_count = {pages}")
+            store.add_text("1", "x" * 9000, True, 2, "received", False)
+            store.add_text("1", "Last", True, 3, "received", False)
+            self.assertEqual((len(store.thread("1")), store.lasting, len(told)), (3, False, 1))
+            with patch.object(courier.shutil, "disk_usage", return_value=Mock(free=2**20)):
+                self.assertFalse(store.save_all())
+            self.assertTrue(store.save_all())
+            self.assertTrue(store.lasting)
+            store.db.close()
+            store = courier.Store(Path(folder), told.append)
+            self.assertEqual([one["body"][:6] for one in store.thread("1")], ["Before", "xxxxxx", "Last"])
+            store.db.close()
+            # A file that could not be opened is not replaced: it holds what the memory does not.
+            with patch.object(courier.Store, "open", side_effect=PermissionError):
+                store = courier.Store(Path(folder), told.append)
+            store.add_text("2", "New", True, 1, "received", False)
+            self.assertFalse(store.save_all())
+            store.db.close()
+            store = courier.Store(Path(folder), told.append)
+            self.assertEqual((len(store.thread("1")), len(told)), (3, 2))
+            store.db.close()
+
+    def test_a_damaged_store_is_kept_and_a_new_one_begins(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(courier, "log"):
+            told, path = [], Path(folder, "courier.db")
+            store = courier.Store(Path(folder), told.append)
+            store.add_text("1", "x" * 9000, True, 1, "received", False)
+            store.db.close()
+            damaged = bytearray(path.read_bytes())
+            damaged[4096:] = os.urandom(len(damaged) - 4096)
+            path.write_bytes(damaged)
+            for lists in (0, 1):
+                store = courier.Store(Path(folder), told.append)
+                self.assertEqual((len(store.threads()), len(told), store.lasting), (lists, 1, True))
+                store.add_text("1", "New", True, 1, "received", False)
+                store.db.close()
+            kept, = Path(folder).glob("courier-damaged-*.db")
+            self.assertEqual(kept.read_bytes(), damaged)
+            self.assertIn(kept.name, told[0])
+            # It breaks while Courier is running.
+            store = courier.Store(Path(folder), told.append)
+            path.write_bytes(damaged)
+            store.db.execute("PRAGMA schema_version")
+            store.add_text("2", "Later", True, 1, "received", False)
+            self.assertFalse(store.lasting)
+            self.assertTrue(store.save_all())
+            store.db.close()
+            store = courier.Store(Path(folder), told.append)
+            self.assertEqual([one["body"] for one in store.threads()], ["Later"])
+            store.db.close()
+
+    def requests(self, mail):
+        """A Courier without buses, and what it tells the shell."""
+        output, folder = io.StringIO(), tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        with patch.dict(os.environ, MOBILE_OS_DATA_DIR=folder.name), patch.object(courier, "log"), \
+                patch.multiple(GLib, idle_add=DEFAULT, timeout_add_seconds=DEFAULT), \
+                patch.object(courier.Gio, "bus_get_sync", side_effect=GLib.Error("no bus")):
+            user = courier.Courier(None, output)
+        self.addCleanup(user.store.db.close)
+        user.mail = user.outbox = mail
+
+        def ask(**request):
+            output.seek(0)
+            output.truncate()
+            with patch.object(courier, "log"):
+                user.handle(request)
+            return [json.loads(line) for line in output.getvalue().splitlines()]
+        return user, ask
+
+    def test_every_mail_to_send_gets_one_answer(self):
+        request = {"do": "send_mail", "account": "a", "to": "b@example.com", "subject": "", "body": ""}
+        user, ask = self.requests(None)
+        self.assertEqual(ask(**request), [
+            {"event": "mail_failed", "message": "Email is unavailable in this session."}])
+        user.outbox, user.mail = Mock(), Mock()
+        for reply in (["no number"], 7):  # The second one has left the inbox.
+            user.outbox.reset_mock()
+            told = ask(**request, reply=reply)
+            self.assertEqual([event["event"] for event in told], ["mail_failed"] if reply == ["no number"] else [])
+        asked, options = user.outbox.do.call_args
+        self.assertEqual((asked[1]["reply"], asked[2], options["failed"]), (7, {}, user.mail_failed))
+        user.mail.do.assert_not_called()  # What it does must not have to wait for this.
+        user.output.seek(0)
+        user.output.truncate()
+        user.mail_unconfirmed("Perhaps")
+        self.assertEqual(json.loads(user.output.getvalue()),
+                         {"event": "mail_failed", "message": "Perhaps", "unsure": True})
+
+    def test_every_mail_to_open_gets_one_answer(self):
+        user, ask = self.requests(None)
+
+        def unopened(identifier, message):
+            return [{"event": "mail_unopened", "id": identifier, "message": message}]
+        self.assertEqual(ask(do="open_mail", id=7), unopened(7, "This email is no longer in the inbox."))
+        user.store.update_mailbox("a", "1", [
+            {"uid": 1, "name": "A", "address": "a@b", "subject": "S", "at": 1, "seen": True}], [1])
+        one = user.store.mails()[0]["id"]
+        self.assertEqual(ask(do="open_mail", id=one), unopened(one, "Email is unavailable in this session."))
+        user.mail = Mock()
+        self.assertEqual(ask(do="open_mail", id=one), [])
+        user.mail.do.call_args.kwargs["failed"]("The mail server cannot be reached.")
+        self.assertEqual([json.loads(user.output.getvalue())], unopened(one, "The mail server cannot be reached."))
+        with patch.object(user.store, "mail", side_effect=KeyError):
+            self.assertEqual(ask(do="open_mail", id=one), unopened(one, "Something went wrong in Courier."))
+        user.store.keep_mail(one, "Hello", '{"to": "a@b"}', [])
+        self.assertEqual([(told["event"], told["body"]) for told in ask(do="open_mail", id=one)], [("mail", "Hello")])
+        # It leaves the inbox while it is fetched.
+        user.store.update_mailbox("a", "1", [], [])
+        with patch.object(user, "emit") as emit:
+            user.mail_opened(one, "Hello", "{}", [])
+        emit.assert_called_once_with(*unopened(one, "This email is no longer in the inbox."))
+
+    def test_what_nobody_can_see_in_courier_is_told_by_a_notification(self):
+        user, ask = self.requests(None)
+        user.session = Mock()
+        self.assertEqual(ask(do="notify", body="2 < 3 & more"), [])
+        told = user.session.call.call_args.args[4].unpack()
+        self.assertEqual((told[0], told[3], told[4]), ("Courier", "Courier", "2 &lt; 3 &amp; more"))
+
+    def test_the_cards_of_a_file_are_told_apart(self):
+        first = "BEGIN:VCARD\r\nFN:Dana\r\nNOTE:one\x85two\r\nEND:VCARD\r"
+        cards = courier.card_texts(f"\ufeffnothing\n{first}\nEND:VCARD\nbegin:vcard \nFN:Lee\nend:vcard\n"
+                                   "BEGIN:VCARD\nFN:cut off\n".encode())
+        self.assertEqual(cards, [first, "begin:vcard \nFN:Lee\nend:vcard"])
+        # Whoever wrote the file must not be able to keep Courier from ringing.
+        start = time.process_time()
+        self.assertEqual(courier.card_texts(b"BEGIN:VCARD" + b"\n" * 1_000_000), [])
+        self.assertLess(time.process_time() - start, 5)
+
+    def test_a_call_is_shown_even_if_the_lists_cannot_be_read(self):
+        user, _ = self.requests(None)
+        user.store.db.execute("DROP TABLE texts")
+        user.output.truncate(0)
+        with patch.object(courier, "log"):
+            user.send_state()
+        self.assertEqual(json.loads(user.output.getvalue().strip("\0"))["threads"], [])
+
+    def test_passwords_may_have_any_letters(self):
+        with patch.object(courier.ssl, "create_default_context"):
+            for password in ("p\u00e4ss", "pass"):
+                account = courier.Account(None, "/a", {"Id": "x"}, {
+                    "EmailAddress": "a@b.example", "ImapHost": "b.example", "ImapUseSsl": True,
+                    "SmtpHost": "b.example", "SmtpUseSsl": True})
+                account.secret = lambda _: ("password", password)
+                inbox, outgoing = FakeImap({}, greeting=b"OK"), FakeSmtp()
+                self.addCleanup(inbox.server.close)
+                self.addCleanup(outgoing.server.close)
+                ports = [one.server.getsockname()[1] for one in (inbox, outgoing)]
+                with patch.object(courier.imaplib, "IMAP4_SSL", lambda *_, **__: courier.imaplib.IMAP4(
+                        "127.0.0.1", ports[0], timeout=5)):
+                    account.imap().logout()
+                with patch.object(courier.smtplib, "SMTP_SSL", lambda *_, **__: courier.smtplib.SMTP(
+                        "127.0.0.1", ports[1], timeout=5)):
+                    account.smtp().quit()
+                wanted = f"\0a@b.example\0{password}".encode()
+                self.assertIn(b"AUTH PLAIN " + base64.b64encode(wanted), outgoing.asked)
+                self.assertIn(wanted if password == "p\u00e4ss" else b'LOGIN a@b.example "pass"', inbox.asked)
 
     def test_unencrypted_accounts_are_refused(self):
         account = courier.Account(None, "/a", {"Id": "x"}, {

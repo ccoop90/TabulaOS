@@ -5,6 +5,8 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use crate::folders::runtime_folder;
 
 pub type Bounds = (i32, i32, u32, u32);
 
@@ -107,7 +109,8 @@ mod host {
     }
 
     impl Onboard {
-        pub fn start(&mut self, profile: &Path) -> Result<(), String> {
+        /// Starts the keyboard unless it runs already.
+        pub fn start(&mut self) -> Result<(), String> {
             if self.child.is_some() {
                 return Ok(());
             }
@@ -115,6 +118,9 @@ mod host {
             if std::env::var_os("DISPLAY").is_none() {
                 return Err("Onboard needs an X11 session".into());
             }
+            // Everything here is written anew at each start. In memory it also fits when the
+            // storage is full; with an empty settings file the keyboard would lie behind the shell.
+            let profile = runtime_folder()?.join("mobile-os-keyboard");
             let source = theme_source();
             let themes = profile.join("data/onboard/themes");
             let layouts = profile.join("data/onboard/layouts");
@@ -173,7 +179,7 @@ mod host {
                         let _ = status.send(message);
                         SignalToUI::set_ui_signal();
                     };
-                    let window = match find_window(&pid) {
+                    let window = match find_window(&pid, &requests) {
                         Ok(window) => window,
                         Err(error) => return report(Status::Failed(error)),
                     };
@@ -229,10 +235,6 @@ mod host {
 
         pub fn ready(&self) -> bool {
             self.ready
-        }
-
-        pub fn running(&self) -> bool {
-            self.child.is_some()
         }
 
         pub fn take_hidden(&mut self) -> bool {
@@ -316,7 +318,11 @@ mod host {
 
     /// Waits for Onboard's keyboard window. xdotool matches names without case,
     /// and the helper windows are named "onboard", so compare exactly here.
-    fn find_window(pid: &str) -> Result<String, String> {
+    /// `requests` is closed when Onboard has ended.
+    pub(super) fn find_window(
+        pid: &str,
+        requests: &Receiver<Option<Bounds>>,
+    ) -> Result<String, String> {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         loop {
             if let Ok(found) = xdotool(&["search", "--pid", pid]) {
@@ -329,7 +335,10 @@ mod host {
             if Instant::now() >= deadline {
                 return Err("Onboard keyboard window did not appear".into());
             }
-            std::thread::sleep(Duration::from_millis(500));
+            let ended = requests.recv_timeout(Duration::from_millis(500));
+            if ended == Err(mpsc::RecvTimeoutError::Disconnected) {
+                return Err("Onboard keyboard has ended".into());
+            }
         }
     }
 
@@ -476,9 +485,6 @@ impl Onboard {
     pub fn poll(&mut self) -> Option<String> {
         None
     }
-    pub fn running(&self) -> bool {
-        false
-    }
     pub fn take_hidden(&mut self) -> bool {
         false
     }
@@ -537,6 +543,14 @@ mod onboard_tests {
             let text = std::fs::read_to_string(dir.join(name)).unwrap();
             assert!(text.contains("name=\"Gboard\""), "{name}");
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn nothing_waits_for_the_window_of_a_keyboard_that_has_ended() {
+        let (placements, requests) = std::sync::mpsc::channel();
+        drop(placements);
+        assert_eq!(host::find_window("0", &requests), Err("Onboard keyboard has ended".into()));
     }
 }
 
@@ -642,7 +656,6 @@ mod tests {
 pub struct NativeInputFocus {
     pub serial: u64,
     pub editable: bool,
-    pub window: u64,
 }
 
 impl NativeInputFocus {
@@ -665,11 +678,7 @@ impl NativeInputFocus {
         if window <= 1 {
             return Err("Invalid native input window".into());
         }
-        Ok(Self {
-            serial,
-            editable,
-            window,
-        })
+        Ok(Self { serial, editable })
     }
 }
 
@@ -680,11 +689,7 @@ mod focus_tests {
     fn focus_ipc_has_only_serial_editability_and_window() {
         assert_eq!(
             NativeInputFocus::parse("4 1 39845924").unwrap(),
-            NativeInputFocus {
-                serial: 4,
-                editable: true,
-                window: 39845924
-            }
+            NativeInputFocus { serial: 4, editable: true }
         );
         assert!(!NativeInputFocus::parse("5 0 39845924").unwrap().editable);
     }

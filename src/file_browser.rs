@@ -55,7 +55,7 @@ fn calendar_row(file: &StoredFile, contents: Option<&str>) -> (String, String) {
     }
     (
         file.name.clone(),
-        format!("{} ? {} bytes", file.kind.label(), file.size),
+        format!("Calendar · {} bytes", file.size),
     )
 }
 
@@ -65,7 +65,6 @@ mod tests {
 
     fn file() -> StoredFile {
         StoredFile {
-            kind: crate::storage::FileKind::Calendar,
             name: "event.ics".into(),
             path: "event.ics".into(),
             size: 42,
@@ -88,7 +87,7 @@ mod tests {
         for contents in [None, Some("invalid calendar")] {
             assert_eq!(
                 calendar_row(&file(), contents),
-                ("event.ics".into(), "Calendar ? 42 bytes".into())
+                ("event.ics".into(), "Calendar · 42 bytes".into())
             );
         }
     }

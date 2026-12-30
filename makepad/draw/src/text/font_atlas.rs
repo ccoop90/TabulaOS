@@ -39,6 +39,10 @@ impl<T> FontAtlas<T> {
         self.needs_reset = true;
     }
 
+    pub fn cancel_reset(&mut self) {
+        self.needs_reset = false;
+    }
+
     pub fn size(&self) -> Size<usize> {
         self.image.size()
     }

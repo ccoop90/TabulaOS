@@ -5,18 +5,15 @@
 
 mod model;
 
-use crate::list::{pointer, Place, Pointer, Row, SlateList, Style};
+use crate::list::{choose_tab, pieces, pointer, shorten, show_note, Place, Pointer, Row, SlateList, Style};
 use crate::service::Service;
 use makepad_widgets::makepad_draw::text::selection::Cursor;
 use makepad_widgets::*;
-use model::{number_key, person, Person, State, Text, Thread};
+use model::{is_dialable, number_key, person, NewTexts, Person, State, Text, Thread};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-const TAB_CHOSEN: Vec4 = vec4(236.0 / 255.0, 234.0 / 255.0, 228.0 / 255.0, 1.0);
-const TAB_OTHER: Vec4 = vec4(163.0 / 255.0, 168.0 / 255.0, 179.0 / 255.0, 1.0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -69,6 +66,19 @@ enum Item {
     Nothing,
 }
 
+/// What the service does for the user, who has to wait for it before asking for more of the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Task {
+    /// Saving, deleting or adding contacts.
+    Contacts,
+    /// Deleting an email, or getting a file from it.
+    Mailbox,
+    /// Taking a text. It is sent after that, while another can be written.
+    Text,
+    /// Sending an email. Only `mail_sent` or `mail_failed` ends this.
+    Mail,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Draft {
     to: String,
@@ -96,6 +106,8 @@ pub enum Wish {
     OpenFile { path: PathBuf, kind: String },
 }
 
+const CALL_FIRST: &str = "End the call first, and then try again.";
+
 /// How long the first tap on a delete button counts.
 const SURE_FOR: Duration = Duration::from_secs(4);
 
@@ -106,17 +118,20 @@ pub struct Courier {
     tab: Tab,
     page: Page,
     items: Vec<Item>,
+    /// What the list shows, up to which text.
+    listed: (Page, Tab, Option<u64>),
     texts: Vec<Text>,
     dialed: String,
     /// Unfinished texts, by conversation.
     unsent: HashMap<String, String>,
-    /// A new text that was left before it was sent: to whom, and what.
-    unsent_new: (String, String),
+    unsent_new: NewTexts,
     /// `None` until the address book has answered.
     people: Option<Vec<Person>>,
     people_problem: String,
     /// The open email, once it has arrived.
     mail_body: Option<(u64, String, String)>,
+    /// An email that could not be opened, and why.
+    unopened: Option<(u64, String)>,
     files: Vec<(String, u64)>,
     /// Files to go with the email being written.
     attached: Vec<PathBuf>,
@@ -134,10 +149,15 @@ pub struct Courier {
     reply: Option<u64>,
     /// What Courier filled in. A draft that still looks like this can be replaced.
     filled: Draft,
-    account: usize,
-    sending: bool,
+    /// The account it goes out from, or nothing for the first one.
+    account: String,
+    waiting: Vec<Task>,
     keypad: bool,
     notice: String,
+    /// The notice came while something else was on screen.
+    unseen: bool,
+    /// What Home says about an email that did not get out meanwhile.
+    mail_news: &'static str,
     wishes: Vec<Wish>,
     shown_call: Option<String>,
     /// The page to return to after the call.
@@ -150,14 +170,6 @@ fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |time| time.as_secs_f64())
-}
-
-fn length(seconds: u64) -> String {
-    if seconds >= 3600 {
-        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
-    } else {
-        format!("{}:{:02}", seconds / 60, seconds % 60)
-    }
 }
 
 fn count(number: u64, one: &str, many: &str) -> Option<String> {
@@ -177,6 +189,22 @@ fn status(text: &Text) -> String {
         _ => "",
     };
     format!("{}{state}", text.when)
+}
+
+/// One bubble, or several for a very long text, of which the last one tells when it came.
+fn text_rows(text: &Text) -> Vec<(f64, Row, Item)> {
+    let style = if text.incoming { Style::Received } else { Style::Sent };
+    let item = match text.status.as_str() {
+        "failed" | "unknown" => Item::Retry(text.id),
+        _ => Item::Nothing,
+    };
+    let body = pieces(&text.body);
+    let last = body.len() - 1;
+    let row = |(place, piece): (usize, &str)| {
+        let detail = if place == last { status(text) } else { "…".to_string() };
+        (0.0, Row { title: piece.to_string(), detail, side: String::new(), style }, item.clone())
+    };
+    body.into_iter().enumerate().map(row).collect()
 }
 
 fn file_size(bytes: u64) -> String {
@@ -201,7 +229,8 @@ fn folder_rows(folder: &Path, purpose: Purpose) -> Result<Vec<(f64, Row, Item)>,
         .map_err(|error| format!("Cannot open {}: {error}", folder.display()))?;
     let mut found: Vec<_> = entries
         .flatten()
-        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        // The service cannot be told a name that is no text.
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| !name.starts_with('.')))
         .filter_map(|entry| Some((entry.path(), std::fs::metadata(entry.path()).ok()?)))
         .filter(|(path, about)| {
             let card = path.extension().is_some_and(|end| end.eq_ignore_ascii_case("vcf"));
@@ -231,8 +260,9 @@ fn reply_subject(subject: &str) -> String {
     }
 }
 
+/// The email under an answer to it. The input lays all of it out for every letter that is typed.
 fn quoted(name: &str, body: &str) -> String {
-    let lines: Vec<_> = body.lines().take(200).map(|line| format!("> {line}")).collect();
+    let lines: Vec<_> = shorten(body, 4000).lines().map(|line| format!("> {line}")).collect();
     format!("\n\n{name} wrote:\n{}", lines.join("\n"))
 }
 
@@ -291,23 +321,19 @@ impl Courier {
             Page::Thread { key, .. } => {
                 texts.insert(key.clone(), text);
             }
-            Page::NewText => new = (ui.text_input(cx, ids!(courier_number)).text(), text),
+            Page::NewText => new.keep(ui.text_input(cx, ids!(courier_number)).text(), text),
             _ => {}
         }
-        let new = if new.1.trim().is_empty() {
-            Value::Null
-        } else {
-            json!({"to": new.0, "body": new.1})
-        };
+        let (new, older) = new.split();
         texts.retain(|_, text| !text.trim().is_empty());
         let draft = self.draft(cx, ui);
         let mail = if draft == self.filled {
             Value::Null
         } else {
             json!({"to": draft.to, "subject": draft.subject, "body": draft.body,
-                   "files": draft.files, "reply": self.reply})
+                   "files": draft.files, "reply": self.reply, "account": self.account})
         };
-        let drafts = json!({"texts": texts, "new": new, "mail": mail});
+        let drafts = json!({"texts": texts, "new": new, "older": older, "mail": mail});
         if drafts != self.kept && self.service.ask(json!({"do": "keep_drafts", "drafts": drafts})).is_ok() {
             self.kept = drafts;
         }
@@ -332,12 +358,11 @@ impl Courier {
                     .unwrap_or_default(),
             };
             self.fill(cx, ui, draft, mail["reply"].as_u64());
+            self.account = model::text(mail, "account");
             // It is the user's writing, not something to replace.
             self.filled = Draft::default();
         }
-        if drafts["new"].is_object() {
-            self.unsent_new = (model::text(&drafts["new"], "to"), model::text(&drafts["new"], "body"));
-        }
+        self.unsent_new = NewTexts::read(drafts);
     }
 
     /// The page that is open, or that a call has covered for now.
@@ -345,15 +370,51 @@ impl Courier {
         if self.page == Page::Call { &self.before_call } else { &self.page }
     }
 
-    fn ask(&mut self, request: Value) {
-        if let Err(error) = self.service.ask(request) {
-            self.sending = false;
-            self.notice = error;
+    /// Returns false, and says why, if the service cannot be asked.
+    fn ask(&mut self, request: Value) -> bool {
+        match self.service.ask(request) {
+            Ok(()) => true,
+            Err(error) => {
+                self.notice = error;
+                false
+            }
         }
+    }
+
+    /// Asks for something that the user has to wait for.
+    fn start(&mut self, task: Task, request: Value) -> bool {
+        self.notice.clear();
+        let asked = self.ask(request);
+        if asked {
+            self.waiting.push(task);
+        }
+        asked
+    }
+
+    fn end(&mut self, task: Task) {
+        self.waiting.retain(|one| *one != task);
+    }
+
+    fn waits(&self, task: Task) -> bool {
+        self.waiting.contains(&task)
     }
 
     pub fn say(&mut self, notice: String) {
         self.notice = notice;
+    }
+
+    /// Makes room for the next notice, unless nobody can have seen this one.
+    fn clear_notice(&mut self) {
+        if !self.unseen {
+            self.notice.clear();
+        }
+    }
+
+    /// Something went wrong or was done while Courier was not on screen.
+    fn announce(&mut self) {
+        self.unseen = true;
+        // Without the service, it is only said when Courier is opened again.
+        let _ = self.service.ask(json!({"do": "notify", "body": self.notice}));
     }
 
     pub fn take_wishes(&mut self) -> Vec<Wish> {
@@ -363,55 +424,108 @@ impl Courier {
     /// Follows the service. Returns true if Home's slates have to change too.
     pub fn poll(&mut self, cx: &mut Cx, ui: &WidgetRef, open: bool) -> bool {
         let (events, stopped) = self.service.events();
-        if stopped {
-            log!("mobile-os-shell: Courier's service stopped");
-            self.sending = false;
-            self.state.call = None;
-            self.follow_call();
-            let problem = "Courier is starting again.".to_string();
-            self.state.call_problem = problem.clone();
-            self.state.text_problem = problem;
-        }
         if events.is_empty() && !stopped {
             return false;
         }
-        let mut place = Place::Keep;
         for event in &events {
-            if self.follow(cx, ui, event) {
-                place = Place::End;
+            let notice = self.notice.clone();
+            self.follow(cx, ui, event, open);
+            if !open && !self.notice.is_empty() && self.notice != notice {
+                self.announce();
             }
+        }
+        if stopped {
+            log!("mobile-os-shell: Courier's service stopped");
+            self.service_stopped(open);
         }
         if open {
             self.see_thread();
-            self.show(cx, ui, place);
+            self.show(cx, ui, Place::Keep);
         }
         true
     }
 
-    /// A text that arrives in the open conversation has been read.
+    fn service_stopped(&mut self, open: bool) {
+        self.unseen |= !open && !self.waiting.is_empty();
+        if self.waits(Task::Mail) {
+            let message = "Courier had to start again while it was sending your email. \
+                           It may have arrived, so ask before you send it again.";
+            self.mail_failed(message.to_string(), true, open);
+        } else if !self.waiting.is_empty() {
+            self.notice = "Courier had to start again. Please try once more.".to_string();
+        }
+        self.waiting.clear();
+        if let Page::Mail(id) = *self.page_beneath() {
+            // If it was being opened, it will not come any more.
+            self.unopened = Some((id, "Courier had to start again.".to_string()));
+        }
+        self.state.call = None;
+        self.follow_call();
+        let problem = "Courier is starting again.".to_string();
+        self.state.call_problem = problem.clone();
+        self.state.tries_emergencies = false;
+        self.state.text_problem = problem;
+    }
+
+    /// `unsure` if the email may have arrived after all.
+    fn mail_failed(&mut self, message: String, unsure: bool, open: bool) {
+        self.end(Task::Mail);
+        self.notice = if unsure { message } else { format!("The email was not sent. {message}") };
+        if !open {
+            self.mail_news = if unsure { "Email not confirmed" } else { "Email not sent" };
+        }
+    }
+
+    /// The service has saved a text, so it need not be where it was written any more.
+    fn text_taken(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Value) {
+        self.end(Task::Text);
+        let [key, number, name, body] =
+            ["key", "number", "name", "body"].map(|field| model::text(event, field));
+        let input = ui.text_input(cx, ids!(courier_text));
+        let here = match self.page_beneath() {
+            Page::Thread { key: open, .. } => *open == key,
+            page => *page == Page::NewText,
+        };
+        if here && input.text() == body {
+            input.set_text(cx, "");
+            if *self.page_beneath() == Page::NewText {
+                // Its conversation takes over.
+                self.texts.clear();
+                self.turn_to(Page::Thread { key, number, name });
+            }
+        } else {
+            // The page was left in the same moment.
+            self.unsent.retain(|open, text| *open != key || *text != body);
+            self.unsent_new.forget(&number, &body);
+        }
+    }
+
+    /// A text that arrives in the open conversation has been read, and one that failed there seen.
     fn see_thread(&mut self) {
         if let Page::Thread { key, number, .. } = &self.page {
-            if self.state.threads.iter().any(|thread| thread.key == *key && thread.unread > 0) {
+            let news = |thread: &Thread| thread.key == *key && thread.unread + thread.unsent > 0;
+            if self.state.threads.iter().any(news) {
                 let request = json!({"do": "read_thread", "number": number});
                 self.ask(request);
             }
         }
     }
 
-    /// Returns true if a conversation on screen has grown.
-    fn follow(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Value) -> bool {
+    /// `open` if Courier is on screen.
+    fn follow(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Value, open: bool) {
         match event["event"].as_str().unwrap_or_default() {
             "drafts" if !self.restored => self.restore_drafts(cx, ui, &event["drafts"]),
             "found" if event["words"] == self.words.as_str() => {
                 self.found = model::read_threads(event);
             }
             "file" => {
-                self.sending = false;
+                self.end(Task::Mailbox);
                 let (name, kind) = (model::text(event, "name"), model::text(event, "kind"));
                 self.notice = format!("{name} was saved in Downloads.");
                 if kind.is_empty() {
                     self.notice.push_str(" No app here opens this kind of file.");
-                } else if matches!(self.page, Page::Mail(_)) {
+                } else if open && matches!(self.page, Page::Mail(id) if event["mail"] == id) {
+                    // Whoever has gone on to something else must not be taken away from it.
                     let path = PathBuf::from(model::text(event, "path"));
                     self.wishes.push(Wish::OpenFile { path, kind });
                 }
@@ -419,25 +533,25 @@ impl Courier {
             "people" => {
                 let people = model::read_people(event);
                 self.people_problem = model::text(event, "problem");
-                if matches!(&self.page, Page::Person(id) if !people.iter().any(|one| one.id == *id)) {
-                    self.page = Page::Lists;
+                if matches!(self.page_beneath(), Page::Person(id) if !people.iter().any(|one| one.id == *id)) {
+                    self.turn_to(Page::Lists);
                 }
                 self.people = Some(people);
             }
             "person_saved" => {
-                self.sending = false;
+                self.end(Task::Contacts);
                 if matches!(self.page_beneath(), Page::Edit(_)) {
                     self.clear_person(cx, ui);
                     self.turn_to(Page::Person(model::text(event, "id")));
                 }
             }
-            "person_deleted" => self.sending = false,
+            "person_deleted" => self.end(Task::Contacts),
             "person_failed" => {
-                self.sending = false;
+                self.end(Task::Contacts);
                 self.notice = model::text(event, "message");
             }
             "people_added" => {
-                self.sending = false;
+                self.end(Task::Contacts);
                 self.notice = model::text(event, "note");
             }
             "state" => {
@@ -445,59 +559,45 @@ impl Courier {
                 self.state = State::read(event);
                 self.follow_call();
             }
+            "text_taken" => self.text_taken(cx, ui, event),
             "thread" => {
-                let number = model::text(event, "number");
-                // Someone else's text can arrive at the same moment.
-                let new_text = matches!(self.page_beneath(), Page::NewText)
-                    && self.sending
-                    && number_key(&ui.text_input(cx, ids!(courier_number)).text()) == number_key(&number);
-                if new_text {
-                    // The new text is on its way, so its conversation takes over.
-                    self.sending = false;
-                    ui.text_input(cx, ids!(courier_text)).set_text(cx, "");
-                    self.turn_to(Page::Thread {
-                        key: model::text(event, "key"),
-                        number,
-                        name: model::text(event, "name"),
-                    });
-                }
-                if let Page::Thread { key, .. } = self.page_beneath() {
-                    if *key == model::text(event, "key") {
-                        let texts = model::read_texts(event);
-                        let grown = texts.len() != self.texts.len() || new_text;
-                        self.texts = texts;
-                        return grown;
-                    }
+                if matches!(self.page_beneath(), Page::Thread { key, .. } if event["key"] == key.as_str()) {
+                    self.texts = model::read_texts(event);
                 }
             }
             "mail" => {
-                self.mail_body = Some((
-                    event["id"].as_u64().unwrap_or(0),
-                    model::text(event, "body"),
-                    model::text(event, "reply_to"),
-                ));
-                self.files = model::read_files(event);
+                let id = event["id"].as_u64().unwrap_or(0);
+                // The user may have gone on to another one while this was on its way.
+                if *self.page_beneath() == Page::Mail(id) {
+                    self.mail_body =
+                        Some((id, model::text(event, "body"), model::text(event, "reply_to")));
+                    self.files = model::read_files(event);
+                }
+            }
+            "mail_unopened" => {
+                self.unopened = Some((event["id"].as_u64().unwrap_or(0), model::text(event, "message")));
             }
             "mail_deleted" => {
-                if self.page == Page::Mail(event["id"].as_u64().unwrap_or(0)) {
-                    self.page = Page::Lists;
+                self.end(Task::Mailbox);
+                if *self.page_beneath() == Page::Mail(event["id"].as_u64().unwrap_or(0)) {
+                    self.turn_to(Page::Lists);
                 }
-                self.sending = false;
             }
             "mail_sent" => {
-                self.sending = false;
+                self.end(Task::Mail);
                 self.fill(cx, ui, Draft::default(), None);
                 self.notice = model::text(event, "note");
-                if self.page == Page::Write {
-                    self.page = Page::Lists;
+                self.mail_news = "";
+                if *self.page_beneath() == Page::Write {
+                    self.turn_to(Page::Lists);
                 }
             }
             "mail_failed" => {
-                self.sending = false;
-                self.notice = format!("The email was not sent. {}", model::text(event, "message"));
+                self.mail_failed(model::text(event, "message"), event["unsure"] == true, open);
             }
             "problem" => {
-                self.sending = false;
+                // An email that is on its way must not be sent again.
+                self.waiting.retain(|task| *task == Task::Mail);
                 self.notice = model::text(event, "message");
             }
             "open" => {
@@ -506,7 +606,6 @@ impl Courier {
             }
             _ => {}
         }
-        false
     }
 
     /// Opens a page, or has it wait beneath a call.
@@ -538,9 +637,12 @@ impl Courier {
                 self.before_call = std::mem::replace(&mut self.page, Page::Call);
             }
             self.keypad = false;
-            self.notice.clear();
+            self.clear_notice();
             self.wishes.push(Wish::Show);
         } else if self.page == Page::Call {
+            if self.notice == CALL_FIRST {
+                self.notice.clear();
+            }
             // Back to what the call interrupted, such as a half-written text.
             self.page = std::mem::take(&mut self.before_call);
             if matches!(self.page, Page::Lists | Page::Dial) {
@@ -551,14 +653,23 @@ impl Courier {
         self.shown_call = path;
     }
 
+    /// Says why the page on screen has to stay, if it has to.
+    fn is_busy(&mut self) -> bool {
+        match self.page {
+            Page::Call => self.notice = CALL_FIRST.to_string(),
+            Page::Edit(_) => self.notice = "Save this contact or go back first, and then try again.".to_string(),
+            _ => return false,
+        }
+        true
+    }
+
     fn open_link(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Value) {
-        if self.page == Page::Call {
-            self.notice = "End the call before opening this link.".to_string();
+        if self.is_busy() {
             return;
         }
         let to = model::text(event, "to");
         self.keep_unsent(cx, ui);
-        self.notice.clear();
+        self.clear_notice();
         match event["kind"].as_str().unwrap_or_default() {
             "calls" => {
                 self.dialed = to;
@@ -586,6 +697,8 @@ impl Courier {
         let news: Vec<_> = [
             self.state.call.as_ref().map(|_| "Call in progress".to_string()),
             count(self.state.missed() as u64, "missed call", "missed calls"),
+            count(self.state.unsent_texts(), "text not sent", "texts not sent"),
+            (!self.mail_news.is_empty()).then(|| self.mail_news.to_string()),
             count(self.state.unread_texts(), "new text", "new texts"),
             count(self.state.unread_mails() as u64, "new email", "new emails"),
         ]
@@ -615,11 +728,13 @@ impl Courier {
             }
             self.sure = None;
             self.stop_search(cx, ui);
-            self.notice.clear();
+            self.clear_notice();
             self.ask(json!({"do": "refresh"}));
             self.see_calls();
         }
-        self.show(cx, ui, Place::Top);
+        self.unseen = false;
+        self.mail_news = "";
+        self.show(cx, ui, if tab.is_some() { Place::Top } else { Place::Keep });
     }
 
     /// Returns false if Home is next.
@@ -664,16 +779,18 @@ impl Courier {
             input.set_text(cx, "");
         } else if self.page == Page::NewText {
             let input = ui.text_input(cx, ids!(courier_text));
-            self.unsent_new = (ui.text_input(cx, ids!(courier_number)).text(), input.text());
+            self.unsent_new.keep(ui.text_input(cx, ids!(courier_number)).text(), input.text());
             input.set_text(cx, "");
         }
     }
 
     // Texts and email
 
+    /// Without words, it goes on with those that were left unsent for this number.
     fn new_text(&mut self, cx: &mut Cx, ui: &WidgetRef, to: &str, body: &str) {
+        let left = if body.is_empty() { self.unsent_new.take_for(to) } else { None };
         ui.text_input(cx, ids!(courier_number)).set_text(cx, to);
-        ui.text_input(cx, ids!(courier_text)).set_text(cx, body);
+        ui.text_input(cx, ids!(courier_text)).set_text(cx, left.as_deref().unwrap_or(body));
         self.page = Page::NewText;
     }
 
@@ -733,9 +850,7 @@ impl Courier {
         let Page::Edit(id) = self.page.clone() else { return };
         let [name, phone, other_phone, email, other_email, note] =
             PERSON_FIELDS.map(|field| ui.text_input(cx, field).text());
-        self.sending = true;
-        self.notice.clear();
-        self.ask(json!({
+        self.start(Task::Contacts, json!({
             "do": "save_person", "id": id, "name": name, "phones": [phone, other_phone],
             "emails": [email, other_email], "note": note,
         }));
@@ -757,12 +872,13 @@ impl Courier {
         self.attached = draft.files.clone();
         self.filled = draft;
         self.reply = reply;
+        self.account.clear();
     }
 
     /// Opens the email page. What the user has written there before is not thrown away.
     fn write(&mut self, cx: &mut Cx, ui: &WidgetRef, draft: Draft, reply: Option<u64>) {
         self.page = Page::Write;
-        if self.sending || self.draft(cx, ui) != self.filled {
+        if self.waits(Task::Mail) || self.draft(cx, ui) != self.filled {
             if draft != Draft::default() {
                 self.notice = "You have an unsent email. Send or discard it first.".to_string();
             }
@@ -771,39 +887,60 @@ impl Courier {
         self.fill(cx, ui, draft, reply);
     }
 
+    /// Adds a file to the email being written, or starts one with it.
+    pub fn attach(&mut self, cx: &mut Cx, ui: &WidgetRef, file: PathBuf) {
+        if self.is_busy() {
+            return;
+        }
+        self.page = Page::Write;
+        if self.waits(Task::Mail) {
+            self.notice = "Wait until the last email has been sent, then attach the file.".to_string();
+        } else if file.to_str().is_none() {
+            self.notice = "Give this file another name first. The one it has cannot be sent.".to_string();
+        } else {
+            self.notice.clear();
+            if self.draft(cx, ui) == self.filled {
+                // It must not go into an untouched answer to someone else.
+                self.fill(cx, ui, Draft::default(), None);
+            } else {
+                self.notice = "It was added to the email that you had begun.".to_string();
+            }
+            if !self.attached.contains(&file) {
+                self.attached.push(file);
+            }
+        }
+        self.show(cx, ui, Place::Keep);
+    }
+
+    /// The account that the email being written goes out from.
+    fn from(&self) -> Option<&(String, String)> {
+        let accounts = self.state.accounts.as_deref()?;
+        accounts.iter().find(|(id, _)| *id == self.account).or(accounts.first())
+    }
+
     fn send_mail(&mut self, cx: &mut Cx, ui: &WidgetRef) {
-        let accounts = self.state.accounts.clone().unwrap_or_default();
-        let Some((account, _)) = accounts.get(self.account).or(accounts.first()) else {
+        let Some((account, _)) = self.from() else {
             self.notice = "Add an email account first.".to_string();
             return;
         };
         let draft = self.draft(cx, ui);
-        self.sending = true;
-        self.notice.clear();
-        self.ask(json!({
+        let request = json!({
             "do": "send_mail", "account": account, "to": draft.to, "subject": draft.subject,
             "body": draft.body, "reply": self.reply, "files": draft.files,
-        }));
+        });
+        self.start(Task::Mail, request);
     }
 
     fn send_text(&mut self, cx: &mut Cx, ui: &WidgetRef) {
-        let input = ui.text_input(cx, ids!(courier_text));
-        let body = input.text();
+        // It stays in its field until the service has saved it.
+        let body = ui.text_input(cx, ids!(courier_text)).text();
         let number = match &self.page {
             Page::Thread { number, .. } => number.clone(),
             _ => ui.text_input(cx, ids!(courier_number)).text(),
         };
-        if body.trim().is_empty() {
-            return;
+        if !body.trim().is_empty() {
+            self.start(Task::Text, json!({"do": "text", "number": number, "body": body}));
         }
-        self.notice.clear();
-        if matches!(self.page, Page::Thread { .. }) {
-            // It appears in the conversation at once, and says there if it fails.
-            input.set_text(cx, "");
-        } else {
-            self.sending = true;
-        }
-        self.ask(json!({"do": "text", "number": number, "body": body}));
     }
 
     // Input
@@ -820,12 +957,12 @@ impl Courier {
         if clicked(cx, ids!(courier_unlock)) {
             self.ask(json!({"do": "unlock"}));
         }
-        if clicked(cx, ids!(courier_attach)) && !self.sending {
+        if clicked(cx, ids!(courier_attach)) && !self.waits(Task::Mail) {
             self.notice.clear();
             self.page = Page::Pick(home(), Purpose::Attach);
             place = Some(Place::Top);
         }
-        if clicked(cx, ids!(courier_add_people)) && !self.sending {
+        if clicked(cx, ids!(courier_add_people)) && !self.waits(Task::Contacts) {
             self.notice.clear();
             let downloads = home().join("Downloads");
             let folder = if downloads.is_dir() { downloads } else { home() };
@@ -856,10 +993,10 @@ impl Courier {
                 place = Some(Place::Top);
             }
         }
-        if clicked(cx, ids!(courier_cancel_person)) && !self.sending {
+        if clicked(cx, ids!(courier_cancel_person)) && !self.waits(Task::Contacts) {
             self.back(cx, ui);
         }
-        if clicked(cx, ids!(courier_save_person)) && !self.sending {
+        if clicked(cx, ids!(courier_save_person)) && !self.waits(Task::Contacts) {
             self.save_person(cx, ui);
             place = Some(Place::Keep);
         }
@@ -872,14 +1009,14 @@ impl Courier {
             }
             place = Some(Place::Keep);
         }
-        if clicked(cx, ids!(courier_delete_thread)) && !self.sending {
+        if clicked(cx, ids!(courier_delete_thread)) {
             if let Page::Person(id) = &self.page {
-                if self.is_sure() {
+                if self.waits(Task::Contacts) {
+                    // One after the other.
+                } else if self.is_sure() {
                     let request = json!({"do": "delete_person", "id": id});
                     self.sure = None;
-                    self.sending = true;
-                    self.notice.clear();
-                    self.ask(request);
+                    self.start(Task::Contacts, request);
                 } else {
                     self.sure = Some((self.page.clone(), Instant::now()));
                 }
@@ -925,7 +1062,7 @@ impl Courier {
         }
         if clicked(cx, ids!(courier_new_text)) {
             self.notice.clear();
-            let (to, body) = std::mem::take(&mut self.unsent_new);
+            let (to, body) = self.unsent_new.take().unwrap_or_default();
             self.new_text(cx, ui, &to, &body);
             place = Some(Place::Top);
         }
@@ -990,7 +1127,7 @@ impl Courier {
                 place = Some(Place::Keep);
             }
         }
-        if clicked(cx, ids!(courier_send_text)) && !self.sending {
+        if clicked(cx, ids!(courier_send_text)) && !self.waits(Task::Text) {
             self.send_text(cx, ui);
             place = Some(Place::Keep);
         }
@@ -1012,35 +1149,37 @@ impl Courier {
                         body: quoted(&mail.name, &body),
                         files: Vec::new(),
                     };
-                    let accounts = self.state.accounts.as_deref().unwrap_or_default();
-                    self.account = accounts.iter().position(|(one, _)| *one == account).unwrap_or(0);
                     self.notice.clear();
                     self.write(cx, ui, draft, Some(id));
-                    self.focus_body = self.notice.is_empty();
+                    if self.notice.is_empty() {
+                        self.account = account;
+                        self.focus_body = true;
+                    }
                     place = Some(Place::Top);
                 }
             }
         }
-        if clicked(cx, ids!(courier_delete)) && !self.sending {
+        if clicked(cx, ids!(courier_delete)) && !self.waits(Task::Mailbox) {
             if let Page::Mail(id) = self.page {
-                self.sending = true;
-                self.notice.clear();
-                self.ask(json!({"do": "delete_mail", "id": id}));
+                self.start(Task::Mailbox, json!({"do": "delete_mail", "id": id}));
                 place = Some(Place::Keep);
             }
         }
         if clicked(cx, ids!(courier_from)) {
-            let accounts = self.state.accounts.as_ref().map_or(0, Vec::len);
-            self.account = (self.account + 1) % accounts.max(1);
+            let accounts = self.state.accounts.as_deref().unwrap_or_default();
+            let current = accounts.iter().position(|account| Some(account) == self.from()).unwrap_or(0);
+            if let Some((next, _)) = accounts.get(current + 1).or(accounts.first()) {
+                self.account = next.clone();
+            }
             place = Some(Place::Keep);
         }
-        if clicked(cx, ids!(courier_discard)) && !self.sending {
+        if clicked(cx, ids!(courier_discard)) && !self.waits(Task::Mail) {
             self.fill(cx, ui, Draft::default(), None);
             self.notice.clear();
             self.page = Page::Lists;
             place = Some(Place::Top);
         }
-        if clicked(cx, ids!(courier_send_mail)) && !self.sending {
+        if clicked(cx, ids!(courier_send_mail)) && !self.waits(Task::Mail) {
             self.send_mail(cx, ui);
             place = Some(Place::Keep);
         }
@@ -1063,15 +1202,15 @@ impl Courier {
             .widget(cx, ids!(courier_files))
             .borrow_mut::<SlateList>()
             .and_then(|mut list| list.take_tap());
-        if let Some(place) = file.filter(|_| !self.sending) {
+        if let Some(place) = file {
             match self.page {
-                Page::Write if place < self.attached.len() => {
+                Page::Write if place < self.attached.len() && !self.waits(Task::Mail) => {
                     self.attached.remove(place);
                 }
-                Page::Mail(id) if place < self.files.len() => {
-                    self.sending = true;
-                    self.notice = "Getting the attachment…".to_string();
-                    self.ask(json!({"do": "open_file", "id": id, "place": place}));
+                Page::Mail(id) if place < self.files.len() && !self.waits(Task::Mailbox) => {
+                    if self.start(Task::Mailbox, json!({"do": "open_file", "id": id, "place": place})) {
+                        self.notice = "Getting the attachment…".to_string();
+                    }
                 }
                 _ => {}
             }
@@ -1082,10 +1221,10 @@ impl Courier {
             .widget(cx, ids!(courier_list))
             .borrow_mut::<SlateList>()
             .and_then(|mut list| list.take_tap());
-        let Some(item) = tapped.and_then(|index| self.items.get(index).cloned()) else {
-            return;
-        };
-        self.notice.clear();
+        let item = tapped.and_then(|index| self.items.get(index).cloned()).unwrap_or(Item::Nothing);
+        if item != Item::Nothing {
+            self.notice.clear();
+        }
         match item {
             // Only the dial page calls, so that a stray tap cannot.
             Item::Call(number) => {
@@ -1095,9 +1234,12 @@ impl Courier {
             Item::Thread { key, number, name } => self.open_thread(cx, ui, key, number, name),
             Item::Mail(id) => {
                 self.mail_body = None;
+                self.unopened = None;
                 self.files.clear();
                 self.page = Page::Mail(id);
-                self.ask(json!({"do": "open_mail", "id": id}));
+                if !self.ask(json!({"do": "open_mail", "id": id})) {
+                    self.unopened = Some((id, std::mem::take(&mut self.notice)));
+                }
             }
             Item::Person(id) => self.page = Page::Person(id),
             Item::TextTo(number) => self.text_to(cx, ui, &number),
@@ -1117,10 +1259,10 @@ impl Courier {
                 }
             }
             Item::File(path) if matches!(self.page, Page::Pick(_, Purpose::AddPeople)) => {
-                self.sending = true;
-                self.notice = "Adding contacts…".to_string();
                 self.page = Page::Lists;
-                self.ask(json!({"do": "add_people", "file": path}));
+                if self.start(Task::Contacts, json!({"do": "add_people", "file": path})) {
+                    self.notice = "Adding contacts…".to_string();
+                }
             }
             Item::File(path) => {
                 if !self.attached.contains(&path) {
@@ -1139,10 +1281,8 @@ impl Courier {
         self.show_frame(cx, ui);
         self.show_list(cx, ui, place);
         self.show_files(cx, ui);
-        match self.page {
-            Page::Call => self.show_call(cx, ui),
-            Page::Mail(id) => self.show_mail(cx, ui, id),
-            _ => {}
+        if self.page == Page::Call {
+            self.show_call(cx, ui);
         }
         ui.widget(cx, ids!(courier_panel)).redraw(cx);
     }
@@ -1155,19 +1295,13 @@ impl Courier {
             (ids!(courier_tab_email), Tab::Email),
             (ids!(courier_tab_people), Tab::People),
         ] {
-            let mut button = ui.widget(cx, id);
-            let chosen = if self.tab == tab { 1.0f32 } else { 0.0 };
-            let ink = if self.tab == tab { TAB_CHOSEN } else { TAB_OTHER };
-            script_apply_eval!(cx, button, {
-                draw_bg.chosen: #(chosen),
-                draw_text.color: #(ink),
-                draw_text.color_hover: #(ink)
-            });
+            choose_tab(cx, ui, id, self.tab == tab);
         }
         let lists = self.page == Page::Lists;
         let writing = self.page == Page::Write;
         let texting = matches!(self.page, Page::NewText | Page::Thread { .. });
         let thread = matches!(self.page, Page::Thread { .. });
+        let answerable = !matches!(&self.page, Page::Thread { number, .. } if !is_dialable(number));
         let calling = self.page == Page::Call;
         let in_mail = matches!(self.page, Page::Mail(_));
         let inbox = self.tab == Tab::Inbox;
@@ -1190,7 +1324,7 @@ impl Courier {
         for (id, visible) in [
             (ids!(courier_tabs), lists),
             (ids!(courier_back), !lists && !calling),
-            (ids!(courier_call_person), thread),
+            (ids!(courier_call_person), thread && answerable),
             (ids!(courier_delete_thread), thread || own_person),
             (ids!(courier_edit_person), stranger || own_person),
             (ids!(courier_person), editing),
@@ -1206,13 +1340,12 @@ impl Courier {
             (ids!(courier_new_text), inbox || self.tab == Tab::Texts),
             (ids!(courier_new_mail), inbox || self.tab == Tab::Email),
             (ids!(courier_number_box), self.page == Page::NewText),
-            (ids!(courier_text_row), texting),
+            (ids!(courier_text_row), texting && answerable),
             (ids!(courier_dialed), self.page == Page::Dial),
             (ids!(courier_dial_row), self.page == Page::Dial),
             (ids!(courier_keys), self.page == Page::Dial || calling && self.keypad),
             (ids!(courier_call), calling),
             (ids!(courier_call_end), calling),
-            (ids!(courier_mail), in_mail),
             (ids!(courier_mail_actions), in_mail),
             (ids!(courier_write), writing),
             (ids!(courier_write_actions), writing),
@@ -1238,10 +1371,10 @@ impl Courier {
         ui.button(cx, ids!(courier_back)).set_text(cx, &back);
         ui.button(cx, ids!(courier_edit_person)).set_text(cx, if own_person { "EDIT" } else { "ADD" });
         ui.button(cx, ids!(courier_save_person))
-            .set_text(cx, if self.sending { "SAVING…" } else { "SAVE" });
+            .set_text(cx, if self.waits(Task::Contacts) { "SAVING…" } else { "SAVE" });
         ui.label(cx, ids!(courier_dialed)).set_text(cx, &self.dialed_text());
         ui.button(cx, ids!(courier_send_mail))
-            .set_text(cx, if self.sending { "SENDING…" } else { "SEND" });
+            .set_text(cx, if self.waits(Task::Mail) { "SENDING…" } else { "SEND" });
         for id in [ids!(courier_delete_thread), ids!(courier_clear_calls)] {
             ui.button(cx, id).set_text(cx, match (self.is_sure(), id == ids!(courier_clear_calls)) {
                 (true, _) => "SURE?",
@@ -1252,16 +1385,15 @@ impl Courier {
         let unsent = self.draft(cx, ui) != self.filled;
         ui.button(cx, ids!(courier_new_mail))
             .set_text(cx, if unsent { "UNSENT EMAIL" } else { "+ EMAIL" });
-        let accounts = self.state.accounts.as_deref().unwrap_or_default();
-        let from = accounts.get(self.account).or(accounts.first());
-        ui.button(cx, ids!(courier_from)).set_text(cx, &match from {
-            Some((_, address)) if accounts.len() > 1 => format!("From {address}  ›"),
+        ui.button(cx, ids!(courier_new_text))
+            .set_text(cx, if self.unsent_new.is_empty() { "+ TEXT" } else { "UNSENT TEXT" });
+        let several = self.state.accounts.as_ref().is_some_and(|accounts| accounts.len() > 1);
+        ui.button(cx, ids!(courier_from)).set_text(cx, &match self.from() {
+            Some((_, address)) if several => format!("From {address}  ›"),
             Some((_, address)) => format!("From {address}"),
             None => "No email account".to_string(),
         });
-        let notice = self.notice_text();
-        ui.label(cx, ids!(courier_notice)).set_text(cx, &notice);
-        ui.widget(cx, ids!(courier_notice)).set_visible(cx, !notice.is_empty());
+        show_note(cx, ui, ids!(courier_notice), &self.notice_text());
         ui.label(cx, ids!(courier_summary)).set_text(cx, &self.summary());
     }
 
@@ -1278,7 +1410,15 @@ impl Courier {
         let state = &self.state;
         match (&self.page, self.tab) {
             (Page::Dial, _) | (Page::Lists, Tab::Calls) if !state.call_problem.is_empty() => {
-                format!("{} You cannot make calls, including emergency calls.", state.call_problem)
+                let emergencies = if state.tries_emergencies {
+                    "Only emergency calls can be tried, and they may fail."
+                } else {
+                    "You cannot make calls, including emergency calls."
+                };
+                format!("{} {emergencies}", state.call_problem)
+            }
+            (Page::Thread { number, .. }, _) if !is_dialable(number) => {
+                "This sender has no number, so you cannot answer.".to_string()
             }
             (Page::NewText | Page::Thread { .. }, _) | (Page::Lists, Tab::Texts) => {
                 state.text_problem.clone()
@@ -1312,10 +1452,10 @@ impl Courier {
             .iter()
             .map(|call| {
                 let what = match (call.incoming, call.answered) {
-                    (true, true) => format!("Incoming call · {}", length(call.seconds)),
+                    (true, true) => format!("Incoming call · {}", format_clock(call.seconds as f64)),
                     (true, false) if call.seen => "Unanswered call".to_string(),
                     (true, false) => "Missed call".to_string(),
-                    (false, true) => format!("Outgoing call · {}", length(call.seconds)),
+                    (false, true) => format!("Outgoing call · {}", format_clock(call.seconds as f64)),
                     (false, false) => "Outgoing call · No answer".to_string(),
                 };
                 let row = Row {
@@ -1347,7 +1487,7 @@ impl Courier {
                     title: person(&thread.name, &thread.number).to_string(),
                     detail: format!("{failed}{own}{}", one_line(&thread.body)),
                     side: thread.when.clone(),
-                    style: if thread.unread > 0 { Style::Marked } else { Style::Plain },
+                    style: if thread.unread + thread.unsent > 0 { Style::Marked } else { Style::Plain },
                 };
                 let item = Item::Thread {
                     key: thread.key.clone(),
@@ -1469,23 +1609,8 @@ impl Courier {
                 rows.sort_by(|one, other| other.0.total_cmp(&one.0));
                 rows
             }
-            Page::Thread { .. } => self
-                .texts
-                .iter()
-                .map(|text| {
-                    let row = Row {
-                        title: text.body.clone(),
-                        detail: status(text),
-                        side: String::new(),
-                        style: if text.incoming { Style::Received } else { Style::Sent },
-                    };
-                    let item = match text.status.as_str() {
-                        "failed" | "unknown" => Item::Retry(text.id),
-                        _ => Item::Nothing,
-                    };
-                    (0.0, row, item)
-                })
-                .collect(),
+            Page::Thread { .. } => self.texts.iter().flat_map(text_rows).collect(),
+            Page::Mail(id) => self.letter_rows(*id),
             Page::NewText => people(ui.text_input(cx, ids!(courier_number)).text(), true),
             Page::Write => {
                 let to = ui.text_input(cx, ids!(courier_to));
@@ -1507,8 +1632,10 @@ impl Courier {
         let (rows, items): (Vec<_>, Vec<_>) =
             rows.into_iter().map(|(_, row, item)| (row, item)).unzip();
         self.items = items;
-        if let Some(mut list) = ui.widget(cx, ids!(courier_list)).borrow_mut::<SlateList>() {
-            list.set_rows(cx, rows, place);
+        if let Some(place) = self.place(place) {
+            if let Some(mut list) = ui.widget(cx, ids!(courier_list)).borrow_mut::<SlateList>() {
+                list.set_rows(cx, rows, place);
+            }
         }
         let writing = self.page == Page::Write;
         let has_list = matches!(self.page, Page::Lists | Page::Thread { .. } | Page::NewText | Page::Pick(..) | Page::Person(_));
@@ -1532,6 +1659,23 @@ impl Courier {
             (_, Tab::Email) if self.state.accounts.is_none() => "Looking for email…",
             _ => "The inbox is empty.",
         });
+    }
+
+    /// Where the list has to stand. A conversation is shown from its end and everything else from its
+    /// top. What was there before stays where it is, unless a text was added. Beneath a call, the list
+    /// is not touched at all.
+    fn place(&mut self, place: Place) -> Option<Place> {
+        if self.page == Page::Call {
+            return None;
+        }
+        let listed = (self.page.clone(), self.tab, self.texts.last().map(|text| text.id));
+        let same = self.listed == listed;
+        self.listed = listed;
+        Some(match self.page {
+            _ if same && place == Place::Keep => Place::Keep,
+            Page::Thread { .. } => Place::End,
+            _ => Place::Top,
+        })
     }
 
     /// The files of the email that is open or being written.
@@ -1582,7 +1726,7 @@ impl Courier {
         let state = match (call.state.as_str(), call.answered) {
             ("incoming", _) => "Incoming call".to_string(),
             ("held", _) => "On hold".to_string(),
-            (_, Some(answered)) => length((now() - answered).max(0.0) as u64),
+            (_, Some(answered)) => format_clock(now() - answered),
             ("ringing", _) => "Ringing…".to_string(),
             _ => "Calling…".to_string(),
         };
@@ -1599,19 +1743,26 @@ impl Courier {
         ui.widget(cx, ids!(courier_call_tools)).set_visible(cx, !incoming);
     }
 
-    fn show_mail(&mut self, cx: &mut Cx, ui: &WidgetRef, id: u64) {
+    fn letter_rows(&self, id: u64) -> Vec<(f64, Row, Item)> {
+        let row = |style, title, item| (0.0, Row { title, style, ..Default::default() }, item);
+        let mut rows = Vec::new();
         if let Some(mail) = self.state.mails.iter().find(|mail| mail.id == id) {
-            ui.label(cx, ids!(courier_mail_subject)).set_text(cx, &mail.subject);
+            rows.push(row(Style::Subject, mail.subject.clone(), Item::Nothing));
             // A name can be anything, so the address is always next to it.
-            ui.label(cx, ids!(courier_mail_from))
-                .set_text(cx, &format!("{}\n{} · {}", mail.name, mail.address, mail.when));
+            let sender = format!("{}\n{} · {}", mail.name, mail.address, mail.when);
+            rows.push(row(Style::Sender, sender, Item::Nothing));
         }
-        let body = match &self.mail_body {
-            Some((opened, body, _)) if *opened == id => body.as_str(),
-            _ if self.notice.is_empty() => "Opening…",
-            _ => "",
-        };
-        ui.label(cx, ids!(courier_mail_body)).set_text(cx, body);
+        match (&self.mail_body, &self.unopened) {
+            (Some((opened, body, _)), _) if *opened == id => {
+                rows.extend(pieces(body).into_iter().map(|piece| row(Style::Lines, piece.to_string(), Item::Nothing)));
+            }
+            (_, Some((unopened, reason))) if *unopened == id => {
+                let text = format!("This email could not be opened. {reason}\n\nTap here to try again.");
+                rows.push(row(Style::Lines, text, Item::Mail(id)));
+            }
+            _ => rows.push(row(Style::Lines, "Opening…".to_string(), Item::Nothing)),
+        }
+        rows
     }
 }
 
@@ -1627,6 +1778,13 @@ mod tests {
             "calls": [{"seen": 0}], "threads": [{"unread": 2}], "mails": [{"seen": 0}]
         }));
         assert_eq!(courier.slate(), "COURIER\n1 missed call\n2 new texts\n1 new email");
+        courier.state = State::read(&json!({"threads": [{"unsent": 1}]}));
+        courier.mail_failed("No server.".into(), false, false);
+        assert_eq!(courier.slate(), "COURIER\n1 text not sent\nEmail not sent");
+        // Whoever has it on screen need not be told at Home too.
+        courier.mail_news = "";
+        courier.mail_failed("No server.".into(), false, true);
+        assert_eq!(courier.slate(), "COURIER\n1 text not sent");
         courier.state = State::read(&json!({"call": {"path": "/1", "state": "active"}}));
         assert_eq!(courier.slate(), "COURIER\nCall in progress");
     }
@@ -1655,6 +1813,26 @@ mod tests {
     }
 
     #[test]
+    fn an_email_on_its_way_holds_up_nothing_else_and_may_have_arrived() {
+        let mut courier = Courier::default();
+        // Nobody waits for a service that does not run.
+        assert!(!courier.start(Task::Text, json!({})) && !courier.waits(Task::Text));
+        assert_ne!(courier.notice, "");
+        courier.waiting = vec![Task::Mail];
+        assert!(courier.waits(Task::Mail) && !courier.waits(Task::Text));
+        courier.service_stopped(false);
+        assert!(courier.waiting.is_empty() && courier.notice.contains("may have arrived"));
+        assert_eq!(courier.slate(), "COURIER\nEmail not confirmed");
+        // It is still there when Courier is opened, even if a call has been first.
+        courier.state = State::read(&json!({"call": {"path": "/1", "state": "incoming"}}));
+        courier.follow_call();
+        assert!(courier.unseen && courier.notice.contains("may have arrived"));
+        courier.waiting = vec![Task::Contacts];
+        courier.service_stopped(true);
+        assert!(courier.waiting.is_empty() && courier.notice.contains("try once more"));
+    }
+
+    #[test]
     fn a_call_takes_the_screen_once_and_gives_it_back() {
         let mut courier = Courier { tab: Tab::Email, ..Default::default() };
         let ringing = json!({"call": {"path": "/1", "state": "incoming"}});
@@ -1672,11 +1850,19 @@ mod tests {
     #[test]
     fn missing_modem_is_said_where_calls_are_made() {
         let mut courier = Courier::default();
-        courier.state.call_problem = "No cellular modem was found.".into();
+        courier.state = State::read(&json!({"call_problem": "No cellular modem was found."}));
         courier.page = Page::Dial;
-        assert!(courier.notice_text().contains("emergency"));
+        assert!(courier.notice_text().contains("cannot make calls, including emergency"));
+        courier.state = State::read(&json!({"call_problem": "The radio is off.", "tries_emergencies": true}));
+        assert!(courier.notice_text().contains("Only emergency calls can be tried"));
         courier.page = Page::Write;
         assert_eq!(courier.notice_text(), "");
+        courier.state = State::read(&json!({"text_problem": "No SIM card."}));
+        let thread = |number: &str| Page::Thread { key: "1".into(), number: number.into(), name: String::new() };
+        courier.page = thread("+15550100");
+        assert_eq!(courier.notice_text(), "No SIM card.");
+        courier.page = thread("Example Bank");
+        assert!(courier.notice_text().contains("cannot answer"));
     }
 
     #[test]
@@ -1755,6 +1941,58 @@ mod tests {
         courier.state = State::default();
         courier.follow_call();
         assert_eq!(courier.page, thread);
+    }
+
+    #[test]
+    fn the_list_keeps_its_place_beneath_a_call_unless_a_text_was_added() {
+        let text = |id: u64| model::read_texts(&json!({"texts": [{"id": id, "body": "Hello"}]}));
+        let thread = Page::Thread { key: "1".into(), number: "1".into(), name: String::new() };
+        let mut courier = Courier { page: thread, ..Default::default() };
+        let show = |courier: &mut Courier| courier.place(Place::Keep);
+        courier.texts = text(1);
+        assert_eq!([show(&mut courier), show(&mut courier)], [Some(Place::End), Some(Place::Keep)]);
+        let call = |courier: &mut Courier, texts: Vec<Text>| {
+            courier.state = State::read(&json!({"call": {"path": "/1", "state": "incoming"}}));
+            courier.follow_call();
+            courier.texts = texts;
+            assert_eq!([courier.place(Place::Top), courier.place(Place::Keep)], [None, None]);
+            courier.state = State::default();
+            courier.follow_call();
+            courier.place(Place::Keep)
+        };
+        assert_eq!(call(&mut courier, text(1)), Some(Place::Keep));
+        assert_eq!(call(&mut courier, text(2)), Some(Place::End));
+        courier.page = Page::Mail(7);
+        assert_eq!([show(&mut courier), show(&mut courier)], [Some(Place::Top), Some(Place::Keep)]);
+        assert_eq!(call(&mut courier, text(2)), Some(Place::Keep));
+        // After a call, the lists show the calls.
+        courier.page = Page::Lists;
+        assert_eq!(show(&mut courier), Some(Place::Top));
+        assert_eq!(call(&mut courier, text(2)), Some(Place::Top));
+        assert_eq!([courier.place(Place::Top), show(&mut courier)], [Some(Place::Top), Some(Place::Keep)]);
+    }
+
+    #[test]
+    fn an_email_that_was_not_opened_says_why_until_it_is() {
+        let mut courier = Courier { page: Page::Mail(7), ..Default::default() };
+        let last = |courier: &Courier| courier.letter_rows(7).pop().map(|(_, row, item)| (row.title, item)).unwrap();
+        assert_eq!(last(&courier), ("Opening…".into(), Item::Nothing));
+        courier.unopened = Some((6, "This was another one.".into()));
+        assert_eq!(last(&courier), ("Opening…".into(), Item::Nothing));
+        courier.unopened = Some((7, "The mail server cannot be reached.".into()));
+        // Other notices come and go meanwhile.
+        for notice in ["", "Getting the attachment…"] {
+            courier.notice = notice.into();
+            let (text, item) = last(&courier);
+            assert!(text.contains("could not be opened. The mail server cannot be reached."));
+            assert_eq!(item, Item::Mail(7));
+        }
+        courier.mail_body = Some((7, "Hello".into(), String::new()));
+        assert_eq!(last(&courier), ("Hello".into(), Item::Nothing));
+        // The service crashes while it opens the next one.
+        courier.page = Page::Mail(8);
+        courier.service_stopped(true);
+        assert!(courier.letter_rows(8)[0].1.title.contains("had to start again"));
     }
 
     #[test]

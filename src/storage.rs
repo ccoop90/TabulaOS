@@ -4,30 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The folder for the events of Old Calendar.
+const EVENTS: &str = "calendar";
+
 static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileKind {
-    Calendar,
-}
-
-impl FileKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Calendar => "Calendar",
-        }
-    }
-
-    fn directory(self) -> &'static str {
-        match self {
-            Self::Calendar => "calendar",
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredFile {
-    pub kind: FileKind,
     pub name: String,
     pub path: PathBuf,
     pub size: u64,
@@ -98,46 +81,31 @@ impl DataStore {
         }
     }
 
-    pub fn save_record(
-        &self,
-        kind: FileKind,
-        extension: &str,
-        contents: &str,
-    ) -> io::Result<PathBuf> {
-        let extension = extension.trim_start_matches('.').to_ascii_lowercase();
-        if extension.is_empty() || !extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "file extension must contain only ASCII letters and numbers",
-            ));
-        }
-        let directory = self.root.join(kind.directory());
+    /// Saves an event of Old Calendar, in iCalendar format.
+    pub fn save_event(&self, contents: &str) -> io::Result<PathBuf> {
+        let directory = self.root.join(EVENTS);
         fs::create_dir_all(&directory)?;
-        let path = directory.join(format!("{}.{}", unique_id(), extension));
+        let path = directory.join(format!("{}.ics", unique_id()));
         fs::write(&path, contents)?;
         Ok(path)
     }
 
-    pub fn list_files(&self) -> io::Result<Vec<StoredFile>> {
+    pub fn list_events(&self) -> io::Result<Vec<StoredFile>> {
         let mut files = Vec::new();
-        for kind in [FileKind::Calendar] {
-            let directory = self.root.join(kind.directory());
-            let entries = match fs::read_dir(directory) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            for entry in entries {
-                let entry = entry?;
-                let metadata = entry.metadata()?;
-                if metadata.is_file() {
-                    files.push(StoredFile {
-                        kind,
-                        name: entry.file_name().to_string_lossy().into_owned(),
-                        path: entry.path(),
-                        size: metadata.len(),
-                    });
-                }
+        let entries = match fs::read_dir(self.root.join(EVENTS)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(files),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_file() {
+                files.push(StoredFile {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    path: entry.path(),
+                    size: metadata.len(),
+                });
             }
         }
         files.sort_by(|left, right| left.name.cmp(&right.name));
@@ -174,7 +142,7 @@ fn safe_filename(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataStore, FileKind};
+    use super::DataStore;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -201,17 +169,16 @@ mod tests {
     }
 
     #[test]
-    fn saves_and_indexes_records_by_supported_kind() {
+    fn saves_and_lists_calendar_events() {
         let temp = TestDirectory::new();
         let store = DataStore::new(temp.0.join("data")).unwrap();
-        let path = store
-            .save_record(FileKind::Calendar, "ics", "BEGIN:VCALENDAR")
-            .unwrap();
+        assert_eq!(store.list_events().unwrap(), []);
+        let path = store.save_event("BEGIN:VCALENDAR").unwrap();
 
-        assert!(path.starts_with(store.root()));
-        let files = store.list_files().unwrap();
+        assert!(path.starts_with(store.root().join("calendar")));
+        assert_eq!(path.extension().unwrap(), "ics");
+        let files = store.list_events().unwrap();
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].kind, FileKind::Calendar);
         assert_eq!(
             fs::read_to_string(&files[0].path).unwrap(),
             "BEGIN:VCALENDAR"

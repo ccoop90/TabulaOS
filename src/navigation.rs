@@ -1,5 +1,63 @@
+//! Swipes, and the way back from what is on screen.
+
 use makepad_widgets::makepad_platform::event::finger::TouchState;
-use makepad_widgets::Event;
+use makepad_widgets::{dvec2, Event};
+
+/// Where something was opened from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Courier,
+    Settings,
+    /// A contained app, by its kind.
+    App(&'static str),
+}
+
+/// The places that Back leads to, the next one last. After them comes Home.
+#[derive(Debug, Default)]
+pub struct Origins(Vec<Origin>);
+
+impl Origins {
+    /// Something was opened from this place, or from Home, where every way back ends.
+    pub fn opened_from(&mut self, place: Option<Origin>) {
+        match place {
+            Some(origin) if self.0.last() == Some(&origin) => {}
+            Some(origin) => self.0.push(origin),
+            None => self.clear(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The next place on the way back.
+    pub fn take(&mut self) -> Option<Origin> {
+        self.0.pop()
+    }
+
+    /// Nothing leads back to an app that has ended.
+    pub fn app_ended(&mut self, kind: &str) {
+        self.0.retain(|origin| !matches!(origin, Origin::App(app) if *app == kind));
+    }
+}
+
+/// Which part of the screen a pointer event belongs to: the toolbar with the keyboard, or the
+/// page above. A press stays with the part that it began on until the finger is lifted.
+#[derive(Default)]
+pub struct Press(Option<bool>);
+
+impl Press {
+    pub fn is_on_keys(&mut self, start: bool, stop: bool, over_keys: bool) -> bool {
+        if start {
+            self.0 = Some(over_keys);
+        }
+        let on_keys = self.0.unwrap_or(over_keys);
+        if stop {
+            self.0 = None;
+        }
+        on_keys
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationGesture {
@@ -66,12 +124,25 @@ impl NavigationGestureTracker {
                 None
             }
             Event::MouseLeave(_) => {
-                self.pointer_start = None;
+                // The keyboard has its own window, and a swipe Home from the toolbar crosses it.
+                self.pointer_start =
+                    self.pointer_start.filter(|(_, y)| *y >= height - HOME_EDGE_HEIGHT);
                 None
             }
             _ => None,
         }
     }
+}
+
+/// The end of a swipe, away from every widget. Otherwise the button that the finger began on
+/// would take it for a tap.
+pub fn lifted_outside(event: &Event) -> Option<Event> {
+    let Event::MouseUp(up) = event else {
+        return None;
+    };
+    let mut up = up.clone();
+    up.abs = dvec2(-10_000.0, -10_000.0);
+    Some(Event::MouseUp(up))
 }
 
 pub fn detect_swipe(
@@ -114,7 +185,122 @@ pub fn detect_swipe(
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_swipe, NavigationGesture};
+    use super::*;
+    use makepad_widgets::makepad_platform::{event::finger::MouseLeaveEvent, WindowId};
+    use makepad_widgets::{Area, KeyModifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    use std::cell::Cell;
+
+    fn down(x: f64, y: f64) -> Event {
+        Event::MouseDown(MouseDownEvent {
+            abs: dvec2(x, y),
+            button: MouseButton::PRIMARY,
+            window_id: WindowId(0, 0),
+            modifiers: KeyModifiers::default(),
+            handled: Cell::new(Area::Empty),
+            time: 0.0,
+        })
+    }
+
+    fn up(x: f64, y: f64) -> Event {
+        Event::MouseUp(MouseUpEvent {
+            abs: dvec2(x, y),
+            button: MouseButton::PRIMARY,
+            window_id: WindowId(0, 0),
+            modifiers: KeyModifiers::default(),
+            time: 0.0,
+        })
+    }
+
+    #[test]
+    fn back_leads_through_every_place_and_then_home() {
+        let mut origins = Origins::default();
+        origins.opened_from(Some(Origin::Courier));
+        origins.opened_from(Some(Origin::App("text")));
+        // Another file for the same app is not another place.
+        origins.opened_from(Some(Origin::App("text")));
+        assert_eq!(origins.take(), Some(Origin::App("text")));
+        assert_eq!(origins.take(), Some(Origin::Courier));
+        assert_eq!(origins.take(), None);
+    }
+
+    #[test]
+    fn what_home_opens_leads_back_home() {
+        let mut origins = Origins::default();
+        origins.opened_from(Some(Origin::Settings));
+        origins.opened_from(None);
+        assert_eq!(origins.take(), None);
+        origins.opened_from(Some(Origin::Settings));
+        origins.clear();
+        assert_eq!(origins.take(), None);
+    }
+
+    #[test]
+    fn nothing_leads_back_to_an_app_that_has_ended() {
+        let mut origins = Origins::default();
+        for origin in [Origin::Settings, Origin::App("files"), Origin::App("browser")] {
+            origins.opened_from(Some(origin));
+        }
+        origins.app_ended("files");
+        assert_eq!(origins.take(), Some(Origin::App("browser")));
+        assert_eq!(origins.take(), Some(Origin::Settings));
+    }
+
+    #[test]
+    fn a_press_stays_with_the_part_of_the_screen_that_it_began_on() {
+        let mut press = Press::default();
+        // Dragged from the page over the toolbar, and let go there.
+        assert!(!press.is_on_keys(true, false, false));
+        assert!(!press.is_on_keys(false, false, true));
+        assert!(!press.is_on_keys(false, true, true));
+        // And from a key up to the page.
+        assert!(press.is_on_keys(true, false, true));
+        assert!(press.is_on_keys(false, true, false));
+        // Without a press, the place of the pointer counts.
+        assert!(press.is_on_keys(false, false, true));
+        assert!(!press.is_on_keys(false, false, false));
+    }
+
+    #[test]
+    fn a_swipe_from_the_toolbar_leads_home_and_a_tap_there_does_not() {
+        let mut gestures = NavigationGestureTracker::default();
+        gestures.handle_event(&down(210.0, 890.0), 430.0, 900.0);
+        assert_eq!(
+            gestures.handle_event(&up(215.0, 760.0), 430.0, 900.0),
+            Some(NavigationGesture::Home)
+        );
+        gestures.handle_event(&down(210.0, 890.0), 430.0, 900.0);
+        assert_eq!(gestures.handle_event(&up(212.0, 870.0), 430.0, 900.0), None);
+    }
+
+    #[test]
+    fn a_swipe_home_may_cross_the_window_of_the_keyboard() {
+        let leave = Event::MouseLeave(MouseLeaveEvent {
+            abs: dvec2(210.0, 850.0),
+            window_id: WindowId(0, 0),
+            modifiers: KeyModifiers::default(),
+            time: 0.0,
+            handled: Cell::new(Area::Empty),
+        });
+        for (start, end, gesture) in [
+            ((210.0, 890.0), (215.0, 500.0), Some(NavigationGesture::Home)),
+            ((8.0, 400.0), (200.0, 405.0), None),
+        ] {
+            let mut gestures = NavigationGestureTracker::default();
+            gestures.handle_event(&down(start.0, start.1), 430.0, 900.0);
+            gestures.handle_event(&leave, 430.0, 900.0);
+            assert_eq!(gestures.handle_event(&up(end.0, end.1), 430.0, 900.0), gesture);
+        }
+    }
+
+    #[test]
+    fn the_button_under_a_swipe_does_not_get_its_end() {
+        let Some(Event::MouseUp(lifted)) = lifted_outside(&up(110.0, 400.0)) else {
+            panic!("no end of the press");
+        };
+        assert!(lifted.abs.x < 0.0 && lifted.abs.y < 0.0);
+        assert!(lifted.button.is_primary());
+        assert!(lifted_outside(&down(110.0, 400.0)).is_none());
+    }
 
     #[test]
     fn inward_swipes_from_either_edge_navigate_back() {

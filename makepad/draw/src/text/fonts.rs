@@ -64,6 +64,8 @@ pub struct Fonts {
     lazy_font_requests: LazyFontRequests,
     missing_font_paths: FxHashSet<String>,
     needs_prepare_atlases: bool,
+    /// Everything on screen is drawn anew since the atlas has been emptied.
+    atlas_was_reset: bool,
     atlas_texture: Texture,
     slug_atlas: SlugAtlas,
     slug_min_dpxs_per_em: f32,
@@ -127,6 +129,7 @@ impl Fonts {
             lazy_font_requests: Default::default(),
             missing_font_paths: FxHashSet::default(),
             needs_prepare_atlases: false,
+            atlas_was_reset: false,
             atlas_texture: Texture::new_with_format(
                 cx,
                 TextureFormat::VecBGRAu8_32 {
@@ -351,8 +354,14 @@ impl Fonts {
         // Frame boundary for the layout cache's working-set protection.
         self.layouter.advance_cache_generation();
         let mut rasterizer = self.layouter.rasterizer().borrow_mut();
+        if std::mem::take(&mut self.atlas_was_reset) {
+            // If this redraw did not fit into the empty atlas, emptying it again would only
+            // start over, without end. The glyphs that have no place stay away instead.
+            rasterizer.color_atlas_mut().cancel_reset();
+        }
         if rasterizer.color_atlas_mut().reset_if_needed() {
             rasterizer.on_atlas_reset();
+            self.atlas_was_reset = true;
             return false;
         }
         drop(rasterizer);
@@ -452,11 +461,29 @@ fn u32_vec_into_bgra(vec: Vec<u32>) -> Vec<Bgra> {
 
 #[cfg(test)]
 mod tests {
-    use super::LazyFontRequests;
+    use super::{Fonts, LazyFontRequests};
     use crate::{
-        makepad_platform::LazyFontFamily,
-        text::font_family::FontFamilyId,
+        makepad_platform::{Cx, LazyFontFamily},
+        text::{font_family::FontFamilyId, layouter::Settings},
     };
+
+    #[test]
+    fn a_screen_that_never_fits_is_not_drawn_without_end() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut fonts = Fonts::new(&mut cx, Settings::default());
+        let mut fits = |cx: &mut Cx, fonts: &mut Fonts| {
+            fonts.rasterizer().borrow_mut().color_atlas_mut().request_reset();
+            let done = fonts.prepare_textures(cx);
+            fonts.prepare_atlases_if_needed(cx);
+            done
+        };
+        // Other glyphs were in the atlas, so an empty one may do.
+        assert!(!fits(&mut cx, &mut fonts));
+        // It did not.
+        assert!(fits(&mut cx, &mut fonts));
+        // This is another screen.
+        assert!(!fits(&mut cx, &mut fonts));
+    }
 
     #[test]
     fn glyph_miss_requests_each_lazy_family_once() {

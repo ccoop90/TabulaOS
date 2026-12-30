@@ -81,7 +81,7 @@ packages: [build-essential, pkg-config, curl, git, libssl-dev, libx11-dev, libxc
   libxrandr-dev, libxi-dev, libnss3, libatk1.0-0t64, libgbm1,   xfce4-session, xorg, lightdm,
     alsa-utils, sox, xdotool, onboard, onboard-data, x11-utils, x11-xserver-utils, scrot, xfce4-terminal, thunar,
     wmctrl, dbus-x11, python3-gi, python3-dbus, libglib2.0-bin, gir1.2-atspi-2.0,
-    evince, mousepad, ristretto, vlc, xarchiver,
+    evince, mousepad, vlc, xarchiver,
     libreoffice-gtk3, libreoffice-writer, libreoffice-calc, libreoffice-impress]
 write_files:
   - path: /etc/modules-load.d/snd.conf

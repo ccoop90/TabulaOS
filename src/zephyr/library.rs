@@ -1,5 +1,6 @@
 //! Finds the music on the device and groups it into albums and artists.
 
+use crate::list::count;
 use makepad_audio_decode::{head_needed, probe_ends, Tags};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -41,38 +42,6 @@ pub struct Group {
     pub key: String,
     pub name: String,
     pub detail: String,
-}
-
-/// The user's music folder: XDG's setting, or `Music` in the home directory.
-pub fn music_folder() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("XDG_MUSIC_DIR").filter(|path| !path.is_empty()) {
-        return Ok(PathBuf::from(path));
-    }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .ok_or("There is no home directory to look for music in.")?;
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let configured = fs::read_to_string(config.join("user-dirs.dirs"))
-        .ok()
-        .and_then(|text| folder_from_user_dirs(&text, &home));
-    Ok(configured.unwrap_or_else(|| home.join("Music")))
-}
-
-fn folder_from_user_dirs(text: &str, home: &Path) -> Option<PathBuf> {
-    let value = text
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("XDG_MUSIC_DIR="))?
-        .trim()
-        .trim_matches('"');
-    let path = match value.strip_prefix("$HOME") {
-        Some(rest) => home.join(rest.trim_start_matches('/')),
-        None => PathBuf::from(value),
-    };
-    // XDG turns a folder off by pointing it at the home directory itself.
-    (path.is_absolute() && path != home).then_some(path)
 }
 
 pub fn scan(root: &Path) -> io::Result<Library> {
@@ -200,10 +169,6 @@ fn leading_number(value: &str) -> u32 {
         .unwrap_or(0)
 }
 
-pub fn count(number: usize, thing: &str) -> String {
-    format!("{number} {thing}{}", if number == 1 { "" } else { "s" })
-}
-
 impl Library {
     pub fn albums(&self) -> Vec<Group> {
         self.groups(
@@ -312,17 +277,6 @@ mod tests {
     fn performer_wins_over_album_artist() {
         let track = tagged("/m/1.ogg", &[("ALBUMARTIST", "Various"), ("ARTIST", "Singer")]);
         assert_eq!(track.artist, "Singer");
-    }
-
-    #[test]
-    fn music_folder_setting_is_read_and_a_disabled_one_ignored() {
-        let home = Path::new("/home/mobile");
-        assert_eq!(
-            folder_from_user_dirs("# x\nXDG_MUSIC_DIR=\"$HOME/Tunes\"\n", home),
-            Some(PathBuf::from("/home/mobile/Tunes"))
-        );
-        assert_eq!(folder_from_user_dirs("XDG_MUSIC_DIR=\"$HOME/\"", home), None);
-        assert_eq!(folder_from_user_dirs("", home), None);
     }
 
     #[test]

@@ -6,11 +6,14 @@ events on standard output. Calls and texts go through ModemManager. Email uses t
 accounts of GNOME Online Accounts, which also keeps their passwords and tokens.
 Contacts are in the address books of Evolution Data Server.
 """
+import base64
+import contextlib
 import email
+import email.headerregistry
 import email.message
 import email.policy
 import email.utils
-import errno
+import functools
 import html.parser
 import imaplib
 import importlib.util
@@ -20,12 +23,11 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import smtplib
 import socket
 import sqlite3
 import ssl
-import stat
-import struct
 import subprocess
 import sys
 import threading
@@ -50,6 +52,7 @@ PROPERTIES = "org.freedesktop.DBus.Properties"
 SECRETS = "org.freedesktop.secrets"
 
 MODEM_ON = 6  # This state and those above it.
+RADIO_ON = 3
 CALL_STATES = {1: "dialing", 2: "ringing", 3: "incoming", 4: "active", 5: "held",
                6: "incoming", 7: "ended"}
 SMS_RECEIVED = 3
@@ -65,16 +68,24 @@ LIST_LIMIT = 200
 MAIL_LIMIT = 50
 MAIL_SECONDS = 300
 MAX_MAIL_BYTES = 10 * 1024 * 1024
+MAX_HEADER = 2000
 MAX_BODY = 50_000
+MAX_FILES = 100
 MAX_ATTACHED_BYTES = 20 * 1024 * 1024
 MAX_CARD_BYTES = 50 * 1024 * 1024
-# The networks route these even without a working SIM card, so they are always tried.
+# Phones may call these without a working SIM card or their own network. ModemManager decides
+# which of them it allows.
 EMERGENCY = {"000", "08", "110", "112", "118", "119", "911", "999"}
 NETWORK_SECONDS = 30
+CONFIRM_SECONDS = 600  # A server may need this long to accept an email (RFC 5321, 4.5.3.2.6).
+PIECE_BYTES = 64 * 1024
+STORAGE_SECONDS = 60
 
 
 def log(message):
-    print(f"Courier: {message}", file=sys.stderr, flush=True)
+    # The log may lie on a full storage, which must not end a call.
+    with contextlib.suppress(OSError):
+        print(f"Courier: {message}", file=sys.stderr, flush=True)
 
 
 def reason(error):
@@ -116,10 +127,10 @@ def runtime_file(name):
     return Path(os.environ.get("XDG_RUNTIME_DIR") or "/nonexistent") / name
 
 
-def ask_screen(name):
-    """Asks native-init.c for the screen: it owns the backlight and the power button."""
+def ask_screen(what):
+    """Asks native-init.c to wake the screen or let it rest: it owns the backlight."""
     try:
-        runtime_file(name).touch(mode=0o600)
+        runtime_file(f"tabula-{what}-call").touch(mode=0o600)
     except OSError as error:
         log(f"cannot ask for the screen: {error}")
 
@@ -185,15 +196,79 @@ def compose_from_uri(kind, uri):
             "subject": fields.get("subject", ""), "body": fields.get("body", "")}
 
 
+# An id must not be used again: the shell may still show an email that has left the inbox.
+MAILS = """(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, uid INTEGER NOT NULL,
+    name TEXT NOT NULL, address TEXT NOT NULL, subject TEXT NOT NULL,
+    at REAL NOT NULL, seen INTEGER NOT NULL, body TEXT, reply TEXT,
+    UNIQUE(account, uid))"""
+DAMAGED = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+UNWRITABLE = (sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN)
+
+
+def is_error(error, codes):
+    return getattr(error, "sqlite_errorcode", 0) & 0xFF in codes
+
+
+def saving(change):
+    """Has a change of the store go on in memory if it cannot be saved."""
+    @functools.wraps(change)
+    def changed(store, *values):
+        try:
+            return change(store, *values)
+        except sqlite3.DatabaseError as error:
+            if not store.leave_file(error):
+                raise
+        return change(store, *values)
+    return changed
+
+
 class Store:
-    def __init__(self, folder):
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        folder.chmod(0o700)
-        path = folder / "courier.db"
+    """What Courier keeps, in a file as long as that works. Full or broken storage must not stop
+    calls and texts, so without the file it goes on in memory."""
+
+    def __init__(self, folder, tell=log):
+        self.folder, self.tell = folder, tell
+        self.lasting = True
+        self.copied = False  # Whether the memory began with all that the file holds.
+        try:
+            self.db = self.open()
+        except (OSError, sqlite3.Error) as error:
+            self.db = sqlite3.connect(":memory:")
+            self.not_lasting(error)
+        try:
+            self.prepare()
+        except sqlite3.DatabaseError as error:
+            if not self.leave_file(error):
+                raise
+        self.renew_mails()
+        # A text that was on its way when the phone stopped may or may not have arrived.
+        self.run("UPDATE texts SET status = 'unknown', seen = 0 WHERE status = 'sending'")
+
+    def open(self):
+        """Opens the file, or a new one if it is damaged."""
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.folder.chmod(0o700)
+        path = self.folder / "courier.db"
         path.touch(mode=0o600)
-        self.db = sqlite3.connect(path)
+        db = sqlite3.connect(path)
+        try:
+            if db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok":
+                return db
+        except sqlite3.DatabaseError as error:
+            if not is_error(error, DAMAGED):
+                raise
+        db.close()
+        kept = path.with_name(f"courier-damaged-{int(time.time())}.db")
+        path.rename(kept)
+        self.tell("Courier's list of calls, texts and emails was damaged, so it starts empty. "
+                  f"The old one is kept as {kept.name}.")
+        path.touch(mode=0o600)
+        return sqlite3.connect(path)
+
+    def prepare(self):
         self.db.row_factory = sqlite3.Row
-        self.db.executescript("""
+        self.db.executescript(f"""
             PRAGMA secure_delete = ON;
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS calls(
@@ -205,11 +280,7 @@ class Store:
                 incoming INTEGER NOT NULL, body TEXT NOT NULL, at REAL NOT NULL,
                 status TEXT NOT NULL, seen INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS texts_by_key ON texts(key, at);
-            CREATE TABLE IF NOT EXISTS mails(
-                id INTEGER PRIMARY KEY, account TEXT NOT NULL, uid INTEGER NOT NULL,
-                name TEXT NOT NULL, address TEXT NOT NULL, subject TEXT NOT NULL,
-                at REAL NOT NULL, seen INTEGER NOT NULL, body TEXT, reply TEXT,
-                UNIQUE(account, uid));
+            CREATE TABLE IF NOT EXISTS mails{MAILS};
             CREATE TABLE IF NOT EXISTS mailboxes(account TEXT PRIMARY KEY, validity TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS files(
                 mail INTEGER NOT NULL REFERENCES mails(id) ON DELETE CASCADE,
@@ -217,9 +288,72 @@ class Store:
                 PRIMARY KEY(mail, place));
             CREATE TABLE IF NOT EXISTS drafts(id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
         """)
-        # A text that was on its way when the phone stopped may or may not have arrived.
-        self.run("UPDATE texts SET status = 'unknown' WHERE status = 'sending'")
 
+    def renew_mails(self):
+        """The table of older versions used ids again. This keeps everything that is in it."""
+        table = self.db.execute("SELECT sql FROM sqlite_master WHERE name = 'mails'").fetchone()[0]
+        if "AUTOINCREMENT" in table:
+            return
+        try:
+            self.db.executescript(f"""
+                PRAGMA foreign_keys = OFF;
+                BEGIN;
+                CREATE TABLE new_mails{MAILS};
+                INSERT INTO new_mails SELECT * FROM mails;
+                DROP TABLE mails;
+                ALTER TABLE new_mails RENAME TO mails;
+                COMMIT;
+            """)
+        except sqlite3.Error as error:  # The old table still works, and there may be room next time.
+            log(f"emails keep their old table: {error}")
+            self.db.rollback()
+        self.db.execute("PRAGMA foreign_keys = ON")
+
+    def leave_file(self, error):
+        """Goes on in memory. Returns False if the file is not to blame."""
+        if not self.lasting or not is_error(error, DAMAGED + UNWRITABLE):
+            return False
+        file, self.db = self.db, sqlite3.connect(":memory:")
+        self.copied = not is_error(error, DAMAGED)
+        if self.copied:
+            try:
+                file.backup(self.db)
+            except sqlite3.Error as unreadable:
+                self.copied = False
+                log(f"the lists cannot be read: {unreadable}")
+        file.close()
+        self.prepare()
+        self.not_lasting(error)
+        return True
+
+    def not_lasting(self, error):
+        self.lasting = False
+        log(f"cannot save: {error}")
+        self.tell("The phone's storage is full or does not work. "
+                  "New calls, texts and emails are listed only until the phone restarts.")
+
+    def save_all(self):
+        """Puts what is in memory into the file. Returns False if that is still not possible."""
+        file = None
+        try:
+            file = self.open()
+            if not self.copied and file.execute("PRAGMA page_count").fetchone()[0]:
+                raise OSError("the file holds other lists")
+            # To try in vain would write all of it every time.
+            if shutil.disk_usage(self.folder).free < 2 * len(self.db.serialize()) + 2**20:
+                raise OSError("there is still too little room")
+            self.db.backup(file)
+        except (OSError, sqlite3.Error) as error:
+            log(f"cannot save yet: {error}")
+            if file:
+                file.close()
+            return False
+        self.db.close()
+        self.db, self.lasting = file, True
+        self.prepare()
+        return True
+
+    @saving
     def run(self, statement, *values):
         with self.db:
             return self.db.execute(statement, values)
@@ -237,9 +371,11 @@ class Store:
             number, number_key(number), incoming, body, at, status, seen).lastrowid
 
     def threads(self):
+        """`unsent` counts own texts that failed, until their conversation has been on screen."""
         return self.rows("""
             SELECT t.number, t.key, t.body, t.at, t.incoming, t.status,
-                (SELECT count(*) FROM texts u WHERE u.key = t.key AND NOT u.seen) AS unread
+                (SELECT count(*) FROM texts u WHERE u.key = t.key AND NOT u.seen AND u.incoming) AS unread,
+                (SELECT count(*) FROM texts u WHERE u.key = t.key AND NOT u.seen AND NOT u.incoming) AS unsent
             FROM texts t WHERE t.id = (
                 SELECT id FROM texts l WHERE l.key = t.key ORDER BY at DESC, id DESC LIMIT 1)
             ORDER BY t.at DESC LIMIT ?""", LIST_LIMIT)
@@ -253,7 +389,7 @@ class Store:
         """The newest text of each conversation that contains the words."""
         pattern = "%" + re.sub(r"([%_\\])", r"\\\1", words) + "%"
         return self.rows("""
-            SELECT number, key, body, max(at) AS at, incoming, status, 0 AS unread
+            SELECT number, key, body, max(at) AS at, incoming, status, 0 AS unread, 0 AS unsent
             FROM texts WHERE body LIKE ? ESCAPE '\\' GROUP BY key ORDER BY at DESC LIMIT 50""", pattern)
 
     def calls(self):
@@ -263,6 +399,26 @@ class Store:
         return self.rows("""SELECT id, account, name, address, subject, at, seen FROM mails
                             ORDER BY at DESC LIMIT ?""", LIST_LIMIT)
 
+    def mail(self, identifier):
+        """An email with the numbering that its `uid` belongs to, or None."""
+        found = self.rows("""SELECT mails.*, validity FROM mails LEFT JOIN mailboxes USING(account)
+                             WHERE id = ?""", identifier)
+        return found[0] if found else None
+
+    def files(self, identifier):
+        return self.rows("SELECT place, name, size FROM files WHERE mail = ? ORDER BY place", identifier)
+
+    @saving
+    def keep_mail(self, identifier, body, reply, files):
+        with self.db:
+            found = self.db.execute("UPDATE mails SET body = ?, reply = ?, seen = 1 WHERE id = ?",
+                                    (body, reply, identifier))
+            if found.rowcount:  # It may have left the inbox by now.
+                self.db.execute("DELETE FROM files WHERE mail = ?", (identifier,))
+                self.db.executemany("INSERT INTO files VALUES(?, ?, ?, ?)", [
+                    (identifier, place, name, size) for place, (name, size) in enumerate(files)])
+
+    @saving
     def update_mailbox(self, account, validity, headers, uids):
         """Makes the stored inbox match the server's. Returns the mail that is new since last time."""
         known = self.rows("SELECT validity FROM mailboxes WHERE account = ?", account)
@@ -286,6 +442,7 @@ class Store:
         newest = max(before, default=0)
         return [mail for mail in headers if mail["uid"] > newest and not mail["seen"]]
 
+    @saving
     def forget_mailboxes(self, accounts):
         """An account that was removed takes its mail with it."""
         marks = ",".join("?" * len(accounts))
@@ -297,20 +454,24 @@ class Store:
 class Modem:
     """Follows the first modem that ModemManager offers."""
 
+    RADIO_PATIENCE = 5  # seconds that an emergency call waits for the radio
+
     def __init__(self, courier, bus):
         self.courier, self.bus = courier, bus
         self.path = None
         self.properties = {}
         self.calls = {}
-        self.receiving, self.saved = set(), set()
+        self.receiving, self.saved = {}, set()
         self.signals = []
+        self.dialing = False
         bus.signal_subscribe(MM, "org.freedesktop.DBus.ObjectManager", None, None, None,
                              Gio.DBusSignalFlags.NONE, lambda *_: self.look())
         Gio.bus_watch_name_on_connection(
             bus, MM, Gio.BusNameWatcherFlags.AUTO_START,
             lambda *_: self.look(), lambda *_: self.lost())
 
-    def call(self, path, interface, method, arguments=None, done=None, failed=None, seconds=60):
+    def call(self, path, interface, method, arguments=None, done=None, failed=None, seconds=60,
+             unanswered=None):
         def finished(bus, result):
             try:
                 reply = bus.call_finish(result).unpack()
@@ -318,7 +479,9 @@ class Modem:
                 message = Gio.DBusError.get_remote_error(error) or "timeout"
                 Gio.DBusError.strip_remote_error(error)
                 log(f"{interface}.{method}: {message}: {error.message}")
-                if failed:
+                if unanswered and message in ("timeout", "org.freedesktop.DBus.Error.NoReply"):
+                    unanswered()
+                elif failed:
                     failed(reason(error))
                 return
             if done:
@@ -350,6 +513,8 @@ class Modem:
             self.path = path
             for call in list(self.calls):
                 self.call_ended(call)
+            for signal in self.receiving.values():
+                self.bus.signal_unsubscribe(signal)
             self.receiving.clear()
             self.saved.clear()
             if path:
@@ -410,16 +575,18 @@ class Modem:
         def read(values):
             if values.get("State") != SMS_RECEIVED:
                 if values.get("State") == 2 and path not in self.receiving:
-                    # The parts of a long text arrive one by one.
-                    self.receiving.add(path)
+                    # The parts of a long text arrive one by one, the last one perhaps just now.
                     self.watch_text(path)
+                    self.read_text(path)
                 return
-            self.receiving.discard(path)
+            if path in self.receiving:
+                self.bus.signal_unsubscribe(self.receiving.pop(path))
             if path not in self.saved:
                 self.save_text(values)
                 self.saved.add(path)
             # Only now, since a text that was not saved must stay on the modem.
-            self.delete_text(self.path, path)
+            if self.courier.store.lasting:
+                self.delete_text(self.path, path)
         self.call(path, PROPERTIES, "GetAll", GLib.Variant("(s)", (SMS,)), read)
 
     def save_text(self, values):
@@ -439,41 +606,65 @@ class Modem:
     def watch_text(self, path):
         def changed(_bus, _sender, _path, _interface, _member, values):
             if values.unpack()[1].get("State") == SMS_RECEIVED:
-                self.bus.signal_unsubscribe(signal)
                 self.read_text(path)
-        signal = self.bus.signal_subscribe(MM, PROPERTIES, "PropertiesChanged", path, None,
-                                           Gio.DBusSignalFlags.NONE, changed)
+        self.receiving[path] = self.bus.signal_subscribe(
+            MM, PROPERTIES, "PropertiesChanged", path, None, Gio.DBusSignalFlags.NONE, changed)
 
     def send_text(self, number, body, finished):
+        """`finished` gets the new status of the text, and what went wrong."""
+        def failed(error):
+            finished("failed", error)
         problem = self.problem(MESSAGING)
         if problem:
-            finished(problem)
+            failed(problem)
             return
         modem = self.path
 
         def created(path):
-            def ended(error):
+            def ended(*result):
                 self.call(modem, MESSAGING, "Delete", GLib.Variant("(o)", (path,)))
-                finished(error)
-            self.call(path, SMS, "Send", done=lambda: ended(""), failed=ended, seconds=120)
+                finished(*result)
+            self.call(path, SMS, "Send", seconds=120, done=lambda: ended("sent"),
+                      failed=lambda error: ended("failed", error), unanswered=lambda: ended("unknown"))
         self.call(modem, MESSAGING, "Create", GLib.Variant("(a{sv})", ({
             "number": GLib.Variant("s", number), "text": GLib.Variant("s", body)},)),
-            created, finished)
+            created, failed)
 
     # Calls
 
+    def tries_emergencies(self):
+        return VOICE in self.properties.get("features", ())
+
     def dial(self, number):
+        emergency = number in EMERGENCY and self.tries_emergencies()
         problem = self.problem(VOICE)
-        if problem and not (number in EMERGENCY and VOICE in self.properties.get("features", ())):
+        if problem and not emergency:
             raise ValueError(problem)
+        if self.dialing:
+            raise ValueError("This call is just starting.")
         if self.calls:
             raise ValueError("End the current call first.")
+        self.dialing, modem = True, self.path
+
+        def failed(error):
+            self.dialing = False
+            self.courier.failed(error)
 
         def created(path):
+            self.dialing = False
             self.add_call(path)
             self.call(path, CALL, "Start", failed=self.courier.failed)
-        self.call(self.path, VOICE, "CreateCall", GLib.Variant("(a{sv})", ({
-            "number": GLib.Variant("s", number)},)), created, self.courier.failed)
+
+        def create(*_):
+            self.call(modem, VOICE, "CreateCall", GLib.Variant("(a{sv})", ({
+                "number": GLib.Variant("s", number)},)), created, failed)
+        if emergency and self.properties.get("PowerState", RADIO_ON) != RADIO_ON:
+            self.courier.failed("Turning the cellular radio on for this call…")
+            # ModemManager refuses this in some states, or is slow. The call is tried even so.
+            self.call(modem, MODEM, "SetPowerState", GLib.Variant("(u)", (RADIO_ON,)), create, create,
+                      seconds=self.RADIO_PATIENCE)
+        else:
+            create()
 
     def add_call(self, path):
         if path in self.calls:
@@ -654,20 +845,91 @@ class PlainText(html.parser.HTMLParser):
         return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
-def mail_text(message):
-    part = message.get_body(preferencelist=("plain", "html"))
-    text = ""
-    if part is not None:
+def whole(text):
+    """Broken mail can hold halves of characters, which nothing can store or show."""
+    try:
+        data = text.encode("utf-8", "surrogateescape")  # Bytes that were never decoded become text.
+    except UnicodeEncodeError:
+        data = text.encode("utf-8", "replace")
+    return data.decode("utf-8", "replace")
+
+
+class Reading(email.policy.EmailPolicy):
+    """Reads mail with malformed headers too. Python's parser fails at them in many ways."""
+
+    def header_fetch_parse(self, name, value):
+        value = re.sub(r"[\r\n]", "", whole(value[:MAX_HEADER])).strip()
         try:
-            text = part.get_content()
-        except (LookupError, UnicodeError):
-            text = (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
-        if part.get_content_subtype() == "html":
-            reader = PlainText()
-            reader.feed(text)
-            reader.close()
-            text = reader.text()
-    text = text.replace("\r\n", "\n").strip()
+            return super().header_fetch_parse(name, value)
+        except Exception:
+            return value
+
+
+READING = Reading()
+MESSAGE_ID = re.compile(r"<[!-;=?-~]{1,900}>")
+
+
+def header(message, name):
+    return " ".join(str(message[name] or "").split())
+
+
+def address_in(message, name):
+    """The name and address in a header, or two empty texts."""
+    try:
+        return email.utils.parseaddr(header(message, name))
+    except Exception:  # For example hundreds of comments, one in the other.
+        return "", ""
+
+
+def message_ids(message, name):
+    """The ids in a header, as they were written."""
+    return MESSAGE_ID.findall(next((value for one, value in message.raw_items() if one.lower() == name), ""))
+
+
+def file_name(part):
+    try:
+        return whole(part.get_filename() or "")
+    except (LookupError, ValueError):  # Nobody knows its character set.
+        return ""
+
+
+def parts_of(part, depth=0):
+    """Which parts of a mail to show as text, and which to list as files. Text with a file name is both."""
+    kind = part.get_content_type()
+    if kind.startswith("multipart/") and part.is_multipart() and depth < 20:
+        found = [parts_of(one, depth + 1) for one in part.get_payload()]
+        files = [one for _, files in found for one in files]
+        if kind != "multipart/alternative":
+            return [one for texts, _ in found for one in texts], files
+        # The same text in several forms, the richest one last. A form that Courier cannot show is no file.
+        files = [one for one in files if one.get_content_maintype() != "text" or file_name(one) or
+                 one.get_content_disposition() == "attachment" or one.get_content_subtype() == "calendar"]
+        forms = [texts for texts, _ in found if texts]
+        plain = [texts for texts in forms if texts[0].get_content_subtype() != "html"]
+        return next((texts for texts in plain + forms[::-1] if any(map(part_text, texts))), []), files
+    shown = part.get_content_disposition() != "attachment" and not part.is_multipart() and \
+        kind.startswith(("text/plain", "text/html", "multipart/"))
+    return [part] if shown else [], [] if shown and not file_name(part) else [part]
+
+
+def part_text(part):
+    data = part.get_payload(decode=True) or b""
+    try:
+        charset = part.get_content_charset("utf-8")
+        # This one is for the names of servers. Python needs an hour for a large text in it.
+        text = data.decode("utf-8" if "punycode" in charset else charset, "replace")
+    except (LookupError, ValueError):  # Nobody knows this character set.
+        text = data.decode("utf-8", "replace")
+    if part.get_content_subtype() == "html":
+        reader = PlainText()
+        reader.feed(text)
+        reader.close()
+        text = reader.text()
+    return whole(text).replace("\r\n", "\n").strip()
+
+
+def mail_text(message):
+    text = "\n\n".join(filter(None, map(part_text, parts_of(message)[0])))
     if len(text) > MAX_BODY:
         text = text[:MAX_BODY] + "\n\n[The rest of this email is not shown]"
     return text or "[This email has no text]"
@@ -676,38 +938,29 @@ def mail_text(message):
 def attachments(message):
     """Name and contents of every attached file, in an order that does not change."""
     found = []
-    try:
-        parts = list(message.iter_attachments())
-    except (AttributeError, KeyError, ValueError):  # a malformed multipart
-        return found
-    for part in parts:
-        if part.get_content_type() == "message/rfc822":
-            data = b"".join(inner.as_bytes() for inner in part.get_payload())
+    for part in parts_of(message)[1]:
+        if part.is_multipart():  # Another email, whose headers must stay as they are.
+            policy = part.policy.clone(refold_source="none", utf8=True)
+            data = b"".join(one.as_bytes(policy=policy) for one in part.get_payload())
         else:
             data = part.get_payload(decode=True) or b""
-        name = part.get_filename() or f"attachment{mimetypes.guess_extension(part.get_content_type()) or ''}"
+        name = file_name(part) or f"attachment{mimetypes.guess_extension(part.get_content_type()) or ''}"
         found.append((name, data))
     return found
 
 
 def read_header(raw, uid, seen):
-    message = email.message_from_bytes(raw, policy=email.policy.default)
-
-    def header(name):
-        try:
-            return " ".join(str(message[name] or "").split())
-        except (ValueError, IndexError, AttributeError):  # malformed headers
-            return ""
-    name, address = email.utils.parseaddr(header("From"))
+    message = email.message_from_bytes(raw, policy=READING)
+    name, address = address_in(message, "From")
     try:
-        date = email.utils.parsedate_to_datetime(header("Date"))
+        date = email.utils.parsedate_to_datetime(header(message, "Date"))
         # A date without a time zone, or with -0000, is in UTC.
         at = (date if date.tzinfo else date.replace(tzinfo=timezone.utc)).timestamp()
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # Python fails at malformed dates in many ways.
         at = time.time()
     # A date in the future would hold a mail at the top for ever.
     return {"uid": uid, "name": name or address or "Unknown sender", "address": address,
-            "subject": header("Subject") or "(no subject)", "at": min(at, time.time()), "seen": seen}
+            "subject": header(message, "Subject") or "(no subject)", "at": min(at, time.time()), "seen": seen}
 
 
 class Account:
@@ -744,6 +997,11 @@ class Account:
     def token_login(user, token):
         return f"user={user}\x01auth=Bearer {token}\x01\x01"
 
+    @staticmethod
+    def password_login(user, password):
+        """For passwords that are not ASCII, which Python's own sign-in cannot send."""
+        return f"\0{user}\0{password}".encode()
+
     def imap(self):
         host, port, secure = self.server("Imap", 993, 143)
         context = ssl.create_default_context()
@@ -756,8 +1014,10 @@ class Account:
         how, secret = self.secret("imap")
         if how == "token":
             server.authenticate("XOAUTH2", lambda _: self.token_login(user, secret).encode())
-        else:
+        elif secret.isascii():
             server.login(user, secret)
+        else:
+            server.authenticate("PLAIN", lambda _: self.password_login(user, secret))
         # Servers offer more after signing in, and imaplib only asks before.
         server.capabilities = tuple(checked(server.capability())[-1].decode().upper().split())
         return server
@@ -777,8 +1037,14 @@ class Account:
                 server.ehlo_or_helo_if_needed()
                 server.auth("XOAUTH2", lambda challenge=None: self.token_login(user, secret)
                             if challenge is None else "")
-            else:
+            elif secret.isascii():
                 server.login(user, secret)
+            else:
+                server.ehlo_or_helo_if_needed()
+                code, answer = server.docmd("AUTH", "PLAIN " + base64.b64encode(
+                    self.password_login(user, secret)).decode())
+                if code != 235:
+                    raise smtplib.SMTPAuthenticationError(code, answer)
         return server
 
 
@@ -793,10 +1059,66 @@ def checked(reply):
 def special_folder(server, use):
     """Finds the Sent or Trash folder, whatever its name in this language."""
     for line in checked(server.list()):
+        if isinstance(line, tuple):  # Servers may send unusual names apart from the line, unquoted.
+            name = re.sub(rb'(["\\])', rb"\\\1", line[1])
+            line = line[0].rpartition(b"{")[0] + b'"' + name + b'"'
         match = re.fullmatch(rb'\(([^)]*)\) (?:"[^"]*"|NIL) (.+)', line or b"")
         if match and use.lower() in match[1].lower().split():
-            return match[2].decode()
+            return match[2]
     return None
+
+
+def in_pieces(send):
+    """Python's time limit is for all of the data, too little for a large email on a slow connection.
+    This way each piece of it may take as long."""
+    def send_all(data):
+        for start in range(0, len(data), PIECE_BYTES):
+            send(data[start:start + PIECE_BYTES])
+    return send_all
+
+
+class Unconfirmed(Exception):
+    """An email was sent as a whole, but the server did not say that it has taken it."""
+
+
+def hand_in(server, message, sender, recipients):
+    """Gives an email to the server. Returns who was refused."""
+    # Phones often change networks. A connection that is dead now would be noticed only after the wait.
+    server.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for option, value in ((socket.TCP_KEEPIDLE, 30), (socket.TCP_KEEPINTVL, 10),
+                          (socket.TCP_USER_TIMEOUT, 60_000)):
+        server.sock.setsockopt(socket.IPPROTO_TCP, option, value)
+    send, complete = in_pieces(server.send), False
+
+    def follow(data):
+        nonlocal complete
+        if server.sock:
+            server.sock.settimeout(NETWORK_SECONDS)
+        send(data)
+        if isinstance(data, bytes):  # This was the email. Commands are text.
+            complete = True
+            server.sock.settimeout(CONFIRM_SECONDS)
+    server.send = follow
+    try:
+        return server.send_message(message, sender, recipients)
+    except OSError as error:  # So are the errors of smtplib.
+        if not complete or isinstance(error, smtplib.SMTPResponseException):
+            raise
+        log(f"unconfirmed: {type(error).__name__}: {error}")
+        raise Unconfirmed("The mail server did not confirm this email. It may have arrived, "
+                          "so ask before you send it again.") from error
+
+
+class Ids(email.headerregistry.UnstructuredHeader):
+    """The ids of other emails. Python would encode long ones, and nobody would know them any more."""
+
+    def fold(self, *, policy):
+        return f"{self.name}: {(policy.linesep + ' ').join(self.split())}{policy.linesep}"
+
+
+HEADERS = email.headerregistry.HeaderRegistry()
+HEADERS.map_to_type("in-reply-to", Ids)
+HEADERS.map_to_type("references", Ids)
 
 
 class Worker(threading.Thread):
@@ -842,6 +1164,7 @@ class Mail(Worker):
     def __init__(self, courier, bus):
         super().__init__(courier, "mail")
         self.bus = bus
+        self.known = {}  # The headers in each account's inbox, and the numbering of their ids.
 
     def accounts(self):
         reply = self.bus.call_sync(
@@ -888,28 +1211,51 @@ class Mail(Worker):
                 problems.append(f"{account.address}: {message}")
         GLib.idle_add(self.courier.mail_synced, "\n".join(problems))
 
+    @staticmethod
+    def enter(server, mail=None, readonly=False):
+        """Opens the inbox. Returns how many emails it holds, and the numbering of their ids."""
+        count = checked(server.select("INBOX", readonly=readonly))[-1]
+        validity = (server.response("UIDVALIDITY")[1][0] or b"0").decode()
+        if mail and (mail.get("validity") or validity) != validity:
+            # The server has numbered its emails anew, so this id belongs to another one now.
+            raise ValueError("This email is no longer in the inbox.")
+        return int(count or 0), validity
+
+    @staticmethod
+    def newest(server, count):
+        """The ids of the newest emails, and whether they have been read."""
+        found, step = {}, MAIL_LIMIT
+        while count > 0 and len(found) < MAIL_LIMIT:
+            # Some programs only mark emails as deleted, so it may be necessary to look further back.
+            for line in checked(server.fetch(f"{max(1, count - step + 1)}:{count}", "(UID FLAGS)")):
+                uid = re.search(rb"\bUID (\d+)", line) if isinstance(line, bytes) else None
+                if uid and b"\\deleted" not in line.lower():
+                    found[int(uid[1])] = b"\\seen" in line.lower()
+            count, step = count - step, step * 2
+        return dict(sorted(found.items())[-MAIL_LIMIT:])
+
     def inbox(self, account):
         server = account.imap()
         try:
-            checked(server.select("INBOX", readonly=True))
-            validity = (server.response("UIDVALIDITY")[1] or [b"0"])[0].decode()
-            uids = [int(uid) for uid in (checked(server.uid("SEARCH", "UNDELETED"))[0] or b"").split()]
-            uids = sorted(uids)[-MAIL_LIMIT:]
-            headers = []
-            if uids:
+            count, validity = self.enter(server, readonly=True)
+            seen = self.newest(server, count)
+            numbering, headers = self.known.get(account.id, (None, {}))
+            headers = {uid: one for uid, one in headers.items() if uid in seen and numbering == validity}
+            if len(headers) < len(seen):
                 data = checked(server.uid(
-                    "FETCH", ",".join(map(str, uids)),
-                    "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"))
+                    "FETCH", ",".join(str(uid) for uid in seen if uid not in headers),
+                    "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"))
                 for index, item in enumerate(data):
                     if not isinstance(item, tuple):
                         continue
                     after = data[index + 1] if index + 1 < len(data) else b""
-                    # Servers may put the UID and flags behind the header.
+                    # Servers may put the UID behind the header.
                     about = item[0] + (after if isinstance(after, bytes) else b"")
                     uid = re.search(rb"\bUID (\d+)", about)
                     if uid:
-                        headers.append(read_header(item[1], int(uid[1]), b"\\Seen" in about))
-            return validity, headers, uids
+                        headers[int(uid[1])] = read_header(item[1], int(uid[1]), False)
+            self.known[account.id] = validity, headers
+            return validity, [{**headers[uid], "seen": seen[uid]} for uid in seen if uid in headers], list(seen)
         finally:
             self.leave(server)
 
@@ -931,35 +1277,41 @@ class Mail(Worker):
             raise ValueError("This email is too large to open here.")
         data = checked(server.uid("FETCH", uid, "(BODY.PEEK[])"))
         raw = next(item[1] for item in data if isinstance(item, tuple))
-        return email.message_from_bytes(raw, policy=email.policy.default)
+        return email.message_from_bytes(raw, policy=READING)
 
     def open(self, mail):
         server = self.account(mail["account"]).imap()
         try:
-            checked(server.select("INBOX"))
+            self.enter(server, mail)
             message = self.fetch(server, mail)
             body = mail_text(message)
             files = [(name, len(data)) for name, data in attachments(message)]
-            answer = email.utils.parseaddr(str(message["Reply-To"] or message["From"] or ""))[1]
-            identifier = str(message["Message-ID"] or "").strip()
-            reply = {"to": answer or mail["address"], "id": identifier,
-                     "references": " ".join(f"{message['References'] or ''} {identifier}".split())}
-            GLib.idle_add(self.courier.mail_opened, mail["id"], body, json.dumps(reply), files)
+            if len(files) > MAX_FILES:
+                body += f"\n\n[{len(files) - MAX_FILES} more files are not listed]"
+            answer = address_in(message, "Reply-To")[1] or address_in(message, "From")[1]
+            identifier = message_ids(message, "message-id")[:1]
+            thread = message_ids(message, "references") + identifier
+            reply = {"to": answer or mail["address"], "id": "".join(identifier),
+                     "references": " ".join(thread[:1] + thread[1:][-20:])}
+            GLib.idle_add(self.courier.mail_opened, mail["id"], body, json.dumps(reply), files[:MAX_FILES])
             checked(server.uid("STORE", str(mail["uid"]), "+FLAGS", r"(\Seen)"))
         finally:
             self.leave(server)
 
-    def save_file(self, mail, place):
+    def save_file(self, mail, file):
         server = self.account(mail["account"]).imap()
         try:
-            checked(server.select("INBOX", readonly=True))
+            self.enter(server, mail, readonly=True)
             files = attachments(self.fetch(server, mail))
         finally:
             self.leave(server)
-        if not 0 <= place < len(files):
+        # Older versions numbered the files in another way.
+        places = [place for place, (name, data) in enumerate(files)
+                  if (safe_name(name), len(data)) == (file["name"], file["size"])]
+        if not places:
             raise ValueError("This attachment is no longer there.")
-        path = save_new(downloads_folder(), *files[place])
-        GLib.idle_add(self.courier.file_saved, path)
+        path = save_new(downloads_folder(), *files[file["place"] if file["place"] in places else places[0]])
+        GLib.idle_add(self.courier.file_saved, mail["id"], path)
 
     def delete(self, mail):
         server = self.account(mail["account"]).imap()
@@ -967,7 +1319,7 @@ class Mail(Worker):
             trash = special_folder(server, rb"\Trash")
             if not trash:
                 raise ValueError("This account has no Trash folder, so nothing was deleted.")
-            checked(server.select("INBOX"))
+            self.enter(server, mail)
             uid = str(mail["uid"])
             if "MOVE" in server.capabilities:
                 checked(server.uid("MOVE", uid, trash))
@@ -983,7 +1335,7 @@ class Mail(Worker):
     def send(self, request, reply):
         account = self.account(request["account"])
         message = email.message.EmailMessage(
-            policy=email.policy.SMTP.clone(cte_type="7bit"))
+            policy=email.policy.SMTP.clone(cte_type="7bit", header_factory=HEADERS))
         recipients = [address for _, address in email.utils.getaddresses([request["to"]]) if address]
         if not recipients or not all(re.fullmatch(r"[^@\s]+@[^@\s]+", address) for address in recipients):
             raise ValueError("Enter an email address to send to.")
@@ -992,23 +1344,28 @@ class Mail(Worker):
         message["Subject"] = " ".join(request["subject"].split())
         message["Date"] = email.utils.localtime()
         message["Message-ID"] = email.utils.make_msgid(domain=account.address.rpartition("@")[2])
-        if reply.get("id"):
-            message["In-Reply-To"] = reply["id"]
-            message["References"] = reply["references"]
+        if original := MESSAGE_ID.findall(reply.get("id", "")):
+            message["In-Reply-To"] = original[0]
+            message["References"] = " ".join(MESSAGE_ID.findall(reply["references"]))
         message.set_content(request["body"])
-        total = 0
-        for name in request.get("files", []):
-            path = Path(name)
-            data = path.read_bytes()
-            total += len(data)
-            if total > MAX_ATTACHED_BYTES:
-                raise ValueError("The attachments are larger than 20 MB together.")
+        files = [Path(name) for name in request.get("files", [])]
+        for path in files:
+            if not path.is_file():
+                raise ValueError(f"{path.name} is no longer there.")
+        if sum(path.stat().st_size for path in files) > MAX_ATTACHED_BYTES:
+            raise ValueError("The attachments are larger than 20 MB together.")
+        for path in files:
             kind, encoding = mimetypes.guess_type(path.name)
-            kind = kind if kind and not encoding else "application/octet-stream"
-            message.add_attachment(data, *kind.split("/", 1), filename=path.name)
+            # A saved email of type message/rfc822 must not be encoded, so many could not read it.
+            if not kind or encoding or kind.startswith("message/"):
+                kind = "application/octet-stream"
+            message.add_attachment(path.read_bytes(), *kind.split("/", 1), filename=path.name)
         server = account.smtp()
         try:
-            refused = server.send_message(message, account.address, recipients)
+            refused = hand_in(server, message, account.address, recipients)
+        except Unconfirmed as error:
+            GLib.idle_add(self.courier.mail_unconfirmed, str(error))
+            return
         finally:
             try:
                 server.quit()
@@ -1032,6 +1389,7 @@ class Mail(Worker):
             folder = special_folder(server, rb"\Sent")
             if not folder:
                 raise ValueError("there is no Sent folder")
+            server.send = in_pieces(server.send)
             checked(server.append(folder, r"(\Seen)", None, message.as_bytes()))
         finally:
             Mail.leave(server)
@@ -1039,8 +1397,15 @@ class Mail(Worker):
 
 def card_texts(data):
     """The cards of a vCard file, which can hold any number of them."""
-    text = data.decode("utf-8-sig", errors="replace")
-    return re.findall(r"^BEGIN:VCARD\s*$.*?^END:VCARD\s*$", text, re.S | re.M | re.I)
+    cards, card = [], []
+    for line in data.decode("utf-8-sig", errors="replace").split("\n"):
+        words = line.rstrip().upper()
+        if card or words == "BEGIN:VCARD":
+            card.append(line)
+        if card and words == "END:VCARD":
+            cards.append("\n".join(card))
+            card = []
+    return cards
 
 
 class AddressBook(Worker):
@@ -1218,28 +1583,29 @@ class AddressBook(Worker):
 class Courier:
     def __init__(self, loop, output=sys.stdout):
         self.loop, self.output = loop, output
-        self.store = Store(data_folder())
         self.accounts, self.names = None, {}
         self.mail_problem, self.pending = "", False
-        self.ring = None
+        self.ring = self.save_timer = None
         self.keyring_locked = False
         self.sound = CallSound(self)
-        self.modem = self.mail = self.people = self.session = None
+        self.modem = self.mail = self.outbox = self.people = self.session = None
         try:
             self.modem = Modem(self, Gio.bus_get_sync(Gio.BusType.SYSTEM, None))
         except GLib.Error as error:
             log(f"no system bus: {error.message}")
         try:
             self.session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            self.mail = Mail(self, self.session)
-            self.mail.start()
+            # Others can be read while an email takes long to send.
+            self.mail, self.outbox = (Mail(self, self.session) for _ in range(2))
             self.people = AddressBook(self)
-            self.people.start()
+            for worker in (self.mail, self.outbox, self.people):
+                worker.start()
             self.session.signal_subscribe(GOA, None, None, None, None, Gio.DBusSignalFlags.NONE,
                                           lambda *_: self.accounts_changed())
         except GLib.Error as error:
             log(f"no session bus: {error.message}")
         self.accounts_timer = None
+        self.store = Store(data_folder(), self.storage_trouble)
         for draft in self.store.rows("SELECT value FROM drafts"):
             self.emit({"event": "drafts", "drafts": json.loads(draft["value"])})
         self.refresh()
@@ -1262,13 +1628,33 @@ class Courier:
     def name(self, number):
         return self.names.get(number_key(number), "")
 
+    def storage_trouble(self, message):
+        self.failed(message)
+        if not self.save_timer:
+            self.save_timer = GLib.timeout_add_seconds(STORAGE_SECONDS, self.save_all)
+
+    def save_all(self):
+        if not self.store.lasting and not self.store.save_all():
+            return True
+        self.save_timer = None
+        if self.modem:
+            self.modem.list_texts()  # Those that it had to keep until now can go.
+        return False
+
     def send_state(self):
+        def listed(read):
+            try:
+                return read()
+            except sqlite3.Error as error:  # A call must be shown even so.
+                log(f"a list cannot be read: {error}")
+                return []
         self.pending = False
         modem = self.modem
         call = modem.shown_call() if modem else None
         self.emit({
             "event": "state",
             "call_problem": modem.problem(VOICE) if modem else "Calls are unavailable in this session.",
+            "tries_emergencies": bool(modem and modem.tries_emergencies()),
             "text_problem": modem.problem(MESSAGING) if modem else "Texts are unavailable in this session.",
             "mail_problem": self.mail_problem,
             "keyring_locked": self.keyring_locked,
@@ -1277,10 +1663,10 @@ class Courier:
                 "path": call["path"], "number": call["number"], "name": self.name(call["number"]),
                 "state": call["state"], "answered": call["answered"], **self.sound.state},
             "calls": [{**row, "name": self.name(row["number"]), "when": when(row["at"])}
-                      for row in self.store.calls()],
+                      for row in listed(self.store.calls)],
             "threads": [{**row, "name": self.name(row["number"]), "when": when(row["at"])}
-                        for row in self.store.threads()],
-            "mails": [{**row, "when": when(row["at"])} for row in self.store.mails()],
+                        for row in listed(self.store.threads)],
+            "mails": [{**row, "when": when(row["at"])} for row in listed(self.store.mails)],
         })
         return False
 
@@ -1325,7 +1711,7 @@ class Courier:
             call["number"] or "Unknown", call["incoming"], call["at"], answered,
             int(time.time() - call["answered"]) if answered else 0, not missed)
         if not self.modem.calls and not answered:
-            ask_screen("tabula-rest")
+            ask_screen("rest")
         if missed:
             self.notify("Missed call", self.name(call["number"]) or call["number"] or "Unknown number")
         self.calls_changed()
@@ -1336,7 +1722,7 @@ class Courier:
         ringing = any(call["state"] == "incoming" for call in calls) and \
             not any(call["state"] == "active" for call in calls)
         if ringing and self.ring is None:
-            ask_screen("tabula-wake")
+            ask_screen("wake")
             self.play_ring()
         elif not ringing and self.ring is not None:
             ring, self.ring = self.ring, None
@@ -1405,34 +1791,71 @@ class Courier:
             self.mail_problem = ""
         self.changed()
 
-    def file_saved(self, path):
+    def file_saved(self, identifier, path):
         try:
             kind = app_open.request_for(str(path))["kind"]
         except ValueError:
             kind = ""
-        self.emit({"event": "file", "path": str(path), "name": path.name, "kind": kind})
+        self.emit({"event": "file", "mail": identifier, "path": str(path), "name": path.name, "kind": kind})
 
     def mail_opened(self, identifier, body, reply, files):
-        for place, (name, size) in enumerate(files):
-            self.store.run("INSERT OR REPLACE INTO files VALUES(?, ?, ?, ?)",
-                           identifier, place, safe_name(name), size)
-        self.store.run("UPDATE mails SET body = ?, reply = ?, seen = 1 WHERE id = ?",
-                       body, reply, identifier)
-        self.send_mail(identifier)
+        self.store.keep_mail(identifier, body, reply, [(safe_name(name), size) for name, size in files])
+        self.show_mail(identifier)
         self.changed()
 
-    def send_mail(self, identifier):
-        for mail in self.store.rows("SELECT * FROM mails WHERE id = ?", identifier):
-            reply = json.loads(mail["reply"] or "{}")
-            self.emit({"event": "mail", "id": mail["id"], "body": mail["body"],
-                       "reply_to": reply.get("to", mail["address"]),
-                       "files": self.store.rows(
-                           "SELECT name, size FROM files WHERE mail = ? ORDER BY place", identifier)})
+    def open_mail(self, identifier):
+        """Ends in a `mail` or a `mail_unopened`, whatever happens, because the shell waits for one."""
+        failed = functools.partial(self.mail_unopened, identifier)
+        try:
+            mail = self.stored_mail(identifier)
+            if mail["body"] is None:
+                self.need_mail().do(self.mail.open, mail, failed=failed)
+            else:
+                self.show_mail(identifier)
+        except ValueError as error:
+            failed(str(error))
+        except Exception as error:
+            log(f"open_mail: {type(error).__name__}: {error}")
+            failed("Something went wrong in Courier.")
+
+    def mail_unopened(self, identifier, message):
+        self.emit({"event": "mail_unopened", "id": identifier, "message": message})
+
+    def show_mail(self, identifier):
+        try:
+            mail = self.stored_mail(identifier)
+        except ValueError as error:  # It left the inbox while it was fetched.
+            return self.mail_unopened(identifier, str(error))
+        reply = json.loads(mail["reply"] or "{}")
+        self.emit({"event": "mail", "id": mail["id"], "body": mail["body"],
+                   "reply_to": reply.get("to", mail["address"]),
+                   "files": [{"name": file["name"], "size": file["size"]}
+                             for file in self.store.files(identifier)]})
 
     def mail_deleted(self, identifier):
         self.store.run("DELETE FROM mails WHERE id = ?", identifier)
         self.emit({"event": "mail_deleted", "id": identifier})
         self.changed()
+
+    def send_mail(self, request):
+        """Ends in one `mail_sent` or one `mail_failed`, whatever happens: the shell waits for it."""
+        try:
+            # The email that this answers may have left the inbox. Then its thread is lost, not the answer.
+            original = self.store.mail(request["reply"]) if request.get("reply") else None
+            reply = json.loads(original["reply"] or "{}") if original else {}
+            self.need_mail()
+            self.outbox.do(self.outbox.send, request, reply, failed=self.mail_failed)
+        except ValueError as error:
+            self.mail_failed(str(error))
+        except Exception as error:
+            log(f"send_mail: {type(error).__name__}: {error}")
+            self.mail_failed("Something went wrong in Courier. Try again.")
+
+    def mail_failed(self, message):
+        self.emit({"event": "mail_failed", "message": message})
+
+    def mail_unconfirmed(self, message):
+        self.emit({"event": "mail_failed", "message": message, "unsure": True})
 
     def mail_sent(self, note):
         self.emit({"event": "mail_sent", "note": note})
@@ -1444,10 +1867,10 @@ class Courier:
         self.changed()
 
     def stored_mail(self, identifier):
-        found = self.store.rows("SELECT * FROM mails WHERE id = ?", identifier)
-        if not found:
+        mail = self.store.mail(identifier)
+        if not mail:
             raise ValueError("This email is no longer in the inbox.")
-        return found[0]
+        return mail
 
     # Requests
 
@@ -1480,28 +1903,26 @@ class Courier:
         elif action == "keep_drafts":
             self.store.run("INSERT OR REPLACE INTO drafts VALUES(1, ?)", json.dumps(request["drafts"]))
         elif action == "open_file":
-            self.need_mail().do(self.mail.save_file, self.stored_mail(request["id"]), request["place"])
+            mail = self.stored_mail(request["id"])
+            files = self.store.files(mail["id"])
+            if not 0 <= request["place"] < len(files):
+                raise ValueError("This attachment is no longer there.")
+            self.need_mail().do(self.mail.save_file, mail, files[request["place"]])
         elif action == "read_thread":
             self.store.run("UPDATE texts SET seen = 1 WHERE key = ?", number_key(request["number"]))
             self.send_thread(request["number"])
             self.changed()
+        elif action == "notify":  # The shell knows whether anybody can see Courier.
+            self.notify("Courier", request["body"])
         elif action == "see_calls":
             self.store.run("UPDATE calls SET seen = 1 WHERE NOT seen")
             self.changed()
         elif action == "open_mail":
-            mail = self.stored_mail(request["id"])
-            if mail["body"] is None:
-                self.need_mail().do(self.mail.open, mail)
-            else:
-                self.send_mail(mail["id"])
+            self.open_mail(request["id"])
         elif action == "delete_mail":
             self.need_mail().do(self.mail.delete, self.stored_mail(request["id"]))
         elif action == "send_mail":
-            reply = {}
-            if request.get("reply"):
-                reply = json.loads(self.stored_mail(request["reply"])["reply"] or "{}")
-            self.need_mail().do(self.mail.send, request, reply, failed=lambda message: self.emit(
-                {"event": "mail_failed", "message": message}))
+            self.send_mail(request)
         elif action in ("save_person", "delete_person", "add_people"):
             if not self.people:
                 raise ValueError("Contacts are unavailable in this session.")
@@ -1544,22 +1965,28 @@ class Courier:
         if not body.strip():
             raise ValueError("Write a text first.")
         identifier = self.store.add_text(number, body, False, time.time(), "sending", True)
+        # Until now it was only where it had been typed.
+        self.emit({"event": "text_taken", "key": number_key(number), "number": number,
+                   "name": self.name(number), "body": body})
         self.hand_over(identifier, number, body)
 
     def retry_text(self, identifier):
         found = self.store.rows("""SELECT number, body FROM texts WHERE id = ?
                                    AND status IN ('failed', 'unknown')""", identifier)
         if found:  # Two quick taps must not send it twice.
-            self.store.run("UPDATE texts SET status = 'sending', at = ? WHERE id = ?",
+            self.store.run("UPDATE texts SET status = 'sending', seen = 1, at = ? WHERE id = ?",
                            time.time(), identifier)
             self.hand_over(identifier, found[0]["number"], found[0]["body"])
 
     def hand_over(self, identifier, number, body):
-        def finished(error):
-            self.store.run("UPDATE texts SET status = ? WHERE id = ?",
-                           "failed" if error else "sent", identifier)
-            if error:
-                self.failed(f"The text was not sent. {error}")
+        def finished(status, error=""):
+            self.store.run("UPDATE texts SET status = ?, seen = ? WHERE id = ?",
+                           status, status == "sent", identifier)
+            who = self.name(number) or number
+            if status == "failed":
+                self.failed(f"The text to {who} was not sent. {error}")
+            elif status == "unknown":
+                self.failed(f"The modem did not answer. The text to {who} may have been sent.")
             self.send_thread(number)
             self.changed()
         self.send_thread(number)
@@ -1567,7 +1994,7 @@ class Courier:
         if self.modem:
             self.modem.send_text(number, body, finished)
         else:
-            finished("Texts are unavailable in this session.")
+            finished("failed", "Texts are unavailable in this session.")
 
 
 class Links:
@@ -1575,56 +2002,20 @@ class Links:
 
     def __init__(self, courier):
         self.courier = courier
-        self.path = app_open.courier_socket_path()
-        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            self.server.bind(str(self.path))
-        except OSError as error:
-            if error.errno != errno.EADDRINUSE or not self.stale():
-                raise
-            self.path.unlink()
-            self.server.bind(str(self.path))
-        self.path.chmod(0o600)
-        self.server.listen(4)
-        GLib.io_add_watch(self.server.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, self.accept)
+        self.path = app_open.runtime_socket("tabula-courier.sock")
+        self.server = app_open.listen(self.path)
+        GLib.io_add_watch(self.server.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, self.asked)
 
-    def stale(self):
-        if not stat.S_ISSOCK(self.path.lstat().st_mode):
-            return False
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-            try:
-                probe.connect(str(self.path))
-            except ConnectionRefusedError:
-                return True
-        return False
-
-    def accept(self, *_):
-        connection, _ = self.server.accept()
-        with connection:
-            connection.settimeout(1)
-            try:
-                _, uid, _ = struct.unpack("3i", connection.getsockopt(
-                    socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
-                if uid != os.getuid():
-                    raise ValueError("This link belongs to a different user.")
-                data = bytearray()
-                while not data.endswith(b"\n"):
-                    chunk = connection.recv(4096)
-                    if not chunk or len(data) + len(chunk) > app_open.MAX_REQUEST_BYTES:
-                        raise ValueError("Invalid link request.")
-                    data.extend(chunk)
-                request = app_open.request_for(json.loads(data)["uri"])
-                if request["kind"] not in app_open.COURIER_KINDS:
-                    raise ValueError("Courier does not open this kind of link.")
-                self.courier.emit(compose_from_uri(request["kind"], request["uri"]))
-                response = {"status": "accepted"}
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                response = {"error": str(error)}
-            try:
-                connection.sendall(json.dumps(response).encode() + b"\n")
-            except OSError as error:
-                log(f"link: {error}")
+    def asked(self, *_):
+        app_open.answer(self.server, self.open)
         return True
+
+    def open(self, request):
+        uri = request.get("uri")
+        request = app_open.request_for(uri if isinstance(uri, str) else "")
+        if app_open.SHELL_APPS.get(request["kind"]) != "courier":
+            raise ValueError("Courier does not open this kind of link.")
+        self.courier.emit(compose_from_uri(request["kind"], request["uri"]))
 
     def close(self):
         self.server.close()
