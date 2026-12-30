@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -90,6 +91,24 @@ class SessionTests(unittest.TestCase):
                 result = self.native_session()
                 self.assertIn("setpriv --reuid=mobile", self.called, result.stderr)
                 self.assertIn("error: ", result.stderr)
+
+    def test_the_camera_service_starts_as_root_where_it_is_installed(self):
+        self.native_session()
+        self.assertNotIn("camera-service", self.called)
+        self.assertFalse((self.phone / "var/log/tabula-camera.log").exists())
+        self.put("usr/local/lib/tabula-camera/bin/camera-service",
+                 f'#!/bin/sh\necho "camera-service $*" >> "{self.calls}"\necho listening\n').chmod(0o755)
+        self.assertNotIn("error: ", self.native_session().stderr)
+        # The service runs beside the session, so its line comes when it comes. That it was started at all
+        # says that root started it: the session's last step is to become the phone's user, and here that
+        # step is a stand-in that starts nothing.
+        log = self.phone / "var/log/tabula-camera.log"
+        deadline = time.monotonic() + 20
+        while "camera-service \n" not in self.calls.read_text() or not log.exists() or not log.read_text():
+            self.assertLess(time.monotonic(), deadline, self.calls.read_text())
+            time.sleep(0.02)
+        self.assertEqual(log.read_text(), "listening\n")
+        self.assertIn("setpriv --reuid=mobile", self.called)
 
     def test_desktop_does_not_start_without_the_screen(self):
         self.program("xhost", "exit 1")

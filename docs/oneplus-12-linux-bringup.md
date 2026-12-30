@@ -2454,8 +2454,9 @@ been tested with a real account, and Exchange is not supported. GTK portal servi
 are installed for native file selection and OpenURI operations.
 
 Courier's calls and texts work on the OnePlus 12, see
-[the modem](#the-modem-calls-and-texts-over-lte). Its cameras have no working Linux driver
-yet, so Vision says there that no camera was found.
+[the modem](#the-modem-calls-and-texts-over-lte). Its cameras run with Android's driver and
+camera service, see [the cameras](#the-cameras). Where those are not installed, Vision says that
+no camera was found.
 
 The X11 host tracks each private launch session after launcher exit and adopts
 orphaned descendants as a Linux child subreaper. Window/accessibility checks
@@ -3945,6 +3946,230 @@ without end, and Home no longer reacted. Local changes in `makepad/draw/src` pre
 (MSDF). Makepad computed them, and they took most of the room, but they were never shown.
 Courier draws only the part of a long email or text that is on the screen (`pieces()` in
 `src/list.rs`).
+
+### The cameras
+
+**The front camera and the main camera on the back gave photos and videos on 2026-12-30, in a
+trial by hand. The parts that give them to the Vision app are written, and have run on a PC and
+in an emulated phone only: nothing of them is tried on the phone yet.**
+
+No open driver knows this phone's camera sensors and its image processor. Android's driver and
+Android's camera service do, so Tabula uses both as the phone's own Android has them, read from
+slot B and never written. The parts are in `os/oneplus12/camera/`.
+
+- **The drivers** are loaded into Tabula's kernel, which is the kernel that Android runs:
+  `ipclite`, `synx-driver`, `smmu_proxy_dlkm` and `camera`. The 57 other modules that `camera.ko`
+  needs were loaded already when the cameras were tried. If one is missing, `camera-steps` names
+  it and loads nothing.
+- **The camera service** (`vendor.qti.camera.provider-service_64`) runs in a sealed corner of
+  Tabula, a container that `tabula-android` makes. Android's two service managers and its
+  graphics buffer service run there too, and so does `tabula-camera`, a program of our own. It
+  asks the service for pictures over the service's stable interface (camera provider and device,
+  version 2) and writes them into a pipe.
+- **Vision's service** (`scripts/vision-service.py`) runs as the phone's user and can do none of
+  this. It asks `camera-service.py`, which the session starts as root, over the socket
+  `/run/tabula-camera/socket`, and gets the reading end of the pipe: frames of 1280x720 (NV12)
+  and a note of how far the picture must be turned. Closing the connection switches the camera
+  off. One camera is on at a time.
+
+Until Vision asks for a camera, nothing is loaded and nothing runs but the service that listens.
+At the first request after a start of the phone, `camera-steps` does this:
+
+1. `check` attaches Android's partitions read-only and compares 25 files, the drivers and
+   programs that all of this relies on, with the checksums of the ones that the cameras were
+   tried with (`android-files.sha256`). With another Android the cameras stay off.
+2. It runs `seal` in the corner, which tries from inside what the corner must refuse. If one
+   thing is not refused, the cameras stay off.
+3. `drivers` waits until sound and the modem have finished starting, loads the four drivers and
+   waits for the stabilizer check to end (see the rules below). They stay loaded until the phone
+   restarts.
+
+At every request, `stream` makes sure that the cameras' devices are still root's alone and then
+runs the corner until Vision lets go of the camera, and `release` detaches the partitions again.
+
+Vision lets go by closing its end of the pipe: `tabula-camera` then closes the camera, and the
+corner ends by itself. When a call begins or the phone is switched off, `stream` is asked to end
+(TERM). It asks `tabula-camera` to close the camera, and ends the corner itself only if that is
+still there ten seconds later. Such a request can come twice at almost the same moment: when the
+phone is switched off, its start program asks every program, and the service asks its step. The
+shell (dash) then gives the command that is just ending, in what it does about the first
+request, the exit status from before that request. A test that held looked failed that way, and
+the step never asked anything of its corner: about once in ten thousand times on a PC, with two
+requests one right after the other. So what `stream` does about a request decides nothing by an
+exit status (`case` in place of `[ ... ] ||`), and `test-camera-steps.py` sends the second
+request at a chosen moment: before each command of what the step does about the first.
+
+**What the corner has.** Android's programs run in it as root, with these limits:
+
+- A file tree of its own: Android's `system`, `system_ext`, `vendor` and `odm`, its linker and
+  C library, and our programs, all read-only, and a folder in memory as `/data`. None of Tabula's
+  files are in it. What its programs leave in `/data` stays until the phone restarts, and they
+  are root there. So outside the corner that folder is root's alone, and neither the launcher nor
+  the service follows a link in it.
+- Processes of its own, and a network of its own with nothing in it, not even the connection of
+  a computer to itself. Nothing leaves the phone from there, and it cannot reach programs of
+  Tabula that listen on a socket without a file, as the X server does.
+- A `/dev` of its own with the camera drivers' devices, the memory for pictures, binder devices
+  of its own, Android's shared memory, and `null`, `zero`, `full`, `random`, `urandom` and `tty`.
+  No storage, no sound, no input and no kernel log.
+- `/sys` and `/proc/sys` are read-only. Of the rest of `/proc` it has its own processes and 26
+  entries of the kernel itself, such as `meminfo` (`proc-kept.h`). Everything else there is
+  covered, a folder by an empty one and a file by the null device. That is where the phone
+  maker's drivers put their own files: for the charger, the SIM cards, the loudspeakers'
+  amplifiers and the cameras' stabilizers among others. A driver can add such files whenever it
+  loads, so the launcher looks again ten times a second while the corner runs.
+- No sockets to the modem, the sound processor and the sensors. The kernel does not keep that
+  kind of socket (QRTR) to a network, so a system call filter refuses it, and with it the queues
+  of requests (io_uring) through which a socket can be opened without the call for one. No device
+  of the compute processor, and none of the secure world. The filter also refuses the call that
+  reads the kernel's log, which this kernel allows every program.
+- Few privileges: no driver loading, no mounting, no device nodes, no clock, no network settings,
+  no restart, and no opening of a file by its number, which would reach files outside the tree.
+
+**What Android's camera service needs there.** Each of these kept it from working:
+
+- Android's programs open their shared memory under a second name: `/dev/ashmem` followed by the
+  id of this start of the kernel. Without that node no camera opens ("Unable to stat ashmem
+  device"). The launcher makes it.
+- `persist.vendor.camera.enablePeripheralService=0`. Otherwise the service asks a helper of the
+  secure world whether a camera is locked there, every 300 ms and for ever, and never appears.
+- `persist.vendor.camera.disableCVPDriver=1`. Otherwise a step of the preview for motion analysis
+  opens `/dev/cvp`, whose driver Tabula does not load, and every frame comes back as an error.
+- `persist.vendor.camera.enableNCSService=0`. Otherwise the service tries for 36 seconds at each
+  start to reach the phone's motion sensors over QRTR. With it, the service answers about four
+  seconds after its start.
+- The phone maker's configuration says how faces are found in the preview. For every camera but
+  the front one that is a kind that runs on the compute processor, which Tabula leaves off: the
+  service ended itself at the first frame of a back camera ("BITML init failed, fatal!"). So the
+  corner gets its own version of `/odm/etc/camera/CameraHWConfiguration.config`, in which every
+  camera has the plain kind. `tabula-android run --instead FOLDER` lays it over Android's file in
+  the corner only.
+- The objects that the service calls back must carry the mark of Android's vendor half
+  (`-DBINDER_STABILITY_SUPPORT` and `include/android/binder_stability.h`). Without it every call
+  back is refused.
+- The service takes a request only at the pace of its frames, and never holds as many as it says
+  it can. `tabula-camera` sends one, looks at the pictures that have come, and sends the next.
+- The service ends itself when its caller has gone ("abort the provider"). That is its way, so
+  the corner is started for each use of a camera and ends with it.
+- Android's camera libraries name three of the phone maker's entries in `/proc`. `cam_kern_fb`
+  is the camera driver's: they report faults there, to a program that Tabula does not run. In the
+  corner it is the null device, which takes what is written and gives nothing back, as the real
+  one does. `boost_pool` and `oplus_scheduler`, where they would ask for memory and processor
+  time ahead of other programs, do not exist: no driver of this phone's Android makes them.
+
+The three settings are Android's own. `properties` holds them, and `preload.c`, which is loaded
+into every program of the corner, gives them out after those of Android's `build.prop` files.
+
+| File | Purpose |
+| --- | --- |
+| `tabula-android.c` | The launcher. `mount` attaches the partitions of slot B, `drivers` and `firmware` load driver modules from there and let the kernel find firmware files, `run` runs a program in the corner, and `release` detaches everything |
+| `preload.c` | Stands in for what a running Android offers its programs: the properties, SELinux and the log |
+| `proc-kept.h` | The entries of `/proc` that the corner keeps |
+| `seal.c` | Tries from inside what the corner must refuse, and says "seal: holds" only if everything was refused. None of its attempts could change anything if one were allowed |
+| `tabula-camera.cpp` | Our camera program. `list` says the cameras, `frames` takes some and says what they hold, and `stream` writes frames until its reader leaves or it is asked to stop. It never uses the flash |
+| `corner-start.sh` | Runs in the corner: starts Android's services, then our program |
+| `properties` | The three settings above |
+| `android-files.sha256` | The checksums of the 25 files of Android |
+| `camera-steps.sh` | The steps `check`, `drivers`, `stream` and `release` |
+| `86-tabula-camera.rules` | A udev rule that keeps the cameras' devices root's alone from the moment they appear |
+| `camera-service.py` | The service for Vision. It runs the steps, hands over the pipe, and switches the camera off |
+| `build-camera.sh` | Builds the bundle on a PC with Android's NDK. Its head says what else it needs |
+| `install-camera.sh` | Installs all of it from the bundle (`TABULA_CAMERA=/path/to/bundle` for `install-native.sh`). It loads no driver and starts nothing |
+
+The bundle holds the launcher, our three programs for the corner, and `ld.config.txt`, the list
+of where Android's programs find their libraries. The phone's Android writes that list for itself
+(`linkerconfig`), so it is not in this repository. The service's log is
+`/var/log/tabula-camera.log`. The logs of the corner are in `/run/tabula-camera/log`, in memory.
+To keep the cameras off, move `/usr/local/lib/tabula-camera/bin/camera-service` away.
+
+Rules that protect the phone:
+
+- **Never interrupt the stabilizer check, and never restart the phone while it runs.** When
+  `camera.ko` loads, it compares the firmware of the tele camera's stabilizer with its own copy,
+  as it does at every start of Android, and writes it again only if the two differ. On
+  2026-12-30 both had the same version, also the focus motor's, and nothing was written.
+  `camera-steps drivers` waits up to forty seconds for the end of the check and uses no camera
+  before. If the check has not ended by then, Vision says so, and that the phone must not be
+  restarted or switched off meanwhile. The next try looks again.
+- **Never write to slot B, and do not update the Android there.** The launcher attaches it
+  through read-only windows. After an update the checksums no longer fit.
+- **Do not open the secure world, the compute processor or QRTR to the corner** to make
+  something work. The settings above are there so that the camera service does without them.
+- A driver that fails can restart the phone. While the drivers load, and for twenty seconds
+  after, a note lies on disk. If it is still there at the next first request, that one is left
+  out, and the one after it loads them again. Switching the phone off or restarting it in that
+  time is no crash: the note goes the moment the phone asks its programs to end. After a fault of
+  the kernel the cameras stay off until the phone restarts.
+- Sound and the modem keep such notes too while they start with the phone. The cameras wait
+  until neither is starting, so that a crash is put down to the part that caused it.
+- The devices that the drivers add belong to root alone. The phone's user is in the group
+  `video`, and GStreamer opens every `/dev/video*` that it may open. A udev rule keeps them
+  root's from the moment they appear. `camera-steps` makes sure of it after every driver and
+  before every use of a camera, and uses no camera if one stays open to others.
+- **`camera.ko` puts two files into `/proc` that every program may write:** `OIS/OISControl` and
+  `OIS/OISControl_tele`. What is written there goes into the memory of a stabilizer. Android
+  keeps its programs from such files with SELinux, which Tabula does not have. `camera-steps
+  drivers` makes them, and `cam_kern_fb`, root's alone, and uses no camera if that fails.
+- **No camera during a call.** While a camera is on, the service looks for a call every two
+  seconds, and switches the camera off when one begins. What a camera does to a call has not
+  been tried.
+- `tabula-camera` keeps the flash off and sends no request that could light it.
+
+The cameras, as Android's camera service lists them. Vision offers the two that were tried:
+
+| Name | Faces | Turned | Sensor | Lens | |
+| --- | --- | --- | --- | --- | --- |
+| `device@1.1/vendor_qti/0` | back | 90 | 4096x3072 | 6.06 mm | Several sensors, focus motor, flash |
+| `device@1.1/vendor_qti/1` | front | 270 | 3280x2464 | 3.23 mm | Fixed focus, no flash. "Front camera" |
+| `device@1.1/vendor_qti/2` | back | 90 | 4096x3072 | 6.06 mm | Focus motor, flash. "Back camera" |
+| `device@1.1/vendor_qti/3` | back | 90 | 4000x3000 | 2.62 mm | Focus motor, flash |
+| `device@1.1/vendor_qti/4` | back | 90 | 4640x3488 | 13.30 mm | Focus motor, flash |
+| `device@1.1/vendor_qti/5` | back | 90 | 4096x3072 | 6.06 mm | Several sensors, focus motor, flash |
+
+What ran on the phone, on 2026-12-30, each step started by hand:
+
+- The four drivers loaded within a second, with no fault of the kernel.
+- Thirty frames came from each of the two cameras: 16 a second from the front camera in the
+  light of a room, and 30 a second from the main camera on the back.
+- A second copy of Vision's service read the pipe as its camera, and took one photo and one
+  video of four seconds without sound from each camera. The owner said that the four files are
+  good.
+
+What has not run on the phone:
+
+- `camera-service.py` and `camera-steps.sh`, and so the camera inside the Vision app. They
+  passed their tests on a PC (`scripts/test-camera-service.py`, `test-camera-steps.py`,
+  `test-install-camera.py`, `test-build-camera.py`) and in an emulated phone: QEMU with the
+  phone's kernel and a copy of Android's partitions, in which a stand-in plays Android's camera
+  service. How long a camera takes to open is not measured.
+- The corner as it is now. In the trial it still shared the phone's network, had one privilege
+  more, the one to open a file by its number, saw all of `/proc`, could read the kernel's log,
+  and could have asked for a queue of requests. `seal` now tries all five. The launcher also made
+  the folders of the corner's `/data` from outside, where a link that a program of the corner had
+  left would have led it into Tabula's files. It makes them from inside now.
+- The step that makes the driver's control files root's alone. In the emulated phone a stand-in
+  driver made the same files: the phone's user could write them before the step and not after
+  it, and a corner that was running when the driver loaded never saw them.
+- What a review of this code led to on 2026-12-30: the note that goes at an ordinary restart,
+  the wait for sound and the modem, the word about the stabilizer check, and the devices that
+  are closed to others again before every use. These passed their tests on a PC with stand-ins.
+  The udev rule has run nowhere: the emulated phone has no udev. After the drivers have loaded,
+  the service's log says how many devices `camera-steps` found open to others and closed: none,
+  if the rule works.
+- The four other cameras, a photo in the sensor's full size (a photo is a frame of the stream),
+  sound in a video, and a camera during a call.
+
+Not there: focus by touch, zoom, the flash and a choice of exposure.
+
+Lines that look like faults and are none:
+
+- When the drivers load: `Invalid ioctl cmd`, `Wrong ioctl`, and "FW download failed" of the
+  image processor. udev looks at the new devices.
+- At each start of the camera service: `No free index available`, and `vendor_id: 0x38 expected
+  vendor_id 0x34` of a sensor that is found all the same. The service also prints most of what
+  it says as errors (`E CamX : [ERROR]`) when all is well.
+- At the end of the corner: `Cannot Send, Core 5 is Inactive` and "release invoked associated
+  userspace process has died".
 
 ## Device safety
 

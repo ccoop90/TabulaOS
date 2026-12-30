@@ -13,7 +13,7 @@ replace the GTK apps with native ones, one at a time.
 - `src/courier/`, `src/zephyr/`, `src/vision/`: the shell's own apps. `src/service.rs` runs the Python helpers of the first and the last.
 - `scripts/`: those helpers (`courier-service.py`, `vision-service.py`), `hardware-settings.py`, `clock-service.py`, and `native-app-host.py`, which embeds GTK apps under the shell. Tests are `scripts/test-*.py`.
 - `apps/remus-native/`: native Remus client. `crates/remus-*`: Remus Rust code.
-- `os/oneplus12/`: phone boot, init, display, installers, keyring prompt, and schemas. `audio/`: the speaker and the sound of calls. `modem/`: calls, texts and mobile data over LTE.
+- `os/oneplus12/`: phone boot, init, display, installers, keyring prompt, and schemas. `audio/`: the speaker and the sound of calls. `modem/`: calls, texts and mobile data over LTE. `camera/`: the cameras, through Android's driver and camera service in a sealed corner.
 - `os/virtual-phone/`: session, Openbox, and build scripts.
 - `os/keyboard/`: Onboard theme and the editing row (`Editing.xml`/`.svg`, embedded in the shell).
 - `docs/oneplus-12-linux-bringup.md`: full device bring-up log.
@@ -47,4 +47,5 @@ git -c core.whitespace=cr-at-eol diff --check
 - Ask the owner before rebooting the phone, taking it over, or turning off Wi-Fi.
 - Keep the Android recovery OS on slot B.
 - Never request or print Wi-Fi, keyring, or Remus secrets.
+- Ask the owner before using a camera of the phone, and again before a picture leaves the phone.
 - Physical behavior is confirmed only by the owner. Xvfb tests do not prove touchscreen behavior.

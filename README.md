@@ -24,7 +24,7 @@ slot, and that is where TabulaOS is. It can destroy TabulaOS and your files in i
 - [OS specification sheet](docs/mobile-os-spec-sheet.md)
 - [OnePlus 12 bring-up and safety gates](docs/oneplus-12-linux-bringup.md)
 
-## What works on the OnePlus 12 (2026-12-29)
+## What works on the OnePlus 12 (2026-12-30)
 
 | Part | State |
 | --- | --- |
@@ -33,7 +33,7 @@ slot, and that is where TabulaOS is. It can destroy TabulaOS and your files in i
 | Speaker, music, volume keys | Work |
 | Calls with sound, and texts | Work over LTE. Tried with one carrier |
 | Mobile data, the ringing tone, alarms, lighting a dark screen for a call or an alarm, switching off | Written, not tried on the phone yet |
-| Cameras | No driver yet |
+| Cameras | The front camera and the main back camera gave photos and videos in a trial by hand, with Android's driver and camera service in a sealed corner of Tabula. The parts that give them to Vision are written, not tried on the phone yet. See [the cameras](docs/oneplus-12-linux-bringup.md#the-cameras) |
 | Headphones, Bluetooth, NFC, positioning | Not tried yet |
 | Standby, screen lock, encryption of the storage | Missing |
 
@@ -61,7 +61,8 @@ included in this source repository.
 - `scripts/`: native-app host, handoff, hardware helpers and the virtual-phone launcher.
 - `os/virtual-phone/`: ARM64 virtual-phone image and session tooling.
 - `os/oneplus12/`: the phone's start, session and installers, and the preparation
-  of its pinned sources, kernel, boot image and rootfs.
+  of its pinned sources, kernel, boot image and rootfs. `audio/` is the speaker and
+  the sound of calls, `modem/` calls, texts and mobile data, and `camera/` the cameras.
 - `makepad/`: Makepad source snapshot, including the local integration changes.
   Upstream base: `https://github.com/makepad/makepad`,
   revision `71c9ddcbb9c01dd208f99621fdd71024a5d35c65`.

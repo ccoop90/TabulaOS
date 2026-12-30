@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import select
 import socket
 import struct
 import subprocess
@@ -191,7 +192,9 @@ class CapsTest(unittest.TestCase):
                                   shape.get_fraction("framerate")[1]), chosen)
 
 
-class CameraTest(Base):
+class Running(Base):
+    """Vision's service as the shell runs it."""
+
     def start(self, **extra):
         environment = os.environ | {
             "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"),
@@ -237,6 +240,9 @@ class CameraTest(Base):
             time.sleep(0.02)
         return self.frames[-1]
 
+
+
+class CameraTest(Running):
     def test_photos_are_whole_dated_and_never_overwritten(self):
         self.start()
         self.ask(do="open_camera")
@@ -337,6 +343,237 @@ class CameraTest(Base):
         event = self.wait("described")
         self.assertEqual(event["path"], str(self.home / "a.mp4"))
         self.assertTrue(event["error"])
+
+
+class PhoneCameras:
+    """Stands in for a phone's camera service: answers on a socket, and its cameras write grey frames into a pipe."""
+    WIDTH, HEIGHT = 320, 240
+
+    def __init__(self, folder):
+        self.path = str(Path(folder) / "socket")
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.listener.bind(self.path)
+        self.listener.listen(4)
+        # What happened, in order.
+        self.told = []
+        # A message: no camera starts, and that is why.
+        self.failure = None
+        # Cleared: a camera that is asked for keeps starting.
+        self.started = threading.Event()
+        self.started.set()
+        # Seconds from the start of a camera to its first picture.
+        self.dark = 0
+        # A number: the camera stops by itself after so many pictures, and says "reason".
+        self.frames, self.reason = None, ""
+        # One camera is on at a time, as on the phone: the next one waits until the last one is off.
+        self.one_at_a_time = threading.Lock()
+        self.on = []
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def close(self):
+        self.listener.close()
+
+    def accept(self):
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(connection,), daemon=True).start()
+
+    @staticmethod
+    def tell(connection, message, files=()):
+        try:
+            socket.send_fds(connection, [json.dumps(message).encode()], list(files))
+        except OSError:
+            # The client has left. That shows where it is waited for.
+            pass
+
+    def serve(self, connection):
+        with connection:
+            request = json.loads(connection.recv(4096))
+            if request["do"] == "cameras":
+                self.tell(connection, {"cameras": [{"name": "Back camera", "front": False},
+                                                   {"name": "Front camera", "front": True}]})
+                return
+            place = request["place"]
+            # Vision closes one camera before it asks for the next.
+            if any(not select.select([other], [], [], 0)[0] for other in self.on):
+                self.told.append(f"asked {place} while another camera was wanted")
+            with self.one_at_a_time:
+                self.on.append(connection)
+                try:
+                    self.run(connection, place)
+                finally:
+                    self.on.remove(connection)
+
+    def run(self, connection, place):
+        self.told.append(f"asked {place}")
+        self.tell(connection, {"event": "wait", "message": "The cameras are being started."})
+        while not self.started.wait(0.02):
+            if select.select([connection], [], [], 0)[0]:
+                self.told.append(f"given up {place}")
+                return
+        if self.failure:
+            self.tell(connection, {"event": "failed", "message": self.failure})
+            return
+        reading, writing = os.pipe()
+        self.tell(connection, {"event": "stream", "width": self.WIDTH, "height": self.HEIGHT, "rate": 30,
+                               "turn": 270 if place else 90}, [reading])
+        os.close(reading)
+        self.told.append(f"on {place}")
+        # Grey: the same brightness everywhere, and no colour.
+        frame = bytes([120]) * (self.WIDTH * self.HEIGHT) + bytes([128]) * (self.WIDTH * self.HEIGHT // 2)
+        count = 0
+        try:
+            if select.select([connection], [], [], self.dark)[0]:
+                raise BrokenPipeError
+            while self.frames is None or count < self.frames:
+                rest = frame
+                while rest:
+                    rest = rest[os.write(writing, rest):]
+                count += 1
+                time.sleep(1 / 30)
+        except BrokenPipeError:
+            pass
+        os.close(writing)
+        if self.frames is not None:
+            self.tell(connection, {"event": "ended", "message": self.reason})
+        # The camera is on until the client leaves.
+        select.select([connection], [], [], WAIT)
+        self.told.append(f"off {place}")
+
+
+class PhoneCameraTest(Running):
+    """A phone's own cameras, which its camera service switches on and gives through a pipe."""
+
+    def setUp(self):
+        super().setUp()
+        self.phone = PhoneCameras(self.home)
+        self.addCleanup(self.phone.close)
+
+    def start(self, **extra):
+        super().start(TABULA_CAMERA_SOURCE="", TABULA_CAMERA_SERVICE=self.phone.path, **extra)
+
+    def wait_until_told(self, *told):
+        deadline = time.monotonic() + WAIT
+        while self.phone.told != list(told):
+            self.assertLess(time.monotonic(), deadline, self.phone.told)
+            time.sleep(0.02)
+
+    def test_they_come_before_any_other_camera_and_stand_upright(self):
+        self.start()
+        self.ask(do="open_camera")
+        self.assertEqual(self.wait("camera"), {"event": "camera", "place": 0, "count": 2, "front": False})
+        self.assertEqual(self.wait_for_frames(), (240, 320, 240 * 320 * 4))
+        self.ask(do="shoot")
+        photo = Path(self.wait("shot")["path"])
+        self.assertEqual(photo.parent, self.home / "Pictures" / "Camera")
+        self.assertEqual(corner(photo), bytes([120, 120, 120]))
+        self.ask(do="describe", path=str(photo))
+        described = self.wait("described")
+        self.assertEqual((described["width"], described["height"]), (240, 320))
+
+    def test_one_is_switched_off_before_the_other_is_asked_for(self):
+        self.start()
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.ask(do="open_camera", place=1)
+        self.assertEqual(self.wait("camera"), {"event": "camera", "place": 1, "count": 2, "front": True})
+        self.wait_until_told("asked 0", "on 0", "off 0", "asked 1", "on 1")
+        self.ask(do="close_camera")
+        self.wait_until_told("asked 0", "on 0", "off 0", "asked 1", "on 1", "off 1")
+
+    def test_leaving_vision_switches_the_camera_off(self):
+        self.start()
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.process.stdin.close()
+        self.wait_until_told("asked 0", "on 0", "off 0")
+        self.assertEqual(self.process.wait(WAIT), 0)
+
+    def test_a_camera_is_open_when_it_shows_its_first_picture(self):
+        self.phone.dark = 1
+        self.start()
+        self.ask(do="open_camera")
+        self.wait_until_told("asked 0", "on 0")
+        on = time.monotonic()
+        self.wait("camera")
+        self.assertGreater(time.monotonic() - on, 0.8)
+        self.ask(do="shoot")
+        self.wait("shot")
+
+    def test_a_camera_that_does_not_start_says_why(self):
+        self.phone.failure = "The camera cannot be used during a call."
+        self.start()
+        self.ask(do="open_camera")
+        self.assertEqual(self.wait("camera_failed"), {
+            "event": "camera_failed", "message": "The camera cannot be used during a call.", "for": "open_camera"})
+        self.phone.failure = None
+        self.ask(do="open_camera")
+        self.wait("camera")
+
+    def test_a_camera_that_stops_by_itself_says_so(self):
+        self.phone.frames, self.phone.reason = 20, "The camera's driver reported a fault."
+        self.start()
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.assertEqual(self.wait("camera_failed")["message"],
+                         "The camera stopped. The camera's driver reported a fault.")
+        # The user taps to try again.
+        self.phone.frames = None
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.wait_until_told("asked 0", "on 0", "off 0", "asked 0", "on 0")
+
+    def test_a_camera_that_stops_before_its_first_picture_is_not_open(self):
+        self.phone.frames = 0
+        self.start()
+        self.ask(do="open_camera")
+        self.assertEqual(self.wait("camera_failed")["message"], "The camera stopped.")
+        self.wait_until_told("asked 0", "on 0", "off 0")
+        self.ask(do="shoot")
+        self.assertEqual(self.wait("camera_failed")["message"], "The camera is not open.")
+
+    def test_who_goes_on_while_a_camera_starts_does_not_wait_for_it(self):
+        self.phone.started.clear()
+        self.start()
+        self.ask(do="open_camera")
+        self.wait_until_told("asked 0")
+        self.ask(do="close_camera")
+        self.wait_until_told("asked 0", "given up 0")
+        # Nothing was said about the camera that was given up.
+        self.phone.started.set()
+        self.ask(do="open_camera", place=1)
+        self.assertEqual(self.wait("camera")["place"], 1)
+
+    def test_who_goes_on_before_the_first_picture_does_not_wait_for_it(self):
+        self.phone.dark = WAIT
+        self.start()
+        self.ask(do="open_camera")
+        self.wait_until_told("asked 0", "on 0")
+        self.ask(do="close_camera")
+        self.wait_until_told("asked 0", "on 0", "off 0")
+        self.assertTrue(self.events.empty())
+
+    def test_a_recording_is_kept_when_the_camera_stops(self):
+        self.phone.frames = 45
+        self.start(TABULA_MICROPHONE_SOURCE="filesrc location=/nothing")
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.ask(do="record")
+        self.wait("recording")
+        self.wait("camera_failed")
+        self.ask(do="open_camera")
+        path = Path(self.wait("recorded")["path"])
+        self.assertGreater(vision.describe(path)["seconds"], 0.3)
+
+    def test_a_phone_without_the_service_has_no_such_cameras(self):
+        self.phone.close()
+        os.unlink(self.phone.path)
+        self.assertEqual(vision.phone_cameras(lambda: False), [])
+        with mock.patch.dict(os.environ, TABULA_CAMERA_SERVICE=self.phone.path):
+            self.assertEqual(vision.phone_cameras(lambda: False), [])
 
 
 if __name__ == "__main__":

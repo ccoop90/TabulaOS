@@ -1,0 +1,16 @@
+# Properties of our own for the Android corner, read after Android's build.prop files (which the shim
+# reads from the attached partitions themselves).
+# The one package of Android's that programs here need, its linker and C library, is in place.
+apex.all.ready=true
+# Android's camera service otherwise asks the secure world's helper whether a camera is locked there
+# ("peripheral state"), and tries again every 300 ms for ever: the corner has no such helper and must not
+# reach the secure world. With this setting of Android's own, its camera library does not ask at all.
+persist.vendor.camera.enablePeripheralService=0
+# The camera's preview chain has a step for motion analysis ("EVA") that needs a kernel device which Tabula
+# does not have (/dev/cvp, from a driver that is not loaded). With this setting of Android's own the step
+# does without its driver.
+persist.vendor.camera.disableCVPDriver=1
+# Android's camera service otherwise tries for 36 seconds at each start to reach the phone's motion sensors
+# (twelve tries, three seconds apart), which the corner keeps from it on purpose, and goes on without them.
+# With this setting of Android's own it does not try.
+persist.vendor.camera.enableNCSService=0

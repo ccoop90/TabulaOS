@@ -80,6 +80,11 @@ fi
         complain "the screen stays at 60 Hz"
 ) &
 
+# The cameras start when Vision first asks for one. Until then their service only listens:
+# it loads no driver and runs nothing.
+camera=/usr/local/lib/tabula-camera/bin/camera-service
+[ ! -x "$camera" ] || "$camera" > /var/log/tabula-camera.log 2>&1 &
+
 # Sound and the modem load drivers, so they come last and one after the other: a crash
 # then shows which of them caused it. Sound also needs Home's PulseAudio.
 autostart() { # its name, how long a crash counts as its fault, its program, what it needs

@@ -1,0 +1,9 @@
+# The phone's cameras are used through Tabula's camera service alone, which gives their
+# devices to Android's camera service in a sealed corner. udev's own rules would hand
+# every video device to the group "video", in which the phone's user is, and GStreamer
+# opens each one that it may open when it looks for cameras. So they stay root's alone
+# from the moment they appear. The camera service makes sure of that again before every
+# use (camera-steps.sh). A camera on USB would be root's as well: Vision offers none
+# while the phone's own cameras are there.
+SUBSYSTEM=="video4linux", OWNER="root", GROUP="root", MODE="0600"
+SUBSYSTEM=="media", OWNER="root", GROUP="root", MODE="0600"

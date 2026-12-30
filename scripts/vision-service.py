@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import queue
+import select
+import socket
 import sys
 import threading
 import time
@@ -33,6 +35,8 @@ MIN_RATE = 24
 # videoconvert only heeds the difference if it starts from RGB.
 FOR_JPEG = "video/x-raw,format=BGRx ! videoconvert ! video/x-raw,format=I420,colorimetry=1:4:7:1"
 TURNS = {"rotate-0": 0, "rotate-90": 1, "rotate-180": 2, "rotate-270": 3}
+# Where a phone's own camera service listens, if the phone has one (os/oneplus12/camera/camera-service.py).
+PHONE_CAMERAS = "/run/tabula-camera/socket"
 # The first of these that is installed records. The hardware's own encoder comes first.
 ENCODERS = (
     ("v4l2h264enc", "v4l2h264enc ! video/x-h264,level=(string)4", "mp4"),
@@ -44,6 +48,10 @@ ENCODERS = (
 
 class CameraError(Exception):
     """Something to tell the user."""
+
+
+class Superseded(Exception):
+    """The user has asked for something else before the camera was open."""
 
 
 def start_gstreamer():
@@ -158,8 +166,110 @@ def describe(path, picture=None, size=768):
 class Source:
     """A camera that can be opened."""
 
+    # How many seconds to wait for the first picture before the camera counts as open. Most cameras need none.
+    patience = 0
+
     def __init__(self, name, make, caps, front=False):
         self.name, self.make, self.caps, self.front = name, make, caps, front
+
+    def close(self):
+        """Gives back what make() took."""
+
+    def ended(self):
+        """Why the camera stopped by itself, if it tells."""
+        return None
+
+
+class PhoneSource(Source):
+    """One of a phone's own cameras, which the phone's camera service switches on and off.
+
+    The service runs as root and gives the pictures through a pipe: NV12, with a note of how far they must be
+    turned. Closing the connection switches the camera off.
+    """
+
+    # The service first starts the part of the phone that knows the cameras.
+    patience = 90
+
+    def __init__(self, place, name, front, give_up):
+        super().__init__(name, self.open, None, front)
+        self.place, self.give_up = place, give_up
+        self.connection = self.pipe = None
+
+    def open(self):
+        self.connection = ask_phone({"do": "open", "place": self.place})
+        deadline = time.monotonic() + 300
+        while True:
+            if self.give_up():
+                raise Superseded
+            if not select.select([self.connection], [], [], 0.2)[0]:
+                if time.monotonic() > deadline:
+                    raise CameraError(f"{self.name} did not start.")
+                continue
+            data, files, _, _ = socket.recv_fds(self.connection, 65536, 1)
+            answer = {}
+            try:
+                # Nothing at all: the service has gone.
+                answer = json.loads(data) if data else {}
+                event = answer.get("event")
+                if event == "stream" and files:
+                    width, height, turn = int(answer["width"]), int(answer["height"]), int(answer["turn"])
+                    rate = int(answer.get("rate", 30))
+                    self.pipe = files.pop()
+                    break
+            except (AttributeError, KeyError, TypeError, ValueError):
+                answer, event = {}, None
+            finally:
+                for file in files:
+                    os.close(file)
+            if event != "wait":
+                raise CameraError(str(answer.get("message") or f"{self.name} did not start."))
+        # The frames use every value from 0 to 255 (BT.601). The tag turns the picture upright further on, as
+        # that of any other camera would. The pipe is read as it is, open: a reader of files would open it,
+        # close it and open it again when it starts, and a writer that writes in between has lost its reader.
+        return Gst.parse_bin_from_description(
+            f"fdsrc fd={self.pipe} blocksize={width * height * 3 // 2} "
+            f"! rawvideoparse format=nv12 width={width} height={height} framerate={rate}/1 colorimetry=1:4:7:1 "
+            f"! taginject tags=\"image-orientation=rotate-{turn}\"", True)
+
+    def close(self):
+        pipe, self.pipe = self.pipe, None
+        connection, self.connection = self.connection, None
+        if pipe is not None:
+            os.close(pipe)
+        if connection:
+            connection.close()
+
+    def ended(self):
+        # The service says why a little after the pictures have ended: it first lets everything switch off.
+        try:
+            if select.select([self.connection], [], [], 4)[0]:
+                return json.loads(self.connection.recv(65536)).get("message") or None
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+        return None
+
+
+def ask_phone(request):
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    try:
+        connection.settimeout(5)
+        connection.connect(os.environ.get("TABULA_CAMERA_SERVICE", PHONE_CAMERAS))
+        connection.send(json.dumps(request).encode())
+    except OSError:
+        connection.close()
+        raise
+    return connection
+
+
+def phone_cameras(give_up):
+    """The phone's own cameras, where the phone has a camera service for them."""
+    try:
+        with ask_phone({"do": "cameras"}) as connection:
+            listed = json.loads(connection.recv(65536))["cameras"]
+        return [PhoneSource(place, str(camera.get("name") or f"Camera {place + 1}"), bool(camera.get("front")), give_up)
+                for place, camera in enumerate(listed)]
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return []
 
 
 def test_sources():
@@ -201,10 +311,11 @@ def best_caps(caps):
     return best[1] if best else None
 
 
-def cameras():
-    pretended = test_sources()
-    if pretended:
-        return pretended
+def cameras(give_up=lambda: False):
+    """The cameras that can be opened. give_up() says whether the user still waits for the one that is opening."""
+    found = test_sources() or phone_cameras(give_up)
+    if found:
+        return found
     monitor = Gst.DeviceMonitor.new()
     monitor.add_filter("Video/Source", None)
     if not monitor.start():
@@ -380,7 +491,21 @@ class Camera:
         self.latest = None
         self.recorder = None
         self.closed = threading.Event()
+        # It ended by itself, and the user has been told.
+        self.stopped = False
         self.pipeline = Gst.Pipeline.new(None)
+        try:
+            self.start()
+        except BaseException:
+            self.pipeline.set_state(Gst.State.NULL)
+            source.close()
+            raise
+        self.threads = [threading.Thread(target=work, daemon=True) for work in (self.follow_full, self.follow_preview)]
+        for thread in self.threads:
+            thread.start()
+
+    def start(self):
+        source = self.source
         camera = source.make()
         if camera is None:
             raise CameraError(f"{source.name} cannot be opened.")
@@ -401,11 +526,7 @@ class Camera:
         self.full, self.preview = rest.get_by_name("full"), rest.get_by_name("preview")
         if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             problem = why(self.pipeline.get_bus())
-            self.pipeline.set_state(Gst.State.NULL)
             raise CameraError(f"{source.name} did not start. {problem or ''}".strip())
-        self.threads = [threading.Thread(target=work, daemon=True) for work in (self.follow_full, self.follow_preview)]
-        for thread in self.threads:
-            thread.start()
 
     def follow_full(self):
         while not self.closed.is_set():
@@ -415,14 +536,28 @@ class Camera:
                     self.latest = sample
                     if self.recorder:
                         self.recorder.push(sample)
-            problem = why(self.pipeline.get_bus())
-            if problem and not self.closed.is_set():
-                self.service.emit({"event": "camera_failed", "message": f"The camera stopped. {problem}"})
+            problem = self.ending()
+            if problem is not None and not self.closed.is_set():
+                self.stopped = True
+                self.service.emit({"event": "camera_failed", "message": f"The camera stopped. {problem}".strip()})
                 return
             recorder = self.recorder
             problem = recorder.failure() if recorder else None
             if problem:
                 self.service.requests.put({"do": "stop_recording", "problem": problem})
+
+    def ending(self):
+        """Why the camera has stopped by itself, as far as it tells. None while it runs."""
+        # One look for both kinds: a look for one of them throws the other away.
+        message = self.pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
+        if not message:
+            return None
+        if message.type == Gst.MessageType.ERROR:
+            error, detail = message.parse_error()
+            log(f"{error.message}: {detail}")
+            return error.message
+        # A camera whose pictures come through a pipe ends without an error when its other side has gone.
+        return self.source.ended() or ""
 
     def follow_preview(self):
         while not self.closed.is_set():
@@ -433,6 +568,20 @@ class Camera:
             buffer = sample.get_buffer()
             self.service.emit({"event": "frame", "width": width, "height": height},
                               buffer.extract_dup(0, buffer.get_size()))
+
+    def shows_a_picture(self, seconds, give_up):
+        """Waits for the first picture. False if the camera stopped, or the user went on, before it came."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            with self.lock:
+                if self.latest:
+                    return True
+            if self.stopped or give_up():
+                return False
+            time.sleep(0.05)
+        self.stopped = True
+        self.service.emit({"event": "camera_failed", "message": f"{self.source.name} showed no picture."})
+        return False
 
     def picture(self):
         deadline = time.monotonic() + 3
@@ -469,6 +618,7 @@ class Camera:
         self.pipeline.set_state(Gst.State.NULL)
         for thread in self.threads:
             thread.join(2)
+        self.source.close()
         self.stop_recording()
 
 
@@ -508,14 +658,30 @@ class Service:
         if camera:
             camera.close()
 
+    def superseded(self):
+        """Whether the user has meanwhile closed the camera, asked for another one, or left Vision."""
+        with self.requests.mutex:
+            return any(request is None
+                       or (isinstance(request, dict) and request.get("do") in ("open_camera", "close_camera"))
+                       for request in self.requests.queue)
+
     def open_camera(self, place):
         self.close_camera()
-        found = cameras()
+        found = cameras(self.superseded)
         if not found:
             raise CameraError("No camera was found.")
         place = place % len(found)
-        self.camera = Camera(found[place], self)
-        self.emit({"event": "camera", "place": place, "count": len(found), "front": found[place].front})
+        source = found[place]
+        try:
+            self.camera = Camera(source, self)
+        except Superseded:
+            return
+        # A camera that takes its time is open when it shows its first picture. Until then Vision says that
+        # it is being opened.
+        if source.patience and not self.camera.shows_a_picture(source.patience, self.superseded):
+            self.close_camera()
+            return
+        self.emit({"event": "camera", "place": place, "count": len(found), "front": source.front})
 
     def handle(self, request):
         action = request["do"]

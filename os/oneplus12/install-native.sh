@@ -60,7 +60,7 @@ elif [ ! -x "$ROOT/usr/local/sbin/qbootctl" ]; then
     echo "warning: no qbootctl; without it a persistent start ends in the bootloader;" \
         "set QBOOTCTL to the program" >&2
 fi
-# Sound and the modem need files that are kept outside this repository.
+# Sound, the modem and the cameras need files that are kept outside this repository.
 if [ -n "${TABULA_AUDIO:-}" ]; then
     sh "$SCRIPT_DIR/audio/install-audio.sh" "$ROOT" "$TABULA_AUDIO"
 elif [ ! -x "$ROOT/usr/local/lib/tabula-audio/bin/start-audio" ]; then
@@ -70,4 +70,9 @@ if [ -n "${TABULA_MODEM:-}" ]; then
     sh "$SCRIPT_DIR/modem/install-modem.sh" "$ROOT" "$TABULA_MODEM"
 elif [ ! -x "$ROOT/usr/local/lib/tabula-modem/bin/start-modem" ]; then
     echo "warning: no modem files; set TABULA_MODEM to the modem bundle for calls and texts" >&2
+fi
+if [ -n "${TABULA_CAMERA:-}" ]; then
+    sh "$SCRIPT_DIR/camera/install-camera.sh" "$ROOT" "$TABULA_CAMERA"
+elif [ ! -x "$ROOT/usr/local/lib/tabula-camera/bin/camera-service" ]; then
+    echo "warning: no camera files; set TABULA_CAMERA to the camera bundle for the cameras" >&2
 fi
