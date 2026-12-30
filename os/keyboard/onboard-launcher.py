@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Starts Onboard with two fixes for typing quickly on a touchscreen.
+"""Starts Onboard with three fixes for typing quickly on a touchscreen.
 
 Onboard 1.4.1 names each touch with str(Gdk.EventSequence). That text includes
 the address of a temporary Python object, so the name can change between touch
@@ -10,6 +10,9 @@ sequence alone, which stays the same for as long as the finger is down.
 Onboard also takes two keys pressed within 100 ms for a two-finger gesture that
 moves its window, and drops letters until every finger is lifted. The shell
 places the keyboard, so that gesture is turned off.
+
+A finger that slips off the keys and is lifted there does not end its press, and
+Onboard refuses to hide until another key is tapped. End every press.
 """
 import re
 import runpy
@@ -31,12 +34,25 @@ def fix_touch_input(module):
     module.TouchInput.DELAY_SEQUENCE_BEGIN = False
 
 
+def fix_lost_release(module):
+    end = module.KeyboardWidget.on_input_sequence_end
+
+    def on_input_sequence_end(self, sequence):
+        end(self, sequence)
+        if not sequence.active_key:  # the finger is not on a key any more
+            self.keyboard.key_up(None, self, sequence)
+
+    module.KeyboardWidget.on_input_sequence_end = on_input_sequence_end
+
+
 def main():
     program = shutil.which("onboard")
     if program is None:
         sys.exit("Onboard is not installed.")
     from Onboard import TouchInput
     fix_touch_input(TouchInput)
+    from Onboard import KeyboardWidget
+    fix_lost_release(KeyboardWidget)
     sys.argv[0] = program
     runpy.run_path(program, run_name="__main__")
 

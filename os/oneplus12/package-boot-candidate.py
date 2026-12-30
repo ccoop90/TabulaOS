@@ -59,6 +59,9 @@ def repack(reference, payload, output, kind, page=4096):
     payload_end = start + align(len(payload_data), page)
     data[start:payload_end] = payload_data + b"\0" * (payload_end - start - len(payload_data))
     struct.pack_into("<I", data, 8 if kind == "kernel" else 12, len(payload_data))
+    # The rest is the old signature. Its footer holds the old size, to which
+    # "avbtool erase_footer" would cut a larger payload.
+    del data[payload_end:]
     output.write_bytes(data)
     return {
         "kind": kind,

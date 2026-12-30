@@ -23,49 +23,65 @@ export GTK_THEME=Adwaita:dark
 export BROWSER='/usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/native-app-open.py'
 unset WAYLAND_DISPLAY
 
+# The log may lie on a full storage, and that must not end anything here.
+complain() { echo "error: $*" >&2 || :; }
+
+# For what the desktop can do without: if it fails, that is only reported.
+try() { "$@" || complain "$1 failed"; }
+
 if [ "${MOBILE_OS_VIRTUAL_PHONE:-0}" = 1 ]; then
-    /usr/local/lib/mobile-os-shell/set-display-mode.sh
+    try /usr/local/lib/mobile-os-shell/set-display-mode.sh
 fi
 
-dbus-update-activation-environment DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP \
+try dbus-update-activation-environment DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP \
     XDG_DATA_DIRS XDG_CONFIG_DIRS
 
 if command -v pulseaudio >/dev/null 2>&1; then
-    pulseaudio --start --exit-idle-time=-1
+    try pulseaudio --start --exit-idle-time=-1
 fi
 
 if command -v gnome-keyring-daemon >/dev/null 2>&1; then
     keyring_environment=$(gnome-keyring-daemon --start --components=secrets 2>/dev/null || :)
     if [ -n "$keyring_environment" ]; then
         eval "$keyring_environment"
-        dbus-update-activation-environment GNOME_KEYRING_CONTROL
+        try dbus-update-activation-environment GNOME_KEYRING_CONTROL
     fi
 fi
 
-xset s off
-xset -dpms
-openbox --config-file /usr/local/lib/mobile-os-shell/openbox.xml &
-wm_pid=$!
-if command -v dunst >/dev/null 2>&1; then
-    dunst -conf "${MOBILE_OS_DUNST_CONFIG:-/usr/local/lib/mobile-os-shell/dunstrc}" &
-    notification_pid=$!
-else
-    echo "error: dunst is missing; application notifications are unavailable" >&2
-    notification_pid=
-fi
-/usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/clock-service.py present &
-clock_presenter_pid=$!
-/usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/volume-key-monitor.py &
-volume_keys_pid=$!
-cleanup() {
-    kill "$clock_presenter_pid" 2>/dev/null || true
-    kill "$volume_keys_pid" 2>/dev/null || true
-    if [ -n "$notification_pid" ]; then
-        kill "$notification_pid" 2>/dev/null || true
-    fi
-    kill "$wm_pid" 2>/dev/null || true
+try xset s off
+try xset -dpms
+
+# Runs a part of the desktop, and starts it again whenever it fails. The pause before that grows each
+# time, and is short again for a part that has run for ten minutes.
+keep_running() {
+    pause=1
+    # What has just been started can miss the first signal.
+    trap 'kill "${!:-}" 2>/dev/null || :; sleep 0.1; kill "${!:-}" 2>/dev/null || :; exit' TERM
+    while read -r began _ < /proc/uptime; "$@" & ! wait "$!"; do
+        read -r ended _ < /proc/uptime
+        [ $((${ended%.*} - ${began%.*})) -lt 600 ] || pause=1
+        complain "starting this again: $*"
+        sleep "$pause" & wait "$!" || :
+        [ "$pause" -ge 300 ] || pause=$((pause * 2))
+    done
 }
-trap cleanup EXIT HUP INT TERM
+parts=
+start() {
+    keep_running "$@" &
+    parts="$parts $!"
+}
+runtime=/usr/local/lib/mobile-os-shell/runtime
+start openbox --config-file /usr/local/lib/mobile-os-shell/openbox.xml
+if command -v dunst >/dev/null 2>&1; then
+    start dunst -conf "${MOBILE_OS_DUNST_CONFIG:-/usr/local/lib/mobile-os-shell/dunstrc}"
+else
+    complain "dunst is missing; application notifications are unavailable"
+fi
+start /usr/bin/python3 "$runtime/clock-service.py" present
+# With systemd, mobile-os-clock.service does this.
+[ "$(cat /proc/1/comm)" = systemd ] || start /usr/bin/python3 "$runtime/clock-service.py" run
+start /usr/bin/python3 "$runtime/volume-key-monitor.py"
+trap 'kill $parts 2>/dev/null || :' EXIT HUP INT TERM
 
 (
     for attempt in $(seq 1 300); do
@@ -76,7 +92,9 @@ trap cleanup EXIT HUP INT TERM
         fi
         sleep 1
     done
-    echo "error: Mobile OS window did not appear" >&2
+    complain "Mobile OS window did not appear"
 ) &
 
 /usr/local/bin/mobile-os-shell
+# Not reached if the shell crashed. native-init.c counts crashes.
+[ -z "${TABULA_SHELL_ENDED:-}" ] || : > "$TABULA_SHELL_ENDED"

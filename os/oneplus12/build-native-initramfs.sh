@@ -46,10 +46,13 @@ if [ -n "${MODULES_OUT:-}" ]; then
             "$OUT/root/lib/modules/tabula-display-compat.ko"
     fi
 fi
+# Not in one pipe with lz4, which would hide that cpio could not read a file.
 (
     cd "$OUT/root"
     find . -print0 | sort -z | cpio --null -o --format=newc
-) | lz4 -l -c > "$OUT/initramfs.cpio.lz4"
+) > "$OUT/initramfs.cpio"
+lz4 -l -c "$OUT/initramfs.cpio" > "$OUT/initramfs.cpio.lz4"
+rm "$OUT/initramfs.cpio"
 sha256sum "$OUT/root/init" "$OUT/initramfs.cpio.lz4" > "$OUT/SHA256SUMS"
 file "$OUT/root/init" "$OUT/initramfs.cpio.lz4"
 echo "Built native initramfs: $OUT"

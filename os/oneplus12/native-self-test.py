@@ -6,7 +6,7 @@ open and finish drawing and Home to come back, saves pictures, and checks the
 panel and the network. It ends the run by pressing the power button.
 
 native-session.sh starts it, as root, when Android arms a run with
-tabula.selftest=1, or with a list of apps such as tabula.selftest=email,maps.
+tabula.selftest=1, or with a list of apps such as tabula.selftest=maps,clock.
 The results are in /var/log/tabula-self-test.log and /var/log/tabula-self-test/.
 """
 import fcntl
@@ -32,6 +32,8 @@ from gi.repository import Gdk, GdkPixbuf
 
 RESULTS = Path("/var/log/tabula-self-test")
 DATA = Path("/home/mobile/.local/share/mobile-os-shell")
+# Where the shell keeps its notes about open apps: the XDG_RUNTIME_DIR from native-session.sh.
+NOTES = Path("/run/user/1000")
 TOUCHSCREEN = "/dev/input/tabula-touch"
 TRACING = Path("/sys/kernel/tracing")
 PANEL_EVENTS = TRACING / "events/sde/sde_evtlog/enable"
@@ -55,7 +57,7 @@ GNOME_SETTINGS = (720, 514)
 APPS = ["courier", "browser", "camera", "photos", "maps", "music", "calendar",
         "clock", "weather", "files", "notes", "calculator", "settings"]
 # Pages of the shell itself.
-BUILT_IN = {"courier", "music"}
+BUILT_IN = {"courier", "music", "photos", "camera"}
 
 
 def report(message):
@@ -167,6 +169,18 @@ def usage_order():
     return sorted(APPS, key=lambda app: -counts.get(app, 0))
 
 
+def chosen_apps():
+    """The apps to open in this run. A wrong name must not end it."""
+    wanted = os.environ.get("TABULA_SELF_TEST", "1")
+    if wanted == "1":
+        return APPS
+    names = wanted.split(",")
+    for name in names:
+        if name not in APPS:
+            report(f"{name}: SKIPPED, Home has no app of this name")
+    return [name for name in names if name in APPS]
+
+
 def go_home(finger):
     tapped = time.monotonic()
     finger.tap(*HOME_KEY)
@@ -203,7 +217,7 @@ def open_app(finger, app, tap):
     """Taps something that should open an app, and reports what happened."""
     start = time.monotonic()
     finger.tap(*tap)
-    while not list((DATA / "native-apps").glob(f"surface-*-{app}.activity")):
+    while not list(NOTES.glob(f"surface-*-{app}.activity")):
         if time.monotonic() - start > OPEN_SECONDS:
             save(app)
             report(f"{app}: DID NOT OPEN within {OPEN_SECONDS} s")
@@ -287,8 +301,8 @@ def run():
     for old in RESULTS.glob("*"):
         old.unlink()
     # A run that was cut off leaves these behind, and they would look like open apps.
-    for old in (DATA / "native-apps").glob("surface-*.activity"):
-        old.unlink()
+    for old in NOTES.glob("surface-*.activity"):
+        old.unlink(missing_ok=True)  # An app that is just ending removes its own.
     while not shell_window():
         time.sleep(0.5)
     settle(60)
@@ -299,8 +313,7 @@ def run():
     check_processor()
     check_panel(finger)
     settle(30)
-    wanted = os.environ.get("TABULA_SELF_TEST", "1")
-    for app in APPS if wanted == "1" else wanted.split(","):
+    for app in chosen_apps():
         report(f"app list: drawn after {open_all_apps(finger):.1f} s")
         slot = usage_order().index(app)
         tile = (TILE_COLUMNS[slot % 3], TILE_ROWS[slot // 3])

@@ -1,17 +1,20 @@
 /*
  * PID 1 for the native OnePlus 12 boot.
  *
- * Android selects a timed trial or persistent boot. Only the latter confirms
- * the slot after Home appears. Unarmed trials still exhaust the bootloader's
- * attempts and return to Android.
+ * A request on disk selects a timed trial or the persistent boot. Only the latter
+ * confirms the slot after Home appears. Without a request the phone restarts: a
+ * slot that was never confirmed exhausts the bootloader's attempts and returns to
+ * Android, and any other stops in the bootloader after as many starts.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <linux/input.h>
 #include <linux/loop.h>
+#include <linux/magic.h>
 #include <linux/reboot.h>
 #include <net/if.h>
 #include <signal.h>
@@ -29,6 +32,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,14 +43,25 @@
 #define ROOT_SIZE (8ULL * 1024ULL * 1024ULL * 1024ULL)
 #define RUNTIME "/usr/local/lib/mobile-os-shell"
 #define DEFAULT_SESSION_SECONDS 300
+/* The bootloader gives a slot that was never confirmed as many attempts. */
+#define UNARMED_STARTS 7
+/* A desktop that ends sooner after Home appeared counts as a failed start. */
+#define SETTLED_SECONDS 120
+/* A full check took 0.2 to 3 seconds on a PC. */
+#define CHECK_SECONDS 60
 #ifndef BRIGHTNESS
 #define BRIGHTNESS "/sys/class/backlight/panel0-backlight/brightness"
 #endif
-/* Courier creates these when a call comes in, and when nobody answered it. */
-#ifndef CALL_WAKE
-#define CALL_WAKE "/run/user/1000/tabula-wake"
-#define CALL_REST "/run/user/1000/tabula-rest"
+/* Courier and the clock create these: the first when a call comes in or an alarm rings, the
+ * other when nobody answered it. */
+#ifndef ALERT_WAKE
+#define ALERT_WAKE "/run/user/1000/tabula-wake-"
+#define ALERT_REST "/run/user/1000/tabula-rest-"
 #endif
+/* The shell (src/power.rs) creates this before it ends to have the phone switched off. */
+#define POWER_OFF "/run/user/1000/tabula-power-off"
+/* mobile-os-session.sh creates this if the shell ended by itself and not with an error. */
+#define SHELL_ENDED "/run/user/1000/tabula-shell-ended"
 
 /*
  * Diagnostic records are 4 KiB blocks directly after the root filesystem, so
@@ -63,6 +78,7 @@ enum record {
     RECORD_DISPLAY_DRIVER = 13,
     RECORD_SPLASH = 17,
     RECORD_ROOT = 20,
+    RECORD_CHECK = 25,
     RECORD_SWITCH_ROOT = 30,
     RECORD_SESSION = 35,
     RECORD_SESSION_END = 40,
@@ -123,6 +139,7 @@ static char storage[280];
 static bool root_ready;
 static bool primary;
 static bool to_bootloader;
+static bool switch_off;
 static volatile double *deadline;
 static int sysrq = -1;
 
@@ -150,6 +167,12 @@ static bool write_raw(int number, const void *data, size_t size) {
                   && fsync(fd) == 0;
     close(fd);
     return stored;
+}
+
+static bool save_returns(unsigned int returns) {
+    char block[RECORD_SIZE] = {0};
+    snprintf(block, sizeof(block), "%u\n", returns);
+    return write_raw(RECORD_RETURNS, block, sizeof(block));
 }
 
 static void append_text(const char *path, const char *text) {
@@ -287,9 +310,14 @@ __attribute__((noreturn)) static void restart_now(void) {
     mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL);
     sync();
     if (to_bootloader) {
+        save_returns(0);
         syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
                 LINUX_REBOOT_CMD_RESTART2, "bootloader");
         console_report("tabula-init: reboot to bootloader: %s", strerror(errno));
+    }
+    if (switch_off) {
+        reboot(RB_POWER_OFF);
+        console_report("tabula-init: switch off: %s", strerror(errno));
     }
     reboot(RB_AUTOBOOT);
     for (;;) {
@@ -299,7 +327,7 @@ __attribute__((noreturn)) static void restart_now(void) {
 
 __attribute__((noreturn)) static void finish(const char *reason) {
     allow_seconds(40);
-    record(RECORD_FINISHED, "restarting: %s", reason);
+    record(RECORD_FINISHED, "%s: %s", switch_off ? "switching off" : "restarting", reason);
     if (!root_ready) {
         save_kernel_log();
     }
@@ -596,18 +624,13 @@ static size_t load_modules(bool display_ready) {
     }
 }
 
-static bool save_returns(unsigned int returns) {
-    char block[RECORD_SIZE] = {0};
-    snprintf(block, sizeof(block), "%u\n", returns);
-    return write_raw(RECORD_RETURNS, block, sizeof(block));
-}
-
 static bool read_boot_request(char *settings, size_t size) {
     static const char armed[] = "TABULA-RUN-ONCE ";
     static const char persistent[] = "TABULA-PRIMARY ";
     char block[RECORD_SIZE + 1] = {0};
     int fd = open(storage, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
+        to_bootloader = true;
         return false;
     }
     ssize_t length = pread(fd, block, RECORD_SIZE,
@@ -620,22 +643,22 @@ static bool read_boot_request(char *settings, size_t size) {
     if (length == RECORD_SIZE && strncmp(block, armed, strlen(armed)) == 0) {
         static const char used[RECORD_SIZE] = "TABULA-USED\n";
         snprintf(settings, size, "%s", block + strlen(armed));
-        return write_raw(RECORD_BOOT, used, sizeof(used));
+        if (write_raw(RECORD_BOOT, used, sizeof(used))) {
+            return true;
+        }
     }
     if (length == RECORD_SIZE && strncmp(block, persistent, strlen(persistent)) == 0) {
         /* A confirmed slot no longer has a bootloader retry limit. */
         if (got != sizeof(count) - 1 || returns >= 3 || !save_returns(returns + 1)) {
             to_bootloader = true;
-            if (returns >= 3 && !save_returns(0)) {
-                console_report("tabula-init: could not reset retry counter");
-            }
             finish("persistent boot retry limit or counter I/O failure");
         }
         primary = true;
         snprintf(settings, size, "%s", block + strlen(persistent));
         return true;
     }
-    save_returns(returns + 1);
+    to_bootloader = got != sizeof(count) - 1 || returns >= UNARMED_STARTS
+                    || !save_returns(returns + 1);
     return false;
 }
 
@@ -758,8 +781,98 @@ static int prepare_console(void) {
     return 0;
 }
 
+static int remove_entry(const char *path, const struct stat *info, int kind,
+                        struct FTW *place) {
+    (void)info;
+    (void)place;
+    (void)(kind == FTW_DP ? rmdir(path) : unlink(path));
+    return 0;
+}
+
+/*
+ * Frees the memory that the files of the start image take, about 60 MB. It never
+ * touches what is mounted below, or a file system that is not in memory.
+ */
+static void empty_start_image(int folder) {
+    char path[40];
+    struct statfs type;
+    snprintf(path, sizeof(path), "/proc/self/fd/%d/.", folder);
+    if (statfs(path, &type) == 0
+        && (type.f_type == TMPFS_MAGIC || type.f_type == RAMFS_MAGIC)) {
+        nftw(path, remove_entry, 16, FTW_DEPTH | FTW_MOUNT | FTW_PHYS);
+    }
+    close(folder);
+}
+
+static bool find_input(const char *wanted, char *path, size_t size) {
+    for (int number = 0; number < 64; number++) {
+        char attribute[96], name[128];
+        snprintf(attribute, sizeof(attribute), "/sys/class/input/event%d/device/name",
+                 number);
+        read_line(attribute, name, sizeof(name));
+        if (strcmp(name, wanted) == 0) {
+            snprintf(path, size, "/dev/input/event%d", number);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool power_is_down(int device) {
+    unsigned char keys[KEY_CNT / 8] = {0};
+    return ioctl(device, EVIOCGKEY(sizeof(keys)), keys) >= 0
+           && (keys[KEY_POWER / 8] & 1 << KEY_POWER % 8) != 0;
+}
+
+/*
+ * Has the root, mounted for reading only, repaired by its own e2fsck. That looks at
+ * every file only if the kernel noted an error before. Returns its result: 0 for no
+ * error, with 2 for a repair that needs a restart, with 4 for damage that is left, and
+ * -1 if it had to be stopped. No result keeps the phone from starting, but holding
+ * Power for 4 seconds does.
+ */
+static int check_root(const char *device, char *report, size_t size) {
+    int status = -1;
+    int output = memfd_create("check", MFD_CLOEXEC);
+    double end = uptime() + CHECK_SECONDS;
+    allow_seconds(CHECK_SECONDS + 40);
+    pid_t check = fork();
+    if (check == 0) {
+        dup2(output, STDOUT_FILENO);
+        dup2(output, STDERR_FILENO);
+        execl("/sbin/e2fsck", "e2fsck", "-p", device, NULL);
+        dprintf(STDERR_FILENO, "%s", strerror(errno));
+        _exit(127);
+    }
+    char path[64];
+    int power = -1;
+    double released = uptime();
+    while (check > 0 && waitpid(check, &status, WNOHANG) == 0) {
+        if (power < 0 && find_input("pmic_pwrkey", path, sizeof(path))) {
+            power = open(path, O_RDONLY | O_CLOEXEC);
+        }
+        if (!power_is_down(power)) {
+            released = uptime();
+        }
+        to_bootloader = uptime() - released >= 4;
+        if (to_bootloader || uptime() >= end) {
+            kill(check, SIGKILL);
+            waitpid(check, &status, 0);
+            break;
+        }
+        usleep(5000);
+    }
+    ssize_t length = pread(output, report, size - 1, 0);
+    report[length > 0 ? length : 0] = 0;
+    close(output);
+    close(power);
+    return check > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 static int switch_root(const char *root_device) {
-    if (mount(root_device, "/newroot", "ext4", 0, "errors=remount-ro") != 0) {
+    static char report[3000];
+    int start_image = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (mount(root_device, "/newroot", "ext4", MS_RDONLY, "errors=remount-ro") != 0) {
         console_report("tabula-init: mount root: %s", strerror(errno));
         return -1;
     }
@@ -779,8 +892,25 @@ static int switch_root(const char *root_device) {
         console_report("tabula-init: switch root: %s", strerror(errno));
         return -1;
     }
+    /* Only now, because until here drivers look for their firmware in it. */
+    empty_start_image(start_image);
+    int result = check_root(root_device, report, sizeof(report));
+    if (result != 0) {
+        record(RECORD_CHECK, "root filesystem check ended with %d\n%s", result, report);
+    }
+    if (to_bootloader) {
+        finish("power held for bootloader");
+    }
+    if ((result & 6) == 2) {
+        finish("the root filesystem was repaired");
+    }
+    allow_seconds(40);
+    if (mount(NULL, "/", NULL, MS_REMOUNT, "errors=remount-ro") != 0) {
+        console_report("tabula-init: the root stays read-only: %s", strerror(errno));
+    }
     root_ready = true;
-    record(RECORD_SWITCH_ROOT, "switched to the TabulaOS root filesystem");
+    record(RECORD_SWITCH_ROOT, "switched to the TabulaOS root filesystem, check %d\n%s",
+           result, report);
     return 0;
 }
 
@@ -830,20 +960,6 @@ static void set_clock(const char *settings) {
     }
 }
 
-static bool find_input(const char *wanted, char *path, size_t size) {
-    for (int number = 0; number < 64; number++) {
-        char attribute[96], name[128];
-        snprintf(attribute, sizeof(attribute), "/sys/class/input/event%d/device/name",
-                 number);
-        read_line(attribute, name, sizeof(name));
-        if (strcmp(name, wanted) == 0) {
-            snprintf(path, size, "/dev/input/event%d", number);
-            return true;
-        }
-    }
-    return false;
-}
-
 static pid_t start_session(const char *settings) {
     char timezone[64] = "", self_test[256] = "";
     find_option(settings, "tabula.tz", timezone, sizeof(timezone));
@@ -865,6 +981,8 @@ static pid_t start_session(const char *settings) {
     setenv("TABULA_TZ", timezone, 1);
     setenv("TABULA_SELF_TEST", self_test, 1);
     setenv("TABULA_PRIMARY", primary ? "1" : "0", 1);
+    setenv("TABULA_POWER_OFF", POWER_OFF, 1);
+    setenv("TABULA_SHELL_ENDED", SHELL_ENDED, 1);
     execl("/usr/bin/xinit", "xinit", RUNTIME "/native-session.sh", "--",
           RUNTIME "/native-xserver.sh", ":0", "-nolisten", "tcp", "-s", "0", "-dpms",
           "-nocursor", NULL);
@@ -917,25 +1035,38 @@ static void toggle_screen(int touch) {
 }
 
 /*
- * Lights a blanked screen for an incoming call, and blanks it again if the call was
- * missed and nobody touched the phone. A screen that was on is left alone.
+ * Lights a blanked screen for a call or an alarm, and blanks it again if none of them was
+ * answered and nobody touched the phone. A screen that was on is left alone.
  */
-static void follow_calls(int touch, unsigned int touches, bool power_used) {
-    static bool lit;
+static void follow_alerts(int touch, unsigned int touches, bool power_used) {
+    static const char *const wake[] = {ALERT_WAKE "call", ALERT_WAKE "clock"};
+    static const char *const rest[] = {ALERT_REST "call", ALERT_REST "clock"};
+    static unsigned int lit; /* one bit for each alert that needs the screen since it was lit */
     static unsigned int touches_when_lit;
     if (power_used) {
-        lit = false;
+        lit = 0;
     }
-    if (unlink(CALL_WAKE) == 0 && screen_blanked()) {
-        toggle_screen(touch);
-        lit = !screen_blanked();
-        touches_when_lit = touches;
+    for (unsigned int alert = 0; alert < ARRAY_SIZE(wake); alert++) {
+        if (unlink(wake[alert]) != 0) {
+            continue;
+        }
+        if (screen_blanked()) {
+            toggle_screen(touch);
+            lit = screen_blanked() ? 0 : 1u << alert;
+            touches_when_lit = touches;
+        } else if (lit != 0) {
+            lit |= 1u << alert;
+        }
     }
-    if (unlink(CALL_REST) == 0) {
-        if (lit && touches == touches_when_lit && !screen_blanked()) {
+    for (unsigned int alert = 0; alert < ARRAY_SIZE(rest); alert++) {
+        if (unlink(rest[alert]) != 0) {
+            continue;
+        }
+        bool last = lit == 1u << alert;
+        lit &= ~(1u << alert);
+        if (last && touches == touches_when_lit && !screen_blanked()) {
             toggle_screen(touch);
         }
-        lit = false;
     }
 }
 
@@ -944,7 +1075,8 @@ static const char *supervise(pid_t session, double seconds, unsigned int *touche
     int power = -1;
     int touch = open("/dev/input/tabula-touch", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     double pressed = -1;
-    bool confirmed = false;
+    double ready = -1; /* when Home was there */
+    bool settled = false;
     allow_seconds(primary ? 30 : seconds + 30);
     double end = uptime() + seconds;
     for (unsigned int tick = 0; primary || uptime() < end; tick++) {
@@ -953,7 +1085,11 @@ static const char *supervise(pid_t session, double seconds, unsigned int *touche
         while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
             if (pid == session) {
                 record(RECORD_SESSION_END, "session ended with status %d", status);
-                return "the desktop stopped";
+                switch_off = access(POWER_OFF, F_OK) == 0;
+                if (switch_off || (ready >= 0 && access(SHELL_ENDED, F_OK) == 0)) {
+                    save_returns(0);
+                }
+                return switch_off ? "the user switched the phone off" : "the desktop stopped";
             }
         }
         if (power < 0 && tick % 10 == 0
@@ -962,16 +1098,16 @@ static const char *supervise(pid_t session, double seconds, unsigned int *touche
         }
         if (primary && tick % 10 == 0) {
             allow_seconds(30);
-            if (!confirmed && power >= 0 && touch >= 0
+            if (ready < 0 && power >= 0 && touch >= 0
                 && access("/run/tabula-boot-ok", F_OK) == 0) {
-                if (!save_returns(0)) {
-                    return "could not clear the boot retry counter";
-                }
-                confirmed = true;
+                ready = uptime();
                 record(RECORD_SESSION, "Home ready, slot A confirmed");
             }
-            if (!confirmed && tick >= 900) {
+            if (ready < 0 && tick >= 900) {
                 return "persistent startup not confirmed";
+            }
+            if (!settled && ready >= 0 && uptime() - ready >= SETTLED_SECONDS) {
+                settled = save_returns(0);
             }
         }
         struct input_event event;
@@ -999,8 +1135,9 @@ static const char *supervise(pid_t session, double seconds, unsigned int *touche
         while (touch >= 0 && read(touch, &event, sizeof(event)) == sizeof(event)) {
             *touches += event.type == EV_KEY && event.code == BTN_TOUCH && event.value == 1;
         }
-        follow_calls(touch, *touches, power_used);
-        if (tick % 50 == 49) {
+        follow_alerts(touch, *touches, power_used);
+        /* Of a trial that crashes, only the logs on disk are left. */
+        if (tick % (primary ? 600 : 50) == 49) {
             sync();
         }
         usleep(100000);
@@ -1043,6 +1180,7 @@ int main(void) {
         root_device = wait_for("/dev/nvme0n1", 10) ? "/dev/nvme0n1" : "/dev/vda";
     } else {
         if (!find_storage(30)) {
+            to_bootloader = true; /* without it, starts cannot be counted */
             finish("storage did not appear");
         }
         if (!read_boot_request(settings, sizeof(settings))) {

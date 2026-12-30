@@ -1,16 +1,15 @@
-# Mobile OS specification sheet
+# TabulaOS specification sheet
 
-**Status:** Development prototype; not ready to install on a OnePlus 12.  
-**Snapshot:** 2026-12-03 UTC. Build progress and test results can change.
+**Status:** Development prototype. It runs natively on its developer's OnePlus 12, but is
+not ready for a phone that somebody needs.
 
-Mobile OS is a portrait-oriented Linux phone shell built in Rust with Makepad.
-It launches native Linux applications, not Android apps. Its current test
-environment is an ARM64 virtual phone; the OnePlus 12 port is being prepared
-but has not been validated on the handset.
+**Snapshot:** 2026-12-29.
 
-**Next handset gates:** a reliable observable diagnostic channel and verified
-RAM-only selection of the generic/vendor ramdisks. Working-LineageOS recovery
-checks do not establish that the native candidate can be booted safely.
+TabulaOS is a portrait-oriented Linux phone OS. Its shell is built in Rust with Makepad.
+It has its own apps for calls, texts, email, contacts, photos, videos, the camera and
+music, and launches native Linux applications for the rest, not Android apps. An ARM64
+virtual phone serves for tests without the phone. The [README](../README.md) lists what
+works on the OnePlus 12.
 
 ## Platform
 
@@ -20,10 +19,10 @@ checks do not establish that the native candidate can be booted safely.
 | Target architecture | AArch64 / ARM64 Linux |
 | Target handset | OnePlus 12 CPH2583 (`waffle`), Qualcomm SM8650 / Snapdragon 8 Gen 3 |
 | Userspace | Native Linux; no Android framework, Android apps, or Android system services |
-| Phone rootfs | Debian ARM64 trixie with systemd and APT; archive, shell-library and isolated shell/Email/Contacts window-startup checks passed. Full graphical boot and handset runtime are unvalidated |
-| Kernel | Android-derived, device-specific Linux kernel; diagnostic build `6.1.177-g311084c0cf6d` completed. It is not a validated handset kernel |
-| Display session | X11 with Openbox for the contained native apps and Onboard keyboard; Cage-only Wayland does not support this integration |
-| Audio and connectivity services | PulseAudio, NetworkManager, BlueZ and ModemManager are selected for the phone rootfs; handset functionality is unverified |
+| Phone rootfs | Ubuntu 24.04 packages, started by TabulaOS's own `/init` (`os/oneplus12/native-init.c`) instead of systemd. `build-rootfs.sh` makes a Debian trixie archive with systemd, which has not run on the phone |
+| Kernel | Android-derived 6.1 kernel with the phone's own driver modules |
+| Display session | X11 with Openbox for the contained native apps and Onboard keyboard, 1440 x 3168 at 90 Hz on the phone, drawn by the processor (Mesa llvmpipe). Cage-only Wayland does not support this integration |
+| Audio and connectivity services | PulseAudio, NetworkManager and ModemManager work on the phone. BlueZ has not been tried there |
 | Test environment | ARM64 QEMU virtual phone, exercised at 448 x 1000; emulated hardware is not evidence of physical-phone compatibility |
 
 ## Interface and built-in features
@@ -48,11 +47,16 @@ and platform-native system permission dialogs.
   open GNOME Calendar and GNOME Weather; their data is separate and is not
   automatically imported or synchronized. The old controls remain available
   under Old Calendar and Old Weather.
-- The time button opens GNOME Clocks. Existing Tabula alarms and timers remain
-  active in their separate persistent service and can be managed with Old
-  Clock. They are not imported into GNOME Clocks; GNOME Clocks notifications
-  and suspend wake have not been qualified on this system. Tabula's alerts
-  do not wake a suspended device and handset operation remains unverified.
+- The time button opens GNOME Clocks. Its alarms ring only while it runs, so
+  Back hides it instead of closing it, and the shell starts it behind Home if
+  one of its alarms is on.
+- Old Clock has one daily alarm and one timer of Tabula's own, which GNOME
+  Clocks does not show. They ring until somebody answers or ten minutes have
+  passed, also when the shell is busy or an app is open. The alert covers a
+  part of the screen and can be answered there. With a boot image from
+  2026-12-29 or later it also lights a dark screen. Nothing rings while the
+  phone is off. What was due then is shown after the start, without sound. All
+  of this was tested on a PC only.
 - Onboard supplies the on-screen keyboard in the X11 session; physical
   keyboard input is available for shell fields. When the native app viewport
   shrinks, the host attempts to reveal a clipped focused field through its
@@ -62,18 +66,16 @@ and platform-native system permission dialogs.
   withdraw its own notification. Clock's persistent alerts use a separate
   presenter; application notification delivery and wake remain unverified
   on the handset.
-- Settings opens Tabula's settings, including the battery-percentage toggle
-  and a GNOME Settings button. GNOME's panels and hardware integration remain
-  unverified. Tabula Hardware / Power retains the previous controls for Wi-Fi,
-  Bluetooth, mobile data/APN, brightness, speaker volume and mute (also with the volume keys), plus power
-  actions. These controls are not proof that OnePlus hardware works.
-- Device Status reports detected interfaces and devices, not functional
-  certification.
+- Settings opens Tabula's settings: battery percentage, Wi-Fi, Bluetooth, the
+  mobile radio, mobile data and its APN, brightness, volume and mute (also with
+  the volume keys), Restart and Shut down. Two buttons open GNOME Settings and
+  its online accounts. GNOME's panels and hardware integration remain
+  unverified, and a control is not proof that the OnePlus hardware works.
 
 ## Applications
 
-Home opens Tabula Courier and Tabula Zephyr, its own apps, and launches the following native
-Linux clients when installed. Application
+Home opens its own apps, Tabula Courier, Tabula Vision and Tabula Zephyr, and launches the
+following native Linux clients when installed. Application
 availability, interaction quality and hardware support vary; an unavailable
 client reports an error instead of falling back to an Android app.
 
@@ -81,7 +83,7 @@ client reports an error instead of falling back to an Android app.
 |---|---|
 | Phone, messages, email, contacts | Tabula Courier, built into the shell |
 | Web browser | GNOME Web (Epiphany) |
-| Camera / photos | Cheese / gThumb |
+| Camera, photos, videos | Tabula Vision, built into the shell |
 | Music | Tabula Zephyr, built into the shell. Plays MP3, FLAC and Ogg Vorbis files from the `Music` folder; other formats are counted but not played. The OnePlus 12 speaker starts with the phone |
 | Maps | GNOME Maps |
 | Files | Thunar |
@@ -89,7 +91,6 @@ client reports an error instead of falling back to an Android app.
 | Calculator | GNOME Calculator |
 | Calendar / Clock / Weather | GNOME Calendar / GNOME Clocks / GNOME Weather |
 | Settings | Tabula preferences and hardware controls, with a GNOME Settings button |
-| Device status | Built into the shell |
 
 Home has one Courier slate for all of these, and the app list has one COURIER tile. The slate
 shows a call in progress, missed calls, and new texts and email, and opens the Inbox, where calls,
@@ -102,7 +103,8 @@ offer is "Unavailable". There is no airplane mode switch yet: it counts as on wh
 
 Courier uses the Evolution Data Server address book, which GNOME apps can use too. Native link
 and attachment handoff covers supported HTTP(S), email, SMS, geographic,
-folder and file requests; telephone, SMS and email links fill in a draft in Courier. App windows
+folder and file requests; telephone, SMS and email links fill in a draft in Courier,
+and photos and videos open in Vision. App windows
 are managed within the shell with a Back control. Home backgrounds the
 current app; selecting its tile resumes it. Multiple app sessions can remain
 open; selecting another app backgrounds the previous session without closing
@@ -115,19 +117,27 @@ local session bus and other desktop services.
 **Calls and texts:** Courier places and answers calls and sends and receives SMS
 through ModemManager. On the OnePlus 12 calls with sound, and texts, worked in both
 directions over LTE on one carrier. SPEAKER, MUTE and the volume keys work during a call.
-Every call starts at the earpiece, and music waits until it has ended. Nothing may be heard
-before the other person answers. Emergency calls passed with a simulated modem only. The
-OnePlus session starts the modem about 40 seconds after the phone. Without a working modem Courier says that emergency calls cannot be made. With a
-modem but no working SIM card it still tries emergency numbers. A call does not lose a text
-that was being written. RCS is
-not implemented, and texts are always sent as SMS. MMS (picture and group
-messages) is not supported: a note says that a picture message came. Messages that a
-network sends to the phone's software are not shown. A text that fails stays in its
-conversation and is sent again with a tap. Conversations and the call list can be deleted.
+Every call starts at the earpiece, and music waits until it has ended. If the network sends
+no ringing tone, the phone makes one; this is unverified on the phone. The OnePlus session
+starts the modem about 40 seconds after the phone. A call does not lose a text that was being
+written, or the place in what was being read. RCS is not implemented, and texts are always
+sent as SMS. MMS (picture and group messages) is not supported: a note says that a picture
+message came. Messages that a network sends to the phone's software are not shown. A text
+that fails stays in its conversation and is sent again with a tap. Conversations and the call
+list can be deleted. With a full storage calls and texts still work, and Courier says that it
+cannot save them.
 
-An incoming call lights a blanked OnePlus screen, and a missed one blanks it
-again. `native-init.c` does this, so it needs a newly installed boot image; it is
+**Emergency calls:** do not rely on them. They passed with a simulated modem only. Without a
+modem Courier says that they cannot be made. Without a working SIM card or network, or with the
+radio off, it still tries emergency numbers and says that they may fail.
+
+**Mobile data:** Settings has a switch for the internet over the SIM card. It is off at first, and
+is used only without Wi-Fi and never while roaming. It passed with a simulated modem only, and is
 unverified on the phone.
+
+An incoming call and an alarm light a blanked OnePlus screen, which is blanked again
+if nobody answers. `native-init.c` does this, so it needs a newly installed boot image;
+it is unverified on the phone.
 
 **Contacts:** Contacts can be searched, added, changed and deleted, and called, texted
 or emailed. The page edits a name, two phone numbers, two email addresses and a note;
@@ -143,12 +153,33 @@ a restart.
 **Email:** Courier shows the newest 50 inbox messages of every GNOME Online
 Accounts mail account and can reply, write and move mail to Trash. It uses only
 encrypted connections, shows HTML mail as text without loading anything from it,
-and opens an attachment only when it is tapped, after saving it in Downloads.
+and opens an attachment only when it is tapped, after saving it in Downloads. An email that
+cannot be opened says why, and a tap tries again.
 Attachments can be sent, up to 20 MB in total. While the keyring is locked Courier does
 not fetch mail or ask for the password until UNLOCK EMAIL is tapped. This passed with a local IMAP and SMTP
 server; no provider's OAuth sign-in has been verified. Courier keeps calls, texts,
 drafts and opened mail in `courier/courier.db` in the shell's data folder, readable by
 the phone's user only and not encrypted.
+
+**Photos and videos:** Vision shows the JPEG, PNG, WebP, GIF and BMP pictures and the
+videos in Pictures, Videos, Downloads and DCIM, by month or by folder. HEIC, AVIF,
+TIFF and raw pictures are counted but not shown. A swipe goes to the next picture, two
+taps zoom, and two taps with the second one held and dragged zoom freely; pinching is
+not possible because the X11 session reports one finger only. TURN turns what is on
+screen, not the file. DELETE moves the file to the trash after a second tap. The trash is
+an album: a file can go back from there or be deleted for good, and EMPTY TRASH deletes
+all of it. EMAIL attaches a file to an email in Courier. Which videos play depends on the
+installed GStreamer plugins. Every picture is decoded by a process of its own, which may use
+30 seconds and 2 GB of memory, so a damaged or crafted file cannot end the shell. Small
+stills are kept in `vision/` in the shell's data folder, readable by the phone's user only,
+and removed with their picture.
+
+**Camera:** Vision takes photos into `Pictures/Camera` and records videos with sound into
+`Videos/Camera`. It uses any camera that GStreamer finds through libcamera or V4L2,
+stops when another page or app takes the screen, and completes a recording first.
+This passed with pretended cameras and sound only. **The OnePlus 12 cameras have no
+working Linux driver here yet, so Vision reports that no camera was found on it.** There
+is no flash, focus, zoom or exposure control.
 
 ## Data, networking and security
 
@@ -161,32 +192,23 @@ the phone's user only and not encrypted.
   already-provisioned profile. New shell-created profiles do not save the PSK.
 - Browser web processes use the WebKit bubblewrap sandbox in the tested VM.
   X11 client containment itself is not a general application sandbox.
-- Hardware actions use narrowly scoped polkit permissions for the active
-  local session; missing services, authorization or drivers produce errors.
+- Hardware actions use narrowly scoped polkit permissions for the phone's
+  user; missing services, authorization or drivers produce errors.
 - A manual userspace update script checks an expected SHA-256 and AArch64 ELF
   and supports shell-binary rollback. This is not a complete signed OTA,
   kernel update or device recovery system.
 - Full-disk encryption, verified boot and an end-to-end device security model
   have not been established for this port.
 
-## OnePlus 12 readiness
+## The OnePlus 12 port
 
-| Area | Evidence and remaining work |
+| Area | State |
 |---|---|
-| Compiler | Native ARM64 Clang built and checked for AArch64 and ARM/Thumb output; equivalence to the official optimized compiler is not established |
-| Diagnostic kernel | Image, 376 in-tree modules and 161 device-tree outputs built; 542 recorded checksums verified. Scoped reference-module import checks passed; full ABI/runtime remain unvalidated |
-| External modules | All 48 targets built, producing 155 modules. Architecture, release and separate WLAN-profile symbol/dependency checks passed; 374 retained reference modules have matching versioned imports and offline dependency coverage. Hardware and full reference ABI remain unverified |
-| Device tree | New kernel outputs reproduced all 30 authoritative merged trees; 12 overlay checks and scoped reference phandle comparisons passed. Hardware remains unverified |
-| Root filesystem | Approximately 1.8 GiB archive with the shell and 530-module Kiwi profile; package audit, loader, installed-module hashes and archive contents/integrity checks passed. Shell, Email and Contacts open windows in isolated tests; the packaged X11/Openbox session reaches a 540 x 1200 fullscreen shell using Mesa llvmpipe. Portal/system-service integration, full graphical boot and handset GPU remain unverified |
-| Boot chain | Candidate kernel and production diagnostic PID1 reach the waiting loop in diskless QEMU using the reference vendor and diagnostic generic ramdisks. An isolated embedded-probe kernel also passed virtual entry and handoff, with a no-probe control. A local fastboot mock confirms host-side boot-v4 packaging. The active ABL partition prefix matches the signed OTA target, but these results do not establish handset output, bootloader ramdisk selection, command-line delivery or recovery. Components remain unsigned/unpadded and not installable |
-| Early USB diagnostics | Candidate-kernel QEMU passed virtual ACM binary loopback; this does not test the phone. The recomputed provider graph includes the camera-clock syscon reference and yields 79 candidate modules across 84 DT nodes. A private 69-path connector experiment changes charger-event handling and is not approved for handset use. Two earlier vendor-property instances remain unclassified. Repeater, PDC, SMMU and camera-clock paths include hardware writes. No handset modules were loaded or gadget configured; charging policy and physical enumeration remain unvalidated |
-| UART diagnostics | The candidate DT names an enabled GENI debug UART, and existing LineageOS registers `ttyMSM0` at the matching controller. SoC pin labels do not establish physical access, safe electrical levels or observable output |
-| RAM diagnostics | Candidate and running-LineageOS configurations enable builtin pstore console/pmsg/ramoops. The selected DT dynamically reserves 2.25 MiB entirely for console/pmsg, without a fixed address or panic-record allocation. The same allocated address was measured across one existing-LineageOS reboot, but both expected console files and the pmsg file were absent afterward. The candidate kernel retained synthetic console and pmsg markers across a reset with a fixed-address QEMU fixture; this does not prove handset retention. Phone returned on slot B at UID 2000. Handset delivery, reset loss/removal cause and cross-kernel/cold-boot observability remain unproven |
-| Firmware | Authorized read-only rooted ADB acquired 45 private firmware files; hashes and Qualcomm ELF segment checks passed. A separate approximately 1.8 GiB successor preserves the original archive, shell and 530 modules. Pinned-source review identifies userspace-triggered secure-VM loading and disabled SPSS remoteproc auto-boot; conditional requested filenames remain missing, not proven mandatory startup blobs. OEM authenticity, final required-set selection and physical activation remain unresolved; ADB was unrooted afterward |
-| Physical hardware | Display, touch, GPU, camera, audio, modem, Wi-Fi, Bluetooth, NFC, charging, thermals and suspend have not been validated on this OS on the handset |
-| Installation and recovery | Primary rollback is LineageOS, not OEM stock. Official 23.2 OTA/payload, eight artifacts and expanded AVB checks pass; prior boot-chain and ABL prefixes match. On 2026-12-03, sideload transport enumerated without sending a package. A normal reboot request did not produce an observed return; after local recovery interaction, the original LineageOS build returned on slot B at UID 2000. Actual reinstall, rollback counters and filesystem hashtrees remain unverified. No experimental phone boot, flash, sideload installation or slot change performed |
-| Dual-boot design | Preferred design is a rollback-preserving dual boot rather than replacing LineageOS: retain the active Android slot as the primary rollback, use a separate boot-slot chain only after signing/verification is qualified, and place TabulaOS root storage outside Android-owned logical partition data. The phone exposes separate boot/init_boot/vendor_boot/recovery A/B partitions and separate userdata and super partitions; userdata is shared between Android slots. No free dedicated Linux partition was found and no repartitioning was attempted |
-| Backup and verified boot | Public shared-storage copies and private archives were preserved locally, but the purported `/data` archive fails gzip CRC and length checks and its initial listing lacks expected app-data directories; it is not a usable backup. The `/metadata` archive passes gzip integrity, not a restore test. Backup completeness and recovery remain unverified. ADB was restored to UID 2000. Verified boot reports orange; no installable dual-boot image set is qualified, and this state alone does not establish whether an OEM signing key is needed |
+| Installation | By hand, beside LineageOS. TabulaOS uses boot slot A and a part of `super` that Android leaves free. Slot B stays LineageOS, as the way back. The bootloader is unlocked, and slot A starts without verified boot |
+| Start | After three starts that did not reach Home, the phone goes to its bootloader instead of trying again. With a boot image from 2026-12-29 or later, which has not run on the phone yet, it does so also after three crashes soon after Home, and it checks its file system at every start |
+| Drivers | The phone's own kernel modules, firmware and calibration files, which are not in this repository |
+| Protection of the phone | The partitions with its identity are read-only while the modem runs. The loudspeakers do not play without the amplifiers' feedback. Sound or the modem is left out of the next start if it crashed the phone |
+| Missing | Drivers for the cameras and the graphics chip, standby, a screen lock, encryption of the storage, and an updater |
 
 See [OnePlus 12 Linux bring-up](oneplus-12-linux-bringup.md) for detailed
 evidence, source revisions, hardware constraints and recovery precautions.

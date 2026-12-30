@@ -1,16 +1,20 @@
 # TabulaOS
 
 TabulaOS is a native Linux phone OS. Its first device is the OnePlus 12. It has a
-Rust/Makepad home shell (`mobile-os-shell`) on X11 with Openbox, an Onboard keyboard,
-GTK/GNOME apps embedded by a Python app host, and the Remus messenger (GTK/Python
-client with a Rust transport).
+Rust/Makepad home shell (`mobile-os-shell`) on X11 with Openbox, with its own apps for
+calls, texts, email and contacts (Courier), music (Zephyr), and photos, videos and the
+camera (Vision). It also has an Onboard keyboard, GTK/GNOME apps embedded by a Python app
+host, and the Remus messenger (GTK/Python client with a Rust transport). The plan is to
+replace the GTK apps with native ones, one at a time.
 
 ## Layout
 
-- `src/`: shell. `main.rs` contains the UI and navigation, `native_apps.rs` handles app surfaces and Home hiding, and `onboard.rs` controls the keyboard.
-- `scripts/native-app-host.py`: embeds GTK apps under the shell. Tests are `scripts/test-*.py`.
+- `src/`: shell. `main.rs` contains the UI and navigation, `native_apps.rs` handles app surfaces and Home hiding, `onboard.rs` controls the keyboard, and `settings.rs` the Settings slate.
+- `src/courier/`, `src/zephyr/`, `src/vision/`: the shell's own apps. `src/service.rs` runs the Python helpers of the first and the last.
+- `scripts/`: those helpers (`courier-service.py`, `vision-service.py`), `hardware-settings.py`, `clock-service.py`, and `native-app-host.py`, which embeds GTK apps under the shell. Tests are `scripts/test-*.py`.
 - `apps/remus-native/`: native Remus client. `crates/remus-*`: Remus Rust code.
-- `os/oneplus12/`: phone boot, init, display, installers, keyring prompt, and schemas. `os/virtual-phone/`: session, Openbox, and build scripts.
+- `os/oneplus12/`: phone boot, init, display, installers, keyring prompt, and schemas. `audio/`: the speaker and the sound of calls. `modem/`: calls, texts and mobile data over LTE.
+- `os/virtual-phone/`: session, Openbox, and build scripts.
 - `os/keyboard/`: Onboard theme and the editing row (`Editing.xml`/`.svg`, embedded in the shell).
 - `docs/oneplus-12-linux-bringup.md`: full device bring-up log.
 - `makepad/`: vendored Makepad. Do not edit it unless the task requires it.
@@ -19,9 +23,10 @@ client with a Rust transport).
 
 ```
 cargo build --offline --release --bin mobile-os-shell                # host
-bash os/virtual-phone/build-shell-arm64.sh --release --offline       # phone (ARM64)
-cargo test --offline --bin mobile-os-shell -- onboard:: native_apps::
+bash os/virtual-phone/build-shell-arm64.sh --release --offline       # phone (ARM64), and Remus' transport
+cargo test --offline
 /usr/bin/python3 scripts/test-native-app-host.py                     # run each scripts/test-*.py directly
+gcc -Wall -Wextra -o /tmp/test scripts/test-native-init-screen.c && /tmp/test   # test-diagnostic-init.c too
 (cd apps/remus-native && /usr/bin/python3 -m unittest test_client)
 git -c core.whitespace=cr-at-eol diff --check
 ```
@@ -32,8 +37,9 @@ git -c core.whitespace=cr-at-eol diff --check
 ## Conventions
 
 - Push ongoing work to `master`. Never change `main`. Do not commit `.vscode/settings.json`.
-- Keep each file's existing line endings. `README.md`, `os/keyboard/Gboard.theme`, and
-  `scripts/test-onboard-service.py` use CRLF. `.gitattributes` forces LF for `*.sh`.
+- Keep each file's existing line endings. More than 50 files use CRLF, among them `README.md`,
+  `Cargo.toml` and `scripts/hardware-settings.py`. `git ls-files --eol FILE` tells.
+  `.gitattributes` forces LF for `*.sh`.
 - Never commit credentials, proprietary firmware, device calibration files, deployment archives, or screenshots of personal data.
 
 ## Device safety

@@ -7,35 +7,37 @@ TabulaOS and Android. First-party interfaces, including Remus on Android, should
 follow Tabula's flat, dark gray visual design while respecting platform
 accessibility and system permission dialogs.
 
-**Development prototype: not ready for handset installation.** The virtual
+**Development prototype.** TabulaOS starts natively on its developer's OnePlus 12, next to
+LineageOS, which stays installed as the way back. Do not put it on a phone that you
+need: the installation is manual, and important parts are missing. The virtual
 phone is a test environment, not proof of working phone hardware. The userspace
 does not include an Android framework, Android apps, or Android system services.
 The handset kernel is Android-derived for device-specific support.
+
+**Do not rely on TabulaOS for emergency calls.** Nobody has tried one yet.
+
+**Do not install updates of the LineageOS beside it.** Android writes an update to the other
+slot, and that is where TabulaOS is. It can destroy TabulaOS and your files in it.
 
 ## Documentation
 
 - [OS specification sheet](docs/mobile-os-spec-sheet.md)
 - [OnePlus 12 bring-up and safety gates](docs/oneplus-12-linux-bringup.md)
 
-## Current handset milestone (2026-12-12 UTC)
+## What works on the OnePlus 12 (2026-12-29)
 
-- The pinned handset kernel now cross-builds on Linux x86 with the matching
-  Android compiler. Its diagnostic configuration and 376 in-tree modules
-  passed format checks and a diskless QEMU boot, not a handset test.
-- An unsigned offline experiment combining the available official LineageOS
-  kernel and diagnostic ramdisk reaches PID 1 in diskless QEMU. It is not
-  suitable for a phone boot and does not validate handset drivers.
-- The diagnostic init's opt-in USB serial test works with a simulated USB
-  controller only; physical handset USB diagnostics remain blocked.
-- Native module profiles, the Debian rootfs archive and isolated graphical
-  session startup have passed their documented checks.
-- The test-phone recovery goal is a usable LineageOS installation, not an
-  exact rollback. A newer signed bundle is available, but its compatibility
-  and actual reinstall have not been verified; its boot images differ from
-  the installed ones despite 20 selected firmware targets matching.
-- The RAM-console marker was not observable after a LineageOS reboot.
-  Reliable native diagnostics and RAM-only generic/vendor ramdisk selection
-  remain gates before an experimental candidate boot.
+| Part | State |
+| --- | --- |
+| Start, display, touch, on-screen keyboard, buttons, battery level | Work. The processor draws the picture, not the graphics chip |
+| Wi-Fi | Works, also with WPA3 |
+| Speaker, music, volume keys | Work |
+| Calls with sound, and texts | Work over LTE. Tried with one carrier |
+| Mobile data, the ringing tone, alarms, lighting a dark screen for a call or an alarm, switching off | Written, not tried on the phone yet |
+| Cameras | No driver yet |
+| Headphones, Bluetooth, NFC, positioning | Not tried yet |
+| Standby, screen lock, encryption of the storage | Missing |
+
+The [bring-up log](docs/oneplus-12-linux-bringup.md#native-boot-status-2026-12-27) has the details.
 
 Private firmware, device captures, boot images and rootfs archives are not
 included in this source repository.
@@ -47,10 +49,12 @@ included in this source repository.
 - `src/courier/`: Tabula Courier, for calls, texts, email and contacts. Its
   service, `scripts/courier-service.py`, talks to ModemManager, mail servers and
   the address book.
+- `src/vision/`: Tabula Vision, for photos, videos and the camera. Its service,
+  `scripts/vision-service.py`, runs the camera and looks into videos with GStreamer.
 - `crates/remus-core/`: experimental, transport-independent Remus session
   building block.
-- `crates/remus-native/`: Linux TCP transport and backend for authenticated
-  live text sessions.
+- `crates/remus-native/`: Linux transport and backend for authenticated sessions,
+  directly over TCP or through the relay.
 - `apps/remus-native/`: experimental native Linux Remus interface.
 - `crates/remus-android/`: native Android bridge to the Remus core.
 - `apps/remus-android/`: experimental Android local-Wi-Fi messaging and calling app.
@@ -75,10 +79,10 @@ to the project-owned code; dependency licenses remain applicable.
 
 ## Development
 
-### Test on the configured LineageOS phone
+### Try it inside LineageOS
 
-The test phone has an experimental ARM64 Ubuntu userspace in Termux. Open
-Termux and run:
+Before the native start, the shell ran inside LineageOS, in an ARM64 Ubuntu userspace in
+Termux. This still works where it is set up. Open Termux and run:
 
 ```sh
 ~/bin/tabulaos
@@ -89,21 +93,27 @@ to stop it, return to Termux and press **CTRL**, then **C**. The launcher
 requires the installed `tabulaos` PRoot container, Termux:X11 and the runtime
 packages described in the [bring-up notes](docs/oneplus-12-linux-bringup.md).
 It is not a standalone OS installation and does not replace Android.
+
+### What Home shows
+
 The Slate home screen shows the local clock, next local event and weather,
-with shortcuts to communications, music, gallery and the expandable app list.
+with shortcuts to communications, music, photos and the expandable app list.
 The Remus tile requests the native Linux `tabula-remus` client. It must be
 installed separately as described below; the shell does not invoke an Android
 app.
 The Zephyr tile shows the current track. The Courier tile opens Tabula Courier for calls,
 texts, email and contacts, and shows a call in progress, missed calls, and new texts and
 email. The Settings tile opens Settings, and shows the state of Wi-Fi, the mobile signal,
-mobile data, roaming, Bluetooth, NFC and airplane mode.
+mobile data, roaming, Bluetooth, NFC and airplane mode. The Vision tile opens photos and
+videos, and the Camera tile Vision's camera.
+
+### Build and test
 
 For the shell on a supported desktop with Rust and the platform dependencies:
 
 ```sh
 cargo check
-cargo test --bin mobile-os-shell
+cargo test
 cargo run --bin mobile-os-shell
 ```
 
@@ -116,8 +126,9 @@ cargo test --manifest-path crates/remus-native/Cargo.toml
 
 For the optional relay protocol test, start an isolated Java relay on loopback,
 set `REMUS_TEST_RELAY_PORT` to its port and `REMUS_TEST_RELAY_CA` to its test
-CA certificate, then run (the UI suite also uses an isolated emulator when
-`REMUS_TEST_ANDROID_SERIAL` is set):
+CA certificate, which must name only `localhost`, then run (the Python suites
+also use an isolated emulator when `REMUS_TEST_ANDROID_SERIAL` is set; the calls
+need its Wi-Fi):
 
 ```sh
 cargo test --manifest-path crates/remus-native/Cargo.toml --test relay_interop -- --ignored
@@ -127,16 +138,21 @@ cargo test --manifest-path crates/remus-native/Cargo.toml --test relay_interop -
 
 ### Experimental native Remus client
 
-The Linux client supports direct live text and a contact-only seven-day feed.
-Both people must manually verify each other's identity codes and connect over
-IPv4 or use the same automatic relay. Up to 500 recent messages and 500 feed
-posts (each within a 256 KiB cap) are saved with the identity in the system
-keyring. Feed posts are encrypted
-separately for every saved contact and retained in a bounded local outbox even
-when disconnected. Delivery is retried until acknowledged while each contact
-is connected; Android peers can also deliver their queued feed posts
-to the native client. Saved-contact text messages can also be queued for up to
-24 hours; their history shows queued, delivered, read, or expired status.
+The Linux client supports text messages, voice calls and a contact-only
+seven-day feed. Both people must manually verify each other's identity codes,
+save each other as contacts, and connect over IPv4 or use the same automatic
+relay. Up to 500 recent messages and 500 feed posts (each within a 256 KiB cap)
+are saved with the identity in the system keyring. Everything together may take
+512 KiB. When there is not enough room, the oldest items of whoever fills the most
+go first, so no contact can push out what the others wrote.
+Feed posts are encrypted separately for every saved contact and retained in a
+bounded local outbox even when disconnected. Delivery is retried until
+acknowledged while each contact is connected; Android peers can also deliver
+their queued feed posts to the native client. Text messages are queued for up to
+24 hours, also while connected; their history shows queued, delivered, read, or
+expired status, and a message that got lost with the connection is sent again.
+Only contacts whose version knows no queued messages get live ones, which are
+not confirmed.
 When disconnected, press Enter or select QUEUE to queue a saved contact's
 message. A later authenticated receipt can update an expired message's status.
 Delivery and retries require both clients to be connected, directly or through
@@ -149,13 +165,17 @@ contact identities and connection metadata to the relay. The local relay path
 has been tested with native and Android emulator peers, not physical devices.
 Native voice calls use GStreamer WebRTC with Opus, DTLS fingerprinting, ICE
 candidate restriction to the selected direct IPv4 address, mute, hangup, and
-decline support. Relay calls use TURN credentials returned by the authenticated
-relay and relay-only ICE candidates. Native-to-native audio has passed both
-local direct WebRTC and the public relay/TURN path. Moto-to-OnePlus Android
-tests passed encrypted messaging and public relay/TURN WebRTC calls in both
-directions, plus direct Wi-Fi media. It uses the experimental shared Remus core
-and has not been independently security reviewed; do not use it for sensitive
-messages.
+decline support. The microphone opens, and the contact is heard, only after the
+certificate of the media connection has matched the fingerprint that came over
+the authenticated session. A call that is not answered within 45 seconds, or
+not connected within another 45 seconds, ends. Relay calls use TURN credentials
+returned by the authenticated relay and relay-only ICE candidates. Automated
+tests check that both sides hear each other over a direct connection, also with
+the Android app in an emulator. Real sound, calls through TURN and calls with a
+physical Android phone have not been checked with this version. Moto-to-OnePlus Android tests passed encrypted messaging and
+public relay/TURN WebRTC calls in both directions, plus direct Wi-Fi media. It
+uses the experimental shared Remus core and has not been independently security
+reviewed; do not use it for sensitive messages.
 On Android, the invitation screen shows the device's public identity code and
 the contacts screen can add a verified code manually. For a direct session,
 select the contact on Android, open Settings and Advanced settings, reset the
@@ -163,19 +183,19 @@ automatic connection, and choose Listen or Connect with the matching address
 and port. Android direct mode requires both devices on the same Wi-Fi subnet.
 
 The client needs Python 3, GTK 3, the Python GI bindings, the Secret 1 and
-GStreamer 1.0 GI typelibs, the GStreamer base/good/bad plugins, PulseAudio,
-the `python3-qrcode` package, system TLS CA certificates, a private
+GStreamer 1.0 GI typelibs, the GStreamer base/good/bad and libnice plugins,
+PulseAudio, the `python3-qrcode` package, system TLS CA certificates, a private
 `XDG_RUNTIME_DIR`, and a Secret Service keyring. On native OnePlus builds,
 use the keyboard inside the keyring prompt to create or unlock it. While
 the prompt has exclusive input, tap **Cancel** to return to Remus, then
 **Retry identity lookup** under **contacts** to try again. The native client
 can copy its Android-compatible public-key payload or display it as a QR code.
 It accepts raw key codes and Android Remus v1/v2/contact/invitation payloads in
-the contact field. Save verified contact codes
-with a name in the client and select them from the saved contacts list. The
-identity, contacts, and bounded message history are stored in the keyring;
-losing it can permanently lose them. Existing key-only identities are
-preserved when contacts are saved.
+the contact field. Save verified contact codes with a name in the client and
+select them from the saved contacts list; only saved contacts can be connected,
+and there can be 500 at most. The identity, contacts, and bounded message
+history are stored in the keyring; losing it can permanently lose them. Existing
+key-only identities are preserved when contacts are saved.
 Build and install on the target Linux architecture, choosing a prefix on the
 shell's `PATH`:
 
@@ -188,6 +208,8 @@ sh apps/remus-native/install.sh "$HOME/.local" \
 Add `$HOME/.local/bin` to `PATH` when using this prefix. Existing OS images do
 not yet package the client automatically. The installer checks that its
 backend version matches `REMUS_VERSION`; it does not install dependencies.
+For the phone, `os/virtual-phone/build-shell-arm64.sh` cross-compiles the backend
+together with the shell. Both change together: raise the version when they do.
 
 ### Experimental Tabula Remus Android app
 
@@ -403,8 +425,8 @@ This does not limit host, TURN, or provider logs, and the change is not yet
 deployed to the default relay.
 Automatic connections authenticate possession of each device identity and use
 short-lived TURN credentials. Relay challenge proofs are implemented in the
-shared Remus core, independently of Android or Google services; a native
-TabulaOS client is not yet implemented. Enrollment is open to anyone, so limit
+shared Remus core, independently of Android or Google services, and used by
+the native Linux client too. Enrollment is open to anyone, so limit
 traffic, apply TURN quotas, and monitor the server and hosting costs. The automatic relay
 limits concurrent connections per source and total active connections, plus
 per-session and in-memory daily traffic. Its daily counter resets on restart;
@@ -414,8 +436,9 @@ connections globally and 4 per source may be awaiting authentication, and
 authentication must complete within 10 seconds. When capacity is full, the
 oldest pending connection may be closed to admit a new one; authenticated
 connections are not evicted. These limits are
-not a billing guarantee or comprehensive abuse prevention. TURN credentials are
-renewed before each call and expire after 24 hours.
+not a billing guarantee or comprehensive abuse prevention. TURN credentials
+expire after 24 hours. Android renews them before each call; the Linux client
+gets them when it connects.
 The deployed relay has no individual credential revocation, offline delivery or
 automatic discovery. The optional mailbox is experimental and not deployed.
 Transient call alerts are experimental and enabled on the default relay.
@@ -549,11 +572,17 @@ must be installed on the host; missing clients report an error when opened.
 On Ubuntu/Mint, install the Home clients with:
 
 ```sh
-sudo apt-get install thunar gnome-maps gnote gnome-calculator gthumb \
-  cheese epiphany-browser evolution-data-server gnome-online-accounts \
+sudo apt-get install thunar gnome-maps gnote gnome-calculator \
+  epiphany-browser evolution-data-server gnome-online-accounts \
   gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
+  gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav \
   gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
 ```
+
+`TABULA_CAMERA_SOURCE` pretends a camera, or several separated by `|`, on a machine
+without one. Each is a GStreamer pipeline description, for example
+`videotestsrc is-live=true ! video/x-raw,width=1280,height=720`.
 
 Home backgrounds apps; different apps can stay open and resume from their tiles.
 The shell uses dark mode only. Home shows its large clock once; native apps

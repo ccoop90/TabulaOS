@@ -59,6 +59,26 @@ say "slot $slot, $(ls /vendor/firmware_mnt/image 2>/dev/null | wc -l) firmware f
 search=/sys/module/firmware_class/parameters/path
 printf '/odm/etc/wifi,%s' "$(sed 's/,*$//' "$search")" > "$search"
 
+# The clock chip cannot be set, so start_network keeps the difference to the right time.
+# A much earlier time means that the chip was reset since then. In a subshell, because a
+# damaged file would end this script.
+clock_chip=/sys/class/rtc/rtc0/since_epoch
+clock_offset=/var/lib/tabula-clock
+(
+    [ -s "$clock_offset" ] || exit 0
+    time=$(($(cat "$clock_chip") + $(cat "$clock_offset")))
+    [ "$time" -le "$(($(date +%s) - 3600))" ] || date -s "@$time" > /dev/null
+)
+
+# Starts a program again if it ends, but not forever.
+keep() {
+    for attempt in 1 2 3 4 5; do
+        "$@"
+        say "$1 ended with $?"
+        sleep 5
+    done
+}
+
 # The charger and battery are managed by the audio processor (ADSP).
 start_battery() {
     # Ubuntu's pd-mapper looks only in updates/ when, as here, the firmware
@@ -67,7 +87,7 @@ start_battery() {
     for list in /vendor/firmware_mnt/image/*.jsn; do
         ln -sf "$list" /usr/lib/firmware/updates/
     done
-    pd-mapper &
+    keep pd-mapper &
     for processor in /sys/class/remoteproc/*; do
         case "$(cat "$processor/name")" in
             *adsp) adsp=$processor ;;
@@ -122,12 +142,21 @@ start_network() {
     install -m 0600 /dev/null /var/log/network-manager.log
     LD_PRELOAD=/usr/local/lib/mobile-os-shell/wpa-oneplus12.so \
         wpa_supplicant -B -u -f /var/log/wpa_supplicant.log -O "DIR=/run/wpa_supplicant GROUP=netdev"
-    NetworkManager --debug >> /var/log/network-manager.log 2>&1 &
+    keep NetworkManager --debug >> /var/log/network-manager.log 2>&1 &
     for attempt in $(seq 1 40); do
         [ "$(nmcli -t -f STATE general 2>/dev/null)" = connected ] && break
         sleep 1
     done
     say "network manager: $(nmcli -t -f STATE general 2>&1); Wi-Fi $(nmcli -t -f DEVICE,STATE device 2>/dev/null | grep '^wl' || echo missing)"
+    if command -v chronyd > /dev/null; then
+        chronyd || say "could not start chronyd"
+        # Once the time is right to a second, and every day after that.
+        while chronyc waitsync 0 1 0 30 > /dev/null 2>&1; do
+            echo $(($(date +%s) - $(cat "$clock_chip"))) > "$clock_offset.new" &&
+                mv "$clock_offset.new" "$clock_offset"
+            sleep 86400
+        done &
+    fi
 }
 
 start_battery

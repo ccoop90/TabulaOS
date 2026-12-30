@@ -10,28 +10,49 @@ scale=3
 
 xhost '+si:localuser:#1000' >/dev/null
 
-if [ ! -S /run/dbus/system_bus_socket ]; then
+# The log may take nothing more, and that must not end anything here.
+complain() { echo "error: $*" >&2 || :; }
+
+# For what the desktop can do without: if it fails, that is only reported.
+try() { "$@" || complain "$1 failed"; }
+
+# Programs may end when they cannot write to their log, which native-init.c has just begun anew.
+# With some space of its own, that does not happen when the storage is full.
+try fallocate --keep-size --length 1M /var/log/direct-xinit.log
+
+start_system_bus() {
     mkdir -p /run/dbus
     [ -s /etc/machine-id ] || dbus-uuidgen > /etc/machine-id
     dbus-daemon --system --fork
-fi
+}
+[ -S /run/dbus/system_bus_socket ] || try start_system_bus
 
-backlight=/sys/class/backlight/panel0-backlight
-if [ -w "$backlight/brightness" ]; then
-    echo $(($(cat "$backlight/max_brightness") * 35 / 100)) > "$backlight/brightness"
-fi
+# In a subshell, because a value that is no number would end this script.
+light_screen() (
+    backlight=/sys/class/backlight/panel0-backlight
+    [ ! -w "$backlight/brightness" ] ||
+        echo $(($(cat "$backlight/max_brightness") * 35 / 100)) > "$backlight/brightness"
+)
+try light_screen
+# For the brightness slider, which runs as the phone user.
+for brightness in /sys/class/backlight/*/brightness; do
+    [ ! -e "$brightness" ] || { try chgrp video "$brightness"; try chmod 0664 "$brightness"; }
+done
 
-sed "s/^\[global\]/&\n    scale = $scale/" "$library/dunstrc" > "$runtime/dunstrc"
-chmod 0644 "$runtime/dunstrc"
+configure_notifications() {
+    sed "s/^\[global\]/&\n    scale = $scale/" "$library/dunstrc" > "$runtime/dunstrc" &&
+        chmod 0644 "$runtime/dunstrc"
+}
+try configure_notifications
 
-install -d -o mobile -g mobile /var/log/tabula-apps
+try install -d -o mobile -g mobile /var/log/tabula-apps
 
 # The volume keys are read by the phone user. The touchscreen stays private to root.
 for device in /sys/class/input/event*; do
     case "$(cat "$device/device/name" 2>/dev/null)" in
         gpio-keys|pmic_pwrkey|pmic_resin)
             chgrp input "/dev/input/${device##*/}" && chmod 0640 "/dev/input/${device##*/}" ||
-                echo "error: could not open the volume keys to the phone user" >&2
+                complain "could not open the volume keys to the phone user"
             ;;
     esac
 done
@@ -46,7 +67,7 @@ if [ "${TABULA_PRIMARY:-0}" = 1 ]; then
             sleep 3 &&
             xdotool search --onlyvisible --class '^mobile-os-shell$' >/dev/null &&
             "$library/native-hardware.sh" confirm-boot ||
-            echo "error: could not confirm the native boot" >&2
+            complain "could not confirm the native boot"
     ) &
 fi
 
@@ -56,7 +77,7 @@ fi
 (
     timeout 60 xdotool search --sync --onlyvisible --class '^mobile-os-shell$' >/dev/null &&
         sleep 10 && timeout 15 xrandr --output DSI-1 --mode 1440x3168x90cmd ||
-        echo "error: the screen stays at 60 Hz" >&2
+        complain "the screen stays at 60 Hz"
 ) &
 
 # Sound and the modem load drivers, so they come last and one after the other: a crash

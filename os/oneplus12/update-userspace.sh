@@ -16,6 +16,29 @@ exec 9>"$BASE/update.lock"
 flock -n 9 || fail "another update is running"
 trap 'rm -f "$BASE/next" "$BASE/previous.next" "$LINK.next"' EXIT
 
+# Makes a release the current one, and the one before it the previous one.
+select_release() {
+    old=$(readlink "$BASE/current" || :)
+    if [ -n "$old" ] && [ "$old" != "$1" ]; then
+        ln -s "$old" "$BASE/previous.next"
+        mv -Tf "$BASE/previous.next" "$BASE/previous"
+    fi
+    ln -s "$1" "$BASE/next"
+    mv -Tf "$BASE/next" "$BASE/current"
+    ln -s "$BASE/current/mobile-os-shell" "$LINK.next"
+    mv -Tf "$LINK.next" "$LINK"
+}
+
+# The other installers put a plain file in place of the link. That is the current release.
+adopt_plain_file() {
+    [ -f "$LINK" ] && [ "$(readlink "$LINK" || :)" != "$BASE/current/mobile-os-shell" ] ||
+        return 0
+    present=$(sha256sum "$LINK" | cut -d ' ' -f 1)
+    mkdir -p "$BASE/releases/$present"
+    install -m 0755 "$LINK" "$BASE/releases/$present/mobile-os-shell"
+    select_release "releases/$present"
+}
+
 case "${1:-}" in
     install)
         [ "$#" = 3 ] || fail "usage: update-userspace.sh install BINARY EXPECTED_SHA256"
@@ -24,16 +47,9 @@ case "${1:-}" in
         [ "$hash" = "$3" ] || fail "SHA256 mismatch"
         readelf -h "$2" | grep -q 'Machine:.*AArch64' || fail "expected AArch64 ELF"
         [ -x "$LINK" ] || fail "install initial userspace first"
-        if [ -L "$BASE/current" ]; then
-            old=$(readlink "$BASE/current")
-        else
-            initial=$(sha256sum "$LINK" | cut -d ' ' -f 1)
-            mkdir -p "$BASE/releases/$initial"
-            install -m 0755 "$LINK" "$BASE/releases/$initial/mobile-os-shell"
-            old="releases/$initial"
-        fi
+        adopt_plain_file
         target="releases/$hash"
-        [ "$old" != "$target" ] || fail "this release is already current"
+        [ "$(readlink "$BASE/current")" != "$target" ] || fail "this release is already current"
         mkdir -p "$BASE/$target"
         install -m 0755 "$2" "$BASE/$target/mobile-os-shell"
         [ "$(sha256sum "$BASE/$target/mobile-os-shell" | cut -d ' ' -f 1)" = "$hash" ] ||
@@ -41,9 +57,9 @@ case "${1:-}" in
         ;;
     rollback)
         [ "$#" = 1 ] || fail "usage: update-userspace.sh rollback"
-        [ -L "$BASE/current" ] && [ -L "$BASE/previous" ] ||
-            fail "no previous release is available"
-        old=$(readlink "$BASE/current")
+        [ -L "$BASE/current" ] || fail "no previous release is available"
+        adopt_plain_file
+        [ -L "$BASE/previous" ] || fail "no previous release is available"
         target=$(readlink "$BASE/previous")
         [ -x "$BASE/$target/mobile-os-shell" ] || fail "previous binary is missing"
         expected=${target#releases/}
@@ -53,12 +69,14 @@ case "${1:-}" in
     *) fail "usage: update-userspace.sh install BINARY EXPECTED_SHA256 | rollback" ;;
 esac
 
-ln -s "$old" "$BASE/previous.next"
-mv -Tf "$BASE/previous.next" "$BASE/previous"
-ln -s "$target" "$BASE/next"
-mv -Tf "$BASE/next" "$BASE/current"
-ln -s "$BASE/current/mobile-os-shell" "$LINK.next"
-mv -Tf "$LINK.next" "$LINK"
+# Written to disk first, or a power cut could leave a link to an empty file.
+sync
+select_release "$target"
+for release in "$BASE"/releases/*; do
+    case releases/${release##*/} in
+        "$(readlink "$BASE/current")"|"$(readlink "$BASE/previous")") ;;
+        *) rm -rf "$release" ;;
+    esac
+done
 echo "Selected $target. User data and boot partitions were not changed."
-echo "Restart with: systemctl restart mobile-os-shell.service"
-echo "Verify the UI and journal; if it fails, run update-userspace.sh rollback and restart."
+echo "Restart the phone to use it. If Home then fails, run mobile-os-update rollback and restart."

@@ -2127,19 +2127,19 @@ without claiming the handset is ready to flash.
   describe packaging an app for Android, not building a standalone OS. The
   phone OS target here is Linux; an Android APK is not the OS image.
 
-## Current repository status
+## Repository status
 
-This repository contains the Makepad shell and framework checkout, plus an
-initial ARM64 Linux userspace build path. It does not yet contain a OnePlus 12
-device port, kernel build configuration, initramfs, boot image, or phone
-flashing workflow. No kernel/image has been built or installed.
-
-An initial Linux userspace integration now lives in `os/oneplus12/`:
+This repository contains the shell with its apps, the Makepad checkout, and the
+OnePlus 12 port: the first process, the kernel module, device-tree and boot image
+builds, and the display, sound and modem support. Finished images, proprietary
+firmware and calibration data are not in it. "Native boot status" below says what
+works on the phone. The rest of this section describes the Linux userspace, which
+also runs without the port; its first parts are in `os/oneplus12/`:
 
 - `build-arm64.sh` cross-compiles the Makepad shell, which hosts its apps in a
   single window, for AArch64 Linux.
 - `build-rootfs.sh` assembles a Debian ARM64 root-filesystem directory and tar
-  archive with the shell, Cage kiosk session, and standard Linux service
+  archive with the shell, its X11/Openbox session, and standard Linux service
   packages.
 - `install-userspace.sh` installs the shell as an X11/Openbox kiosk session on an
   already-running, native ARM64 Debian/systemd system, enables standard Linux
@@ -2150,14 +2150,15 @@ An initial Linux userspace integration now lives in `os/oneplus12/`:
 Home tiles launch open-source Linux clients in a contained X11 window.
 The legacy Email, CEF Browser, Music, Files, Camera/Photos, Phone/Messages,
 shared preview implementations, and built-in key-grid keyboard have been removed.
-The primary Calendar, Clock, Weather and Settings entry points launch GNOME
-clients. The old Tabula Calendar, Clock, Weather and hardware/power controls
+The primary Calendar, Clock and Weather entry points launch GNOME
+clients, and Settings opens Tabula's own page, with a button for GNOME Settings.
+The old Tabula Calendar, Clock and Weather
 remain explicitly accessible on Home during the transition; they are not
-automatic fallbacks. Device Status, Home, navigation and power-key handling
+automatic fallbacks. Home, navigation and power-key handling
 remain shell features. There is no built-in keyboard fallback.
 
 ```sh
-cargo test --bin mobile-os-shell
+cargo test
 cargo run --bin mobile-os-shell
 ```
 
@@ -2165,34 +2166,30 @@ Tapping the home calendar opens GNOME Calendar; tapping the time opens GNOME
 Clocks; tapping the weather widget opens GNOME Weather. The old Tabula
 calendar saves local `.ics` events and supplies Home's upcoming events;
 GNOME Calendar events are separate and do not yet populate that widget.
-Existing local files are not automatically imported. The old Tabula Clock's
-system service persists timers and daily alarms independently
-of the shell, and queues visual alerts and a one-shot sound for the X11/audio
-session. Sound errors are reported. Alerts do not wake a suspended device, and
-handset operation is unverified. Timers use wall-clock deadlines; clock changes
+Existing local files are not automatically imported. The old Tabula Clock has a
+timer and a daily alarm. `clock-service.py run` watches them: as a system service
+where there is systemd, and as a part of the session on the OnePlus 12.
+`clock-service.py present` shows the alert above every app and repeats the sound until
+somebody answers or ten minutes have passed. An alert that was due while the device was
+off is only shown. Sound errors are reported. On the OnePlus 12 an alert also lights a
+dark screen, with a boot image from 2026-12-29 or later. Alarms were tested on a PC, not
+on the phone. Timers use wall-clock deadlines; clock changes
 can affect them, and a forward clock jump can skip a daily alarm.
-Existing installations require the Clock runtime and service to be installed
-and enabled before updating the shell binary, then the graphical session
-restarted. On an already running Linux installation, running the repository's
-`install-runtime.sh / --clock-update` as root installs the Clock helper, service and
-shared session script and notification configuration; install `dunst`,
-`pulseaudio-utils` and `sound-theme-freedesktop`,
-then follow it with `systemctl daemon-reload` and
-`systemctl enable --now mobile-os-clock.service`, then restart the appropriate
-graphical service. This does not update the handset service's renderer or
-first-run environment; those require its updated unit or equivalent drop-ins.
+"Updating the Linux userspace" below tells how an existing installation gets a
+newer shell with its helpers, services and settings.
 The Home/old Weather implementation defaults to US ZIP 97216, uses zippopotam.us and the US National Weather
 Service, and refreshes every 30 minutes. "Use my location" uses IP geolocation
 (ipwho.is) until a device location service is wired up. GNOME Weather's location
 and data are separate. GNOME Clocks does not manage existing Tabula alarms;
-use Old Clock to view, change or stop them. Its own notification and suspend
-wake behavior, and all four replacement apps' handset integration, remain
-unverified. GNOME Settings does not replace the retained Tabula power-key and
+use Old Clock to view, change or stop them. Its own alarms ring only while it runs:
+Back hides it, and the shell starts it behind Home if one of its alarms is on. When it
+rings while hidden, only its sound and a notification tell. All four replacement apps'
+handset integration remains unverified. GNOME Settings does not replace the retained Tabula power-key and
 hardware controls. See `docs/ui-prototype.html` for a non-production interface
 mockup. The shell implements the reorganized Home, bottom navigation and a
 persisted light/dark palette. Home app tiles are ordered by confirmed launches
 from Home, counted locally in `state/app-usage.txt`; tied or unused apps retain
-the initial estimated order. Legacy controls, Device Status and the theme
+the initial estimated order. Legacy controls and the theme
 switch stay in fixed positions. Client applications retain their own toolkit
 layouts. Newly launched GTK 3 and GTK 4 clients receive a scoped theme with
 Home's gray, underlined header bars and standard toolkit controls. This does
@@ -2214,10 +2211,9 @@ Clients manage their own mail, files, music libraries, photos and messages.
 Existing legacy data is not deleted or migrated automatically. Calls/SMS and
 camera capture still depend on separately validated Linux modem/camera drivers.
 
-Contained clients require an **X11 session**. Cage-only Wayland sessions do
-not provide containment or Onboard: client tiles report "<name> unavailable:
-<error>", and no on-screen keyboard appears. Hardware typing remains available
-for shell fields. Provisioning the packages alone does not add X11 to Cage.
+Contained clients require an **X11 session**. Without one, client tiles report
+"<name> unavailable: <error>", and no on-screen keyboard appears. Hardware typing
+remains available for shell fields.
 
 Use an ARM64 Linux build environment, such as the ARM64 QEMU build guest.
 Both build scripts reject non-ARM64 hosts; enabling QEMU binfmt on an x86
@@ -2283,15 +2279,13 @@ Onboard theme and power service/policy assets under
 `/usr/local/lib/mobile-os-shell/runtime` and the relevant system directories.
 There is no CEF library download, distribution argument, resource copy or
 `MAKEPAD_CEF_DIST_DIR` environment variable. The runtime installer's `--check`
-validates required source assets without writing the destination; it refuses
-to overwrite an existing runtime. Retain old runtime assets and review a
-coordinated replacement rather than deleting them automatically.
+validates required source assets without writing the destination; without an option
+it refuses to overwrite an existing runtime, which `--app-runtime-update` replaces.
 
 Package lists include Python/AT-SPI, X11 host utilities, Onboard, the clients
 below, and shared desktop libraries. Reader helper routes remain available to
 external callers, but the shell has no legacy Files/preview entry point.
-Contained apps and Onboard remain **X11-only**; the installed Cage service
-alone cannot run them.
+Contained apps and Onboard remain **X11-only**.
 
 ### ARM64 emulation performance
 
@@ -2334,21 +2328,20 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 | Home tile | Client id | Client (ARM64 Linux package) |
 |---|---|---|
 | COURIER, also a slate on Home | `courier` | Tabula Courier (built into the shell): calls, texts, email and contacts |
-| CAMERA | `camera` | Cheese (`cheese`) |
-| PHOTOS | `photos` | gThumb (`gthumb`) |
+| CAMERA | `camera` | Tabula Vision's camera (built into the shell) |
+| VISION, also a slate on Home | `photos` | Tabula Vision (built into the shell): photos and videos |
 | ZEPHYR | `music` | Tabula Zephyr (built into the shell) |
 | MAPS | `maps` | GNOME Maps (`gnome-maps`) |
 | FILES | `files` | Thunar (`thunar`) |
 | NOTES | `notes` | Gnote (`gnote`) |
 | CALCULATOR | `calculator` | GNOME Calculator (`gnome-calculator`) |
 | BROWSER | `browser` | GNOME Web (`epiphany-browser`, executable `epiphany`) |
-| SETTINGS | `settings` | GNOME Settings (`gnome-control-center`) |
+| SETTINGS, also a slate on Home | `settings` | Tabula's settings (built into the shell), with a button for GNOME Settings (`gnome-control-center`) |
 | CALENDAR | `calendar` | GNOME Calendar (`gnome-calendar`) |
 | CLOCK | `clock` | GNOME Clocks (`gnome-clocks`) |
 | WEATHER | `weather` | GNOME Weather (`gnome-weather`) |
 
-Device Status remains a fixed shell diagnostic, and Tabula Hardware / Power
-opens the retained hardware and power controls.
+The tile Tabula Hardware / Power opens the same settings.
 
 #### Shared contacts
 
@@ -2392,9 +2385,9 @@ The shell now logs the full host stderr to the journal
 (`mobile-os-shell: <app> host failed: ...`) and shows the last stderr line on
 Home. The host also replaces a stale handoff socket left by a killed host.
 
-Geary and GNOME Web replace the desktop Mozilla clients on the Home tiles;
-no Android runtime or Android app is involved. They use their standard native
-XDG account/browser storage. Old Thunderbird/Firefox profiles are preserved,
+GNOME Web replaced desktop Firefox, and Courier replaced Thunderbird and later Geary;
+no Android runtime or Android app is involved. GNOME Web uses its standard native
+XDG browser storage. Old Thunderbird/Firefox profiles are preserved,
 not automatically imported or deleted. Resizing a desktop app is not treated
 as proof of mobile usability; narrow-screen visual and interaction QA remains
 required for every selected app.
@@ -2410,8 +2403,10 @@ One root client occupies the surface at a time, but it may launch auxiliary
 clients for links or attachments. Back closes the top window normally,
 then returns to the previous client without closing it. The title/Back label
 follows the active handoff. Browser links open an auxiliary Web window rather
-than replacing an existing caller page. Single-window Calls, Chatty and Maps
-are brought back to the foreground when reused. Hidden startup windows are
+than replacing an existing caller page. Single-window apps such as Maps
+are brought back to the foreground when reused. An app that a link opened inside
+another one stays there: its tile shows it, and Back returns to the app with the
+link (`surface-*.holds` and `native-app-open.py --client`). Hidden startup windows are
 tracked without forcing focus; navigation and Back use visible windows only.
 Closing the shell first requests
 the top client window to close first. Failures appear as "<name> unavailable: <error>" in Home's
@@ -2420,26 +2415,21 @@ status line; no shell implementation is substituted.
 `native-app-open.py`, a desktop-specific MIME default, and the host's same-user
 mode-0600 Unix socket route HTTP/HTTPS links, `mailto`, `sms`, `geo`, local folders,
 and supported document/image/media/archive attachments. Files remain accessible
-to native file choosers and application Open/Save dialogs. `tel` links require
-an explicit confirmation before Calls receives a dialing request. Requests
+to native file choosers and application Open/Save dialogs. `tel`, `sms` and
+`mailto` links fill in a draft in Courier; a link alone never dials or sends. Requests
 use argument arrays, not a shell; unknown schemes/types fail visibly rather than
 opening an uncontained app. GNOME Online Accounts' own OAuth callback handlers
 are not replaced. This is native URI/file integration, not an Android share sheet
 or a claim that every application's proprietary sharing feature is supported.
 
-Settings exposes Online accounts for provider browser sign-in. Account sharing
-requires support in the receiving client; installing GNOME Online Accounts
-alone does not prove that Geary can use a particular provider's OAuth account.
-Direct IMAP accounts remain available. Provider support is not identical to Thunderbird
-(especially Exchange/tenant policies), and no real account login is claimed
-without testing it. GTK portal services and the MobileOS GTK portal preference
+Settings exposes Online accounts for provider browser sign-in. Courier reads the mail
+accounts that are added there, also plain IMAP and SMTP ones. No provider's sign-in has
+been tested with a real account, and Exchange is not supported. GTK portal services and the MobileOS GTK portal preference
 are installed for native file selection and OpenURI operations.
 
-GNOME Calls, Chatty and Cheese depend on OnePlus 12 modem
-(ModemManager/QRTR) and camera (CAMSS/sensor) support not yet validated on Linux;
-without it they may launch but report no modem or camera. Device Status remains
-shell functionality; Calendar, Clock, Weather and Settings now open GNOME
-clients, with previous Tabula controls retained separately during transition.
+Courier's calls and texts work on the OnePlus 12, see
+[the modem](#the-modem-calls-and-texts-over-lte). Its cameras have no working Linux driver
+yet, so Vision says there that no camera was found.
 
 The X11 host tracks each private launch session after launcher exit and adopts
 orphaned descendants as a Linux child subreaper. Window/accessibility checks
@@ -2475,12 +2465,7 @@ fields without an accessibility prompt.
 
 The Makepad window-manager checkout has a Linux Wi-Fi panel backed by iwd
 (`makepad/apps/wm/src/shell/wifi_linux.rs`). The standalone home-screen app in
-this repository does not embed that window manager or control the radio, so
-the presence of that code is not evidence that Wi-Fi works on the CPH2583.
-The home screen now has a Linux-only **Device Status** diagnostic tile. It
-checks sysfs for Wi-Fi, Bluetooth, cellular-modem, and NFC interfaces and
-reports RCS as not implemented. These are hardware/interface presence hints
-only; they do not connect to the system services or operate the radios.
+this repository does not embed that window manager; Settings uses NetworkManager.
 
 ## ARM64 virtual-phone test target
 
@@ -2876,7 +2861,18 @@ or **Shut down**, then **Confirm**. **Cancel** clears the selection and closes
 the controls. Unsaved application work may be lost. On a physical keyboard,
 **Ctrl+Alt+P** opens the same settings controls; key repeats do not retrigger it.
 
-On the native Linux target, hold **Power + Volume Up for two seconds** to
+The OnePlus 12 runs without systemd. There the shell ends, and then `native-init.c`
+restarts the phone. For **Shut down** the shell first creates the file that
+`TABULA_POWER_OFF` names, and `native-init.c` switches the phone off. A boot image from
+before 2026-12-29 does not set that variable, and the shell then says that it cannot switch
+the phone off. Holding Power for four seconds leads to the bootloader. In QEMU, this boot
+program and the phone's kernel switched off, or restarted after **Restart** and after a crash of
+the desktop. Neither button has been tried on the phone yet. With a charger connected, the
+phone may start again after it was switched off.
+
+The rest of this section is about systems with systemd. The virtual phone's image
+contains the service described here, but does not start it.
+There, hold **Power + Volume Up for two seconds** to
 open the same controls. The installed `mobile-os-power-keys.service` observes
 Linux evdev codes KEY_POWER (116) and KEY_VOLUMEUP (115), including buttons
 exposed by separate input devices. It emits one request per hold and resets
@@ -2910,26 +2906,28 @@ was executed during validation.
 
 Both the rootfs builder and native Debian installer install
 `os/oneplus12/update-userspace.sh` as `/usr/local/sbin/mobile-os-update`.
-This operates on the future native Linux target, not LineageOS/Android.
+This operates on TabulaOS and on other Linux targets, not on LineageOS/Android.
 For shell-only changes that retain runtime dependencies and data compatibility:
 
 ```sh
 # Transfer the ARM64 binary using the target's established SSH connection.
 # Obtain the expected hash from the trusted release/build host, not the download.
 sudo mobile-os-update install /path/to/mobile-os-shell EXPECTED_SHA256
-sudo systemctl restart mobile-os-shell.service
-sudo journalctl -u mobile-os-shell.service --no-pager -n 100
-# If the UI fails, restore the previous executable and restart:
+# Restart the phone. If Home then fails, restore the previous executable and restart again:
 sudo mobile-os-update rollback
-sudo systemctl restart mobile-os-shell.service
 ```
 
+With systemd, `sudo systemctl restart mobile-os-shell.service` is enough instead of the
+restart, and `sudo journalctl -u mobile-os-shell.service` shows its messages. The OnePlus 12
+has no systemd: use **Restart** in Settings. The log there is `/var/log/direct-xinit.log`.
+
 The updater checks the expected SHA256 and AArch64 ELF architecture, stages
-the executable in a hash-addressed release directory, retains the prior
-release, and atomically switches the executable symlink. It serializes updates
-with a lock, refuses repeated installation of the current hash, and validates
-the prior executable's hash on rollback. Initial regular-file installs are
-migrated automatically on the first update. It does not restart the UI itself,
+the executable in a hash-addressed release directory, and atomically switches the
+executable symlink. It keeps the current release and the one before it, and deletes older
+ones. It serializes updates with a lock, refuses repeated installation of the current hash,
+and validates the prior executable's hash on rollback. If another installer has put a plain
+file in the place of the symlink, that file becomes a release first, so a rollback returns to
+it. The updater does not restart the UI itself,
 modify user data, install dependencies, or flash boot/firmware partitions.
 Keep a working diagnostic/SSH channel while restarting the UI.
 
@@ -2937,14 +2935,19 @@ Hash verification requires a trusted hash delivery channel; it is not a
 signature system. Only root should run the updater. Binary rollback does not
 undo application-data migrations or ensure library compatibility. Dependency
 or schema changes require a separately reviewed migration/release plan.
-The updater leaves `/usr/local/lib/mobile-os-shell/runtime` unchanged.
-Native-app-helper or Onboard-theme changes therefore require a coordinated runtime
-deployment; binary-only rollback cannot restore those assets.
-Power-loss durability and automatic boot-health rollback are not implemented.
-The updater was tested in a private mount namespace in the x86 VM using
-AArch64 executable fixtures: update, repeated-install rejection, rollback,
-rollback reversal, bad-hash rejection, and corrupted-previous rejection passed.
-No VM kiosk executable or phone installation was changed by these tests.
+The updater leaves everything else unchanged. The helper programs, session files, keyboard,
+themes, file types, services and rules come from the source folder with
+`sudo sh os/oneplus12/install-runtime.sh "" --app-runtime-update`. Install both when the
+sources changed both, then run `sudo systemctl daemon-reload` where there is systemd, and
+restart. The option `--packages` lists the packages that they need. A rollback of the
+shell does not bring the former helpers back: copy `/usr/local/lib/mobile-os-shell/runtime`
+first.
+A release is written to disk before the symlink changes. Nothing goes back to the previous
+release by itself; on the OnePlus 12 repeated crashes lead to the bootloader ("Native boot
+status").
+`scripts/test-update-userspace.py` runs the updater in a temporary folder: update, repeated
+install, rollback and back again, a plain file in the place of the symlink, a wrong hash, a
+program for another processor, and a previous release that is damaged.
 
 Kernel/initramfs/module/rootfs upgrades remain a separate release tier:
 build and retain a complete matched image set with source revisions, manifests
@@ -3455,6 +3458,11 @@ remains on B. No Android startup or host connection is needed for normal boots.
 - Verify the slot with `fastboot getvar current-slot` and
   `fastboot getvar slot-successful:a` in the **bootloader** (`is-userspace: no`).
   On this phone FastbootD reported the opposite success flags.
+- Do not install a LineageOS update while TabulaOS is on slot A, and switch off the
+  search for updates in LineageOS. Android writes an update to the other slot. The
+  package contains `boot`, `init_boot`, `vendor_boot`, `dtbo` and `vbmeta`, and no
+  partition table tells Android that the root of TabulaOS lies in `super`, so it may
+  put its own data there. This follows from how Android updates; it was not tried.
 
 `native-init.c` accepts `TABULA-PRIMARY ` in the same 4 KiB request record as
 `TABULA-RUN-ONCE `, followed by the clock offset and time zone options. Start
@@ -3463,6 +3471,31 @@ time limit and keep the watchdog running. After three consecutive unconfirmed
 starts the next attempt requests the bootloader instead of looping. One-shot
 requests are still consumed and do not mark a trial successful.
 
+A boot image from 2026-12-29 or later has these rules too. They passed in QEMU with the
+phone's kernel, and **have not run on the phone yet**:
+
+- **Crashes.** The counter goes back to zero two minutes after Home appeared, or when the
+  user chose Restart or Shut down. A desktop that ends sooner counts as a failed start, so
+  after three of them the phone stops in the bootloader. Starting it from there tries again.
+  Ending `xinit` by hand counts as a crash too.
+- **No request.** The phone restarts seven times, and the eighth start stops in the
+  bootloader. The bootloader gives a slot that was never confirmed seven tries, so such a
+  slot returns to Android instead. If the storage does not appear within 30 seconds or
+  cannot be read, the phone goes to the bootloader at once.
+- **Disk check.** The root is mounted read-only first and checked with its own
+  `e2fsck -p`. That took less than 0.2 seconds for a clean one, and 3 to 10 seconds after
+  the kernel had noted an error. After a repair the phone restarts once. A check that fails,
+  or takes longer than a minute, does not stop the start. What `e2fsck -p` leaves alone
+  needs a repair by hand. `/var/log/tabula-native-boot.log` has the result of each start,
+  and record block 25 that of the last check that found something.
+- **Power** held for four seconds leads to the bootloader during the check as well.
+- **Calls and alarms** light a screen that Power has blanked. Courier's service and the clock
+  each leave a note in `/run/user/1000`: `tabula-wake-call` or `tabula-wake-clock`, and
+  `tabula-rest-call` or `tabula-rest-clock` when nobody answered. The screen goes dark again
+  after the last of them, unless somebody has touched it.
+- **Data** is written to disk once a minute, and before every restart. A crash of the kernel
+  can lose the last 35 seconds or so.
+
 For primary boots, supply `QBOOTCTL=/path/to/arm64/qbootctl` to
 `install-native.sh` (tested with [qbootctl 0.2.2](https://gitlab.com/sdm845-mainline/qbootctl)
 built statically). After the Home window appears, `native-session.sh` checks
@@ -3470,6 +3503,24 @@ it again after three seconds. `native-hardware.sh confirm-boot` checks slot A
 and the input devices, exposes only the boot partition pair to qbootctl, marks
 A successful if needed and verifies the result. This checks X11 visibility,
 not the physical panel. Check the screen on the phone as well.
+
+After the desktop, `native-hardware.sh` starts the battery's processor, Wi-Fi and the
+network. It starts NetworkManager and `pd-mapper` again if they end, up to five times. The
+phone's clock chip cannot be set, so Android supplies the difference to the right time in the
+request record. If `chrony` is installed, it gets the time from the internet, and the
+difference is then kept in `/var/lib/tabula-clock` for the next start. That worked in the
+emulated phone. chrony has not run on the phone yet.
+
+`mobile-os-session.sh` starts the window manager, notifications, the clock and the volume
+keys, and starts each of them again if it fails. The pause before that doubles each time, from
+one second to eight and a half minutes, and is short again for a part that has run for ten
+minutes. If the shell ends, the phone restarts.
+
+A full storage does not stop the phone. The keyboard's files lie in memory, calls and alarms
+go on, Courier says that it cannot save anything, and Vision can still delete. Programs can
+end when they cannot write to their log, so `native-session.sh` gives
+`/var/log/direct-xinit.log` one megabyte of its own at every start. This was tried in the
+emulated phone and with a simulated modem.
 
 On two v42 starts, both display pipes reported success but only half the
 loader appeared and the screen went black. v43 uses one full-width pipe in
@@ -3647,7 +3698,7 @@ Not confirmed on the phone yet:
 
 `native-self-test.py` taps through every app and checks the panel and the
 network on the phone itself. It runs when a start is armed with
-`tabula.selftest=1`, or with a list of apps such as `tabula.selftest=email,maps`.
+`tabula.selftest=1`, or with a list of apps such as `tabula.selftest=courier,maps`.
 The emulator (QEMU with the phone's kernel, a simulated panel and touchscreen)
 has no Wi-Fi and does not show faults in the timing of the real panel.
 
@@ -3724,11 +3775,13 @@ the modem off, move `/usr/local/lib/tabula-modem/bin/start-modem` away.
 | File | Purpose |
 | --- | --- |
 | `start-modem.sh` | `start-modem start` or `stop`. Protects the storage, loads the driver, then starts the helpers, the modem and ModemManager, and keeps ModemManager running. Switches off a modem that crashes three times in ten minutes |
-| `ims-service.py` | Opens the calling connection for the modem, and logs whether calls and texts are available. It refuses internet connections and never logs addresses |
-| `build-helpers.sh` | Builds `rmtfs` and `tqftpserv`, which hand the modem its storage and files. Ubuntu 24.04's versions are too old: the modem crashed about ten times in a row. Also builds `call-states.so` |
+| `ims-service.py` | Opens the calling connection for the modem, and logs whether calls and texts are available. It gives the modem no internet connection and never logs addresses. It also asks for the ringing tone, and runs `mobile_data.py` |
+| `qmi.py` | The modem's messages (QMI), for both of these |
+| `mobile_data.py`, `data-path.c` | The internet over the SIM card, see below |
+| `build-helpers.sh` | Builds `rmtfs` and `tqftpserv`, which hand the modem its storage and files. Ubuntu 24.04's versions are too old: the modem crashed about ten times in a row. Also builds `call-states.so` and `data-path` |
 | `call-states.c` | Keeps an incoming call from ending ModemManager |
 | `85-tabula-modem.rules` | Keeps NetworkManager and ModemManager away from the data path |
-| `install-modem.sh` | Installs all of it from a bundle (`TABULA_MODEM=/path/to/bundle` for `install-native.sh`) with `bin/rmtfs`, `bin/tqftpserv`, `lib/call-states.so` and `modules/ipanetm.ko`, which must match the phone's exact kernel |
+| `install-modem.sh` | Installs all of it from a bundle (`TABULA_MODEM=/path/to/bundle` for `install-native.sh`) with `bin/rmtfs`, `bin/tqftpserv`, `bin/data-path`, `lib/call-states.so` and `modules/ipanetm.ko`, which must match the phone's exact kernel |
 
 Rules that protect the phone:
 
@@ -3744,8 +3797,51 @@ Rules that protect the phone:
 - The driver also stops the kernel when the modem answers its first message wrongly.
   Try a new version by hand before it starts with the phone.
 
-Still open: the internet over the SIM card. `ims-service.py` refuses such connections, so
-Settings shows mobile data as off.
+### Mobile data
+
+**Not tried on the phone yet.** It was tested on a PC with a simulated modem and the real
+NetworkManager. The first use on the phone needs the owner's yes, because it can cost money.
+
+Settings has the buttons "On" and "Off" under MOBILE DATA. It is off until somebody
+switches it on, and it remembers that after a restart. Even then it opens only while
+nothing else, such as Wi-Fi, leads to the internet, and never while roaming.
+
+- `mobile_data.py` runs inside `ims-service.py`, because only one program can own the data
+  path to the modem. It asks the modem for the carrier's internet connection, with IPv4 and
+  IPv6 if the carrier has both.
+- `data-path` moves the packets between the modem and `mobile0`, a tunnel. Android has a
+  kernel module for this (`rmnet`), and the kernel of TabulaOS does not.
+- NetworkManager treats `mobile0` like any other network, so GNOME's apps know that they
+  are online. `tabula-network.conf` allows that.
+- **A mobile network can give the phone an address that everybody can reach**, and the
+  phone has no firewall. So `data-path` lets in only answers: no new TCP connections, and
+  UDP only to the ports that Linux hands out when a program asks something.
+- The modem usually knows the right network of the carrier. If "On" ends with an error,
+  enter the carrier's APN in the field below the buttons.
+- "Radio off" ends mobile data, and calls and texts too. GNOME Settings has a switch for
+  mobile data as well, but that one does not work here.
+- `/var/log/tabula-ims.log` tells what happens, without addresses. The switch is kept in
+  `/var/lib/tabula-modem/mobile-data.json`.
+
+If the carrier offers only IPv6, programs that know only IPv4 stay offline.
+
+### Emergency calls
+
+**Nobody has tried an emergency call with Tabula, so do not rely on it.** Such a test can be
+arranged: many emergency centres accept a test call after asking them on their normal
+number, as [911.gov](https://911.gov/calling-911/frequently-asked-questions) says for the
+United States. Never dial an emergency number to try something out.
+
+What was built after Android's own programs and tested with a simulated modem:
+
+- Courier tries an emergency number even without a SIM card or a network, and switches the
+  radio on first if it is off. ModemManager decides which numbers it allows then: 112 and
+  911, and without a SIM card also 000, 08, 110, 118, 119 and 999.
+- For an emergency the modem can ask for a connection of its own. `ims-service.py` opens it
+  with the modem's emergency profile, or makes one. The profile tells the carrier that the
+  call is an emergency.
+- While the radio was off, ModemManager does not report how such a call goes. Courier then
+  shows "Calling…" until HANG UP is pressed.
 
 ### The sound of calls
 
@@ -3766,6 +3862,10 @@ also plays music, because only one program at a time can use the audio library (
 - In a call the loudspeakers have the same protection as for music. If they cannot start,
   Courier says so and goes back to the earpiece.
 - If a call gets no sound at all, Courier says that too, and tries five times.
+- While the other phone rings, most networks send a ringing tone, but some leave it to the
+  phone. The modem reports this, and `ims-service.py` then sends `ringing`. The tone is
+  North America's (440 and 480 Hz, on for 2 of every 6 seconds). It has not been heard on
+  the phone yet, so its loudness may need a change (`RING_LEVEL` in `call.c`).
 - `/run/tabula-speaker.log` tells when the sound goes on and off. The kernel logs "SWR CMD
   Ignored" whenever the microphones start; they work all the same.
 - To try the sound without a call, connect to the socket as the phone's user and send
@@ -3775,10 +3875,23 @@ also plays music, because only one program at a time can use the audio library (
 
 Not there yet, or not tried:
 
-- The ringing before the other person answers. On LTE the phone often has to make this
-  tone itself, and Tabula does not.
 - The proximity sensor. The screen stays on at the ear, so a cheek can press a button.
 - Headphones and Bluetooth in a call, and callers who hide their number.
+
+### Text with thousands of different characters
+
+Makepad keeps the pictures of characters in one store, which holds about 5,300 of them at
+the phone's scale. An email with more than that made it empty the store and start again
+without end, and Home no longer reacted. Local changes in `makepad/draw/src` prevent that:
+
+- `text/fonts.rs` and `text/font_atlas.rs`: a store that was just emptied is not emptied
+  again. What does not fit is left out.
+- `shader/draw_text.rs`: light letters have no faint box around them.
+
+`draw_plain_letters()` in `src/main.rs` also switches off a second, finer kind of pictures
+(MSDF). Makepad computed them, and they took most of the room, but they were never shown.
+Courier draws only the part of a long email or text that is on the screen (`pieces()` in
+`src/list.rs`).
 
 ## Device safety
 
@@ -3795,7 +3908,10 @@ On X11 sessions the **only** on-screen keyboard is open-source
 [Onboard](https://launchpad.net/onboard) (`onboard`, `onboard-data`), using
 `os/keyboard/Gboard.theme` and `Gboard.colors`. The shell starts
 `onboard --layout Phone` with isolated keyfile GSettings under
-`<data root>/keyboard/onboard`; user desktop settings are not changed.
+`$XDG_RUNTIME_DIR/mobile-os-keyboard`; user desktop settings are not changed.
+That folder is written anew at each start and lies in memory, so the keyboard also
+comes up when the storage is full. The old `<data root>/keyboard` is no longer used
+and can be deleted.
 `MOBILE_OS_KEYBOARD_THEME_DIR` overrides the theme source directory.
 The old `MOBILE_OS_KEYBOARD=builtin` selection is no longer supported.
 

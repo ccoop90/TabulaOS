@@ -2,8 +2,8 @@
  * Tells the Wi-Fi driver the phone's Wi-Fi address.
  *
  * The driver asks the cellular modem for it, and waits 11 seconds if nothing
- * answers. TabulaOS does not start the modem, so this program registers as the
- * modem's device management service (DMS) and answers that one question with the
+ * answers. TabulaOS starts the modem only after Wi-Fi, so this program registers as
+ * the modem's device management service (DMS) and answers that one question with the
  * address the installer saved. Messages use Qualcomm's QMI format.
  */
 #include <endian.h>

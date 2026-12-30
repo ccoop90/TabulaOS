@@ -36,6 +36,23 @@ class OnboardLauncherTests(unittest.TestCase):
         self.assertFalse(module.TouchInput.DELAY_SEQUENCE_BEGIN)
         self.assertIs(module.str, launcher.sequence_name)
 
+    def test_a_press_that_slips_off_the_keys_ends_too(self):
+        ended = []
+
+        class KeyboardWidget:
+            keyboard = types.SimpleNamespace(
+                key_up=lambda key, view, sequence: ended.append((key, sequence.name)))
+
+            def on_input_sequence_end(self, sequence):
+                if sequence.active_key:
+                    self.keyboard.key_up(sequence.active_key, self, sequence)
+
+        launcher.fix_lost_release(types.SimpleNamespace(KeyboardWidget=KeyboardWidget))
+        widget = KeyboardWidget()
+        for name, key in (("on a key", "A"), ("beside the keys", None)):
+            widget.on_input_sequence_end(types.SimpleNamespace(name=name, active_key=key))
+        self.assertEqual(ended, [("A", "on a key"), (None, "beside the keys")])
+
 
 if __name__ == "__main__":
     unittest.main()

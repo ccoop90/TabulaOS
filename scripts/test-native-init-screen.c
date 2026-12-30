@@ -1,7 +1,8 @@
 /*
- * Checks when native-init.c lights and blanks the screen for calls.
+ * Checks when native-init.c lights and blanks the screen for calls and alarms.
  * cc -Wall -Wextra -o /tmp/test-screen scripts/test-native-init-screen.c && /tmp/test-screen
  */
+#define _GNU_SOURCE
 #include <assert.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -9,9 +10,16 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define BRIGHTNESS "/tmp/tabula-test-brightness"
-#define CALL_WAKE "/tmp/tabula-test-wake"
-#define CALL_REST "/tmp/tabula-test-rest"
+#ifndef FOLDER
+#define FOLDER "/tmp"
+#endif
+#define BRIGHTNESS FOLDER "/tabula-test-brightness"
+#define ALERT_WAKE FOLDER "/tabula-test-wake-"
+#define ALERT_REST FOLDER "/tabula-test-rest-"
+#define CALL_WAKE ALERT_WAKE "call"
+#define CALL_REST ALERT_REST "call"
+#define ALARM_WAKE ALERT_WAKE "clock"
+#define ALARM_REST ALERT_REST "clock"
 static int fake_ioctl(int descriptor, unsigned long request, ...);
 #define ioctl fake_ioctl
 #define main init_main
@@ -43,37 +51,63 @@ int main(void) {
 
     /* A screen that is on stays on, whatever is asked. */
     ask(CALL_WAKE);
-    follow_calls(0, 0, false);
+    follow_alerts(0, 0, false);
     ask(CALL_REST);
-    follow_calls(0, 0, false);
+    follow_alerts(0, 0, false);
     assert(!screen_blanked() && access(CALL_WAKE, F_OK) != 0 && access(CALL_REST, F_OK) != 0);
 
     /* Blanked, lit by a call, and blanked again when it was missed. */
     toggle_screen(0);
     assert(screen_blanked() && grabbed);
     ask(CALL_WAKE);
-    follow_calls(0, 5, false);
+    follow_alerts(0, 5, false);
     assert(!screen_blanked() && !grabbed);
     ask(CALL_REST);
-    follow_calls(0, 5, false);
+    follow_alerts(0, 5, false);
     assert(screen_blanked() && grabbed);
+
+    /* A call is missed while an alarm rings, and the other way round. */
+    for (int first = 0; first < 2; first++) {
+        ask(first ? CALL_WAKE : ALARM_WAKE);
+        follow_alerts(0, 5, false);
+        ask(first ? ALARM_WAKE : CALL_WAKE);
+        follow_alerts(0, 5, false);
+        ask(first ? ALARM_REST : CALL_REST);
+        follow_alerts(0, 5, false);
+        assert(!screen_blanked());
+        ask(first ? CALL_REST : ALARM_REST);
+        follow_alerts(0, 5, false);
+        assert(screen_blanked());
+    }
+
+    /* The alarm was answered long ago and the screen blanked since: only the call counts. */
+    ask(ALARM_WAKE);
+    follow_alerts(0, 5, false);
+    toggle_screen(0);
+    follow_alerts(0, 5, true);
+    ask(CALL_WAKE);
+    follow_alerts(0, 5, false);
+    assert(!screen_blanked());
+    ask(CALL_REST);
+    follow_alerts(0, 5, false);
+    assert(screen_blanked());
 
     /* Someone touched it, so it stays on. */
     ask(CALL_WAKE);
-    follow_calls(0, 5, false);
+    follow_alerts(0, 5, false);
     ask(CALL_REST);
-    follow_calls(0, 6, false);
+    follow_alerts(0, 6, false);
     assert(!screen_blanked());
 
     /* The power button was used during the call, so the user decides. */
     toggle_screen(0);
     ask(CALL_WAKE);
-    follow_calls(0, 6, false);
+    follow_alerts(0, 6, false);
     toggle_screen(0);
     toggle_screen(0);
-    follow_calls(0, 6, true);
+    follow_alerts(0, 6, true);
     ask(CALL_REST);
-    follow_calls(0, 6, false);
+    follow_alerts(0, 6, false);
     assert(!screen_blanked());
     char value[16];
     read_line(BRIGHTNESS, value, sizeof(value));

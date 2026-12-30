@@ -17,23 +17,48 @@ if ! command -v "$CC" >/dev/null 2>&1; then
     exit 1
 fi
 
-install -D -m 0644 "$SCRIPT_DIR/20-tabula-msm.conf" \
-    "$ROOT/etc/X11/xorg.conf.d/20-tabula-msm.conf"
-install -D -m 0644 "$SCRIPT_DIR/tabula-network.conf" \
-    "$ROOT/etc/NetworkManager/conf.d/90-tabula.conf"
+# Compile first, so that an error there changes nothing.
+BUILD=$(mktemp -d)
+trap 'rm -rf "$BUILD"' EXIT
+"$CC" -s -O2 -Wall -Wextra -o "$BUILD/wifi-address" "$SCRIPT_DIR/wifi-address.c"
+"$CC" -shared -fPIC -s -O2 -Wall -Wextra -Wa,-I"$SCRIPT_DIR" \
+    -o "$BUILD/xorg-oneplus12.so" \
+    "$SCRIPT_DIR/xorg-oneplus12.c" "$SCRIPT_DIR/boot-animation.c" \
+    "$SCRIPT_DIR/display.c" -ldl -lpthread -lm
+for name in llvm-oneplus12 wpa-oneplus12; do
+    "$CC" -shared -fPIC -s -O2 -Wall -Wextra -o "$BUILD/$name.so" "$SCRIPT_DIR/$name.c" -ldl
+done
+
+# Replaces a file in one step: the running system may be using the old one.
+put() { # MODE SOURCE TARGET
+    install -D -m "$1" "$2" "$3.new"
+    mv -f "$3.new" "$3"
+}
+put 0644 "$SCRIPT_DIR/20-tabula-msm.conf" "$ROOT/etc/X11/xorg.conf.d/20-tabula-msm.conf"
+put 0644 "$SCRIPT_DIR/tabula-network.conf" "$ROOT/etc/NetworkManager/conf.d/90-tabula.conf"
+# This start has no systemd-resolved. NetworkManager leaves a link to its file alone.
+case "$(readlink "$ROOT/etc/resolv.conf" || :)" in
+    */systemd/resolve/*) ln -sf /run/NetworkManager/resolv.conf "$ROOT/etc/resolv.conf" ;;
+esac
 # Keep the name the Wi-Fi driver gives its device.
 mkdir -p "$ROOT/etc/udev/rules.d"
 ln -sf /dev/null "$ROOT/etc/udev/rules.d/80-net-setup-link.rules"
-install -D -m 0755 "$SCRIPT_DIR/autostart.sh" "$LIBRARY/autostart.sh"
-install -D -m 0755 "$SCRIPT_DIR/native-session.sh" "$LIBRARY/native-session.sh"
-install -D -m 0755 "$SCRIPT_DIR/native-xserver.sh" "$LIBRARY/native-xserver.sh"
-install -D -m 0755 "$SCRIPT_DIR/native-hardware.sh" "$LIBRARY/native-hardware.sh"
-install -D -m 0644 "$SCRIPT_DIR/native-keyring-prompt.py" "$LIBRARY/native-keyring-prompt.py"
-install -D -m 0644 "$SCRIPT_DIR/org.gnome.keyring.SystemPrompter.service" \
+put 0755 "$BUILD/wifi-address" "$LIBRARY/wifi-address"
+for name in xorg-oneplus12 llvm-oneplus12 wpa-oneplus12; do
+    put 0644 "$BUILD/$name.so" "$LIBRARY/$name.so"
+done
+for name in autostart native-session native-xserver native-hardware; do
+    put 0755 "$SCRIPT_DIR/$name.sh" "$LIBRARY/$name.sh"
+done
+put 0644 "$SCRIPT_DIR/native-keyring-prompt.py" "$LIBRARY/native-keyring-prompt.py"
+put 0644 "$SCRIPT_DIR/org.gnome.keyring.SystemPrompter.service" \
     "$ROOT/usr/local/share/dbus-1/services/org.gnome.keyring.SystemPrompter.service"
-install -D -m 0755 "$SCRIPT_DIR/native-self-test.py" "$LIBRARY/native-self-test.py"
+put 0755 "$SCRIPT_DIR/native-self-test.py" "$LIBRARY/native-self-test.py"
 if [ -n "${QBOOTCTL:-}" ]; then
-    install -D -m 0755 "$QBOOTCTL" "$ROOT/usr/local/sbin/qbootctl"
+    put 0755 "$QBOOTCTL" "$ROOT/usr/local/sbin/qbootctl"
+elif [ ! -x "$ROOT/usr/local/sbin/qbootctl" ]; then
+    echo "warning: no qbootctl; without it a persistent start ends in the bootloader;" \
+        "set QBOOTCTL to the program" >&2
 fi
 # Sound and the modem need files that are kept outside this repository.
 if [ -n "${TABULA_AUDIO:-}" ]; then
@@ -46,12 +71,3 @@ if [ -n "${TABULA_MODEM:-}" ]; then
 elif [ ! -x "$ROOT/usr/local/lib/tabula-modem/bin/start-modem" ]; then
     echo "warning: no modem files; set TABULA_MODEM to the modem bundle for calls and texts" >&2
 fi
-"$CC" -s -O2 -Wall -Wextra -o "$LIBRARY/wifi-address" "$SCRIPT_DIR/wifi-address.c"
-"$CC" -shared -fPIC -s -O2 -Wall -Wextra -Wa,-I"$SCRIPT_DIR" \
-    -o "$LIBRARY/xorg-oneplus12.so" \
-    "$SCRIPT_DIR/xorg-oneplus12.c" "$SCRIPT_DIR/boot-animation.c" \
-    "$SCRIPT_DIR/display.c" -ldl -lpthread -lm
-for name in llvm-oneplus12 wpa-oneplus12; do
-    "$CC" -shared -fPIC -s -O2 -Wall -Wextra -o "$LIBRARY/$name.so" "$SCRIPT_DIR/$name.c" -ldl
-done
-chmod 0644 "$LIBRARY"/*-oneplus12.so
