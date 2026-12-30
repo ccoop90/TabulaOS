@@ -33,7 +33,6 @@
 #include "sound.h"
 
 #define FRAME_BYTES (CHANNELS * 2)
-#define BUFFER_FRAMES 960 /* 20 ms */
 #define BUFFER_COUNT 4
 #define IDLE_MS 3000
 
@@ -381,17 +380,21 @@ void close_sense(void) {
     close_chain(&sense);
 }
 
-static int start_player(void) {
+int start_player(uint32_t device) {
     struct agm_media_config media = {RATE, CHANNELS, AGM_FORMAT_PCM_S16_LE,
                                      AGM_DATA_FORMAT_FIXED_POINT};
     struct agm_buffer_config buffers = {.count = BUFFER_COUNT,
                                         .size = BUFFER_FRAMES * FRAME_BYTES};
     const struct { uint16_t gain, reserved; } master = {FULL_GAIN, 0};
 
+    if (player.handle)
+        return 0;
+    player.device.list[0].value = device;
+    player.tuning.count = device == DEVICE_SPEAKER;
     if (open_chain(&player, &media, &buffers))
         return -EIO;
-    /* Without its resistance values the protection must not run. */
-    if (set_converter(&player, TAG_CONVERTER) || protect_speakers(&player) ||
+    /* Without its resistance values the protection must not run. A call has set them. */
+    if (set_converter(&player, TAG_CONVERTER) || (!in_call() && protect_speakers(&player)) ||
         send_param(&player, tagged(&player, TAG_STREAM_VOLUME, 0), PARAM_MASTER_GAIN, &master,
                    sizeof(master), "volume") ||
         start_chain(&player)) {
@@ -404,11 +407,12 @@ static int start_player(void) {
 void stop_player(void) {
     if (!player.handle)
         return;
-    close_sense();
+    if (!in_call()) /* A call needs the feedback itself. */
+        close_sense();
     close_chain(&player);
 }
 
-static int play(void *data, size_t size) {
+int play(void *data, size_t size) {
     size_t sent = size;
 
     return check(agm_session_write(player.handle, data, &sent), player.name, "writing");
@@ -421,7 +425,7 @@ static int play_tone(double hertz, double seconds, double level) {
     struct timespec tail = {0, BUFFER_COUNT * 20 * 1000000L};
     int result = 0;
 
-    if (start_player())
+    if (start_player(DEVICE_SPEAKER))
         return 1;
     if (open_sense())
         fprintf(stderr, "playing without speaker feedback\n");
@@ -444,7 +448,7 @@ static int play_tone(double hertz, double seconds, double level) {
 
 /* The writer (PulseAudio) runs at the speed this side reads. The speaker chain
  * is only up while there is sound, so the amplifiers can sleep. During a call nothing is
- * read, so apps pause. */
+ * read, so apps pause. The ringing tone sets the pace here while it plays. */
 static int serve(const char *path, const char *calls) {
     static uint8_t data[BUFFER_FRAMES * FRAME_BYTES];
     size_t have = 0;
@@ -458,15 +462,17 @@ static int serve(const char *path, const char *calls) {
         open_calls(calls, owner.st_uid, owner.st_gid);
     while (!stopping) {
         const bool calling = in_call();
-        struct pollfd wait[3] = {{calling ? -1 : fifo, POLLIN, 0}};
+        struct pollfd wait[1 + CALL_WAITS] = {{calling ? -1 : fifo, POLLIN, 0}};
         int ready;
         ssize_t got;
 
+        if (ringing())
+            ring();
         watch_calls(wait + 1);
-        ready = poll(wait, 3, player.handle ? IDLE_MS : -1);
+        ready = poll(wait, 1 + CALL_WAITS, ringing() ? 0 : player.handle ? IDLE_MS : -1);
         if (ready < 0 && errno != EINTR)
             break;
-        if (ready == 0) {
+        if (ready == 0 && !calling) {
             stop_player();
             have = 0;
         }
@@ -489,7 +495,7 @@ static int serve(const char *path, const char *calls) {
             continue;
         have = 0;
         /* Music can be loud, so never play it without speaker feedback. */
-        if (!player.handle && (start_player() || open_sense())) {
+        if (!player.handle && (start_player(DEVICE_SPEAKER) || open_sense())) {
             stop_player();
             sleep(1);
             continue;

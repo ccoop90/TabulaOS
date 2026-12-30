@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs what the OnePlus 12 modem needs. It does not start the modem now.
 # BUNDLE holds the files that are not in this repository:
-#   bin/rmtfs, bin/tqftpserv, lib/call-states.so  built by build-helpers.sh
+#   bin/rmtfs, bin/tqftpserv, bin/data-path, lib/call-states.so  built by build-helpers.sh
 #   modules/ipanetm.ko  the data path driver for the phone's exact kernel
 set -eu
 umask 022
@@ -12,7 +12,7 @@ BUNDLE=${2:?usage: install-modem.sh ROOT BUNDLE}
 MODEM="$ROOT/usr/local/lib/tabula-modem"
 
 # Check everything first, so a bad bundle changes nothing.
-for name in bin/rmtfs bin/tqftpserv lib/call-states.so modules/ipanetm.ko; do
+for name in bin/rmtfs bin/tqftpserv bin/data-path lib/call-states.so modules/ipanetm.ko; do
     if [ ! -s "$BUNDLE/$name" ]; then
         echo "error: the modem bundle has no $name" >&2
         exit 1
@@ -25,10 +25,14 @@ for name in bin/rmtfs bin/tqftpserv lib/call-states.so modules/ipanetm.ko; do
     fi
 done
 
-install -D -m 0755 "$BUNDLE/bin/rmtfs" "$MODEM/bin/rmtfs"
-install -D -m 0755 "$BUNDLE/bin/tqftpserv" "$MODEM/bin/tqftpserv"
+for name in rmtfs tqftpserv data-path; do
+    install -D -m 0755 "$BUNDLE/bin/$name" "$MODEM/bin/$name"
+done
 install -D -m 0644 "$BUNDLE/lib/call-states.so" "$MODEM/lib/call-states.so"
 install -D -m 0644 "$BUNDLE/modules/ipanetm.ko" "$MODEM/modules/ipanetm.ko"
+for name in qmi.py mobile_data.py; do
+    install -D -m 0644 "$SCRIPT_DIR/$name" "$MODEM/bin/$name"
+done
 install -D -m 0755 "$SCRIPT_DIR/ims-service.py" "$MODEM/bin/ims-service"
 install -D -m 0644 "$SCRIPT_DIR/85-tabula-modem.rules" \
     "$ROOT/etc/udev/rules.d/85-tabula-modem.rules"

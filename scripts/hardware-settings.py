@@ -4,9 +4,11 @@ import getpass
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 NM, MM, BLUEZ = "org.freedesktop.NetworkManager", "org.freedesktop.ModemManager1", "org.bluez"
@@ -17,6 +19,21 @@ RADIO_SERVICES = {
     NM: ("/org/freedesktop", (NM, NM + ".Device")),
     MM: ("/org/freedesktop/ModemManager1", (MODEM, CARRIER)),
     BLUEZ: ("/", (ADAPTER, PAIRED)),
+}
+
+BACKLIGHTS = Path("/sys/class/backlight")
+# The program that has the modem, os/oneplus12/modem/mobile_data.py, listens here.
+MOBILE_DATA = "/run/tabula-data"
+MOBILE_DATA_PAUSE = 5000  # milliseconds until the next attempt to reach it
+# Home's word for each state, and a sentence for Settings.
+DATA_STATES = {
+    "off": ("Off", "Mobile data is off."),
+    "connecting": ("Connecting", "Mobile data is still connecting."),
+    "connected": ("On", "Mobile data is on."),
+    "wifi": ("Ready", "Mobile data is ready. The phone uses it when there is no Wi-Fi."),
+    "roaming": ("Roaming", "Mobile data waits, because the phone is roaming."),
+    "no service": ("No service", "Mobile data waits for the mobile network."),
+    "failed": ("Failed", "Mobile data does not work: "),
 }
 
 
@@ -87,11 +104,38 @@ def wifi_connect(ssid, password):
                    "passwd-file", str(path))
 
 
-def brightness(value):
-    amount = percent(value)
-    devices = sorted(Path("/sys/class/backlight").glob("*"))
-    if not devices:
-        raise RuntimeError("No backlight driver is exposed by this kernel.")
+def mobile_data(on, apn="", patience=20):
+    """Switches the internet over the SIM card, and says how that went.
+
+    Without an APN the last one stays. The word auto leaves the choice to the modem again.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9._-]{0,100}", apn):
+        raise ValueError("An APN has only letters, numbers, dots, hyphens and underscores.")
+    with socket.socket(socket.AF_UNIX) as link, link.makefile("r") as lines:
+        link.settimeout(patience)
+        try:
+            link.connect(MOBILE_DATA)
+        except OSError:
+            raise RuntimeError("Mobile data is not available, because the modem is not running.") from None
+        apn = {"": json.loads(lines.readline())["apn"], "auto": ""}.get(apn.lower(), apn)
+        wish = {"on": on, "apn": apn}
+        link.sendall(json.dumps(wish).encode() + b"\n")
+        news = {**wish, "state": "connecting"}
+        try:
+            for line in lines:
+                news = json.loads(line)
+                if news | wish == news and news["state"] != "connecting":
+                    break
+        except TimeoutError:
+            pass
+    summary = DATA_STATES[news["state"]][1]
+    if news["state"] == "failed":
+        raise RuntimeError(summary + news["problem"])
+    return summary + (f" Its APN is {apn}. Enter auto to leave that to the modem." if on and apn else "")
+
+
+def display_session():
+    """What the login manager calls the session on the screen."""
     session = run("loginctl", "show-user", str(os.getuid()),
                   "-p", "Display", "--value")
     if not session:
@@ -102,20 +146,37 @@ def brightness(value):
     match = re.fullmatch(r'o "([^"]+)"', object_path)
     if not match:
         raise RuntimeError("Cannot resolve the active display session.")
+    return match[1]
+
+
+def brightness(value):
+    # Never blank the only display through the brightness control.
+    amount = max(1, percent(value))
+    devices = sorted(BACKLIGHTS.glob("*"))
+    if not devices:
+        raise RuntimeError("No backlight driver is exposed by this kernel.")
     for device in devices:
         maximum = int((device / "max_brightness").read_text())
         if maximum <= 0:
             raise RuntimeError("Backlight driver reported an invalid maximum brightness.")
-        # Never blank the only display through the brightness control.
-        level = max(1, maximum * max(1, amount) // 100)
-        run("busctl", "--system", "call", "org.freedesktop.login1", match[1],
-            "org.freedesktop.login1.Session", "SetBrightness", "ssu",
-            "backlight", device.name, str(level))
-    return f"Brightness set to {max(1, amount)}%."
+        level = str(max(1, maximum * amount // 100))
+        if os.access(device / "brightness", os.W_OK):
+            # The phone has no login manager. native-session.sh lets its user write here.
+            (device / "brightness").write_text(level)
+        else:
+            run("busctl", "--system", "call", "org.freedesktop.login1", display_session(),
+                "org.freedesktop.login1.Session", "SetBrightness", "ssu",
+                "backlight", device.name, level)
+    return f"Brightness set to {amount}%."
 
 
 def status():
-    sections = []
+    def ask(command):
+        try:
+            return run(*command, timeout=8)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            return f"Unavailable: {error}"
+
     queries = [
         ("Wi-Fi / network", ("nmcli", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device")),
         ("Wi-Fi radio", ("nmcli", "radio", "wifi")),
@@ -125,12 +186,10 @@ def status():
         ("Speaker mute", ("pactl", "get-sink-mute", "@DEFAULT_SINK@")),
         ("Microphone mute", ("pactl", "get-source-mute", "@DEFAULT_SOURCE@")),
     ]
-    for title, command in queries:
-        try:
-            detail = run(*command, timeout=8)
-        except (RuntimeError, subprocess.TimeoutExpired) as error:
-            detail = f"Unavailable: {error}"
-        sections.append(f"{title}\n{detail}")
+    # At the same time, because a service that does not answer takes the whole 8 seconds.
+    with ThreadPoolExecutor(len(queries)) as pool:
+        details = pool.map(ask, [command for _, command in queries])
+    sections = [f"{title}\n{detail}" for (title, _), detail in zip(queries, details)]
     for directory, title in [
         ("/sys/class/power_supply", "Battery / charger"),
         ("/sys/class/backlight", "Display backlight"),
@@ -177,7 +236,7 @@ def signal_text(modem):
     return " ".join(filter(None, (name, quality and f"{quality}%"))) or "Connected", True
 
 
-def radio_status(objects, nfc=False):
+def radio_status(objects, nfc=False, mobile=None):
     """For Home's Settings slate: a word or two for each radio, and whether it is on."""
     def every(interface):
         return [objects[path][interface] for path in sorted(objects) if interface in objects[path]]
@@ -206,7 +265,9 @@ def radio_status(objects, nfc=False):
     modem = next(iter(every(MODEM)), None)
     signal, registered = signal_text(modem)
     mobile_on = bool(modem and manager.get("WwanEnabled", True) and modem.get("State") not in (3, 4))
-    data = registered and modem["State"] == 11
+    state = (mobile or {}).get("state", "off")
+    if registered and modem["State"] == 11:
+        state = "connected"  # by ModemManager, on other phones
     roaming = registered and next(iter(every(CARRIER)), {}).get("RegistrationState") in (5, 7, 10)
 
     # There is no switch for it. As in GNOME, it means that every radio is off.
@@ -214,7 +275,7 @@ def radio_status(objects, nfc=False):
     return {name: {"text": text, "on": on} for name, text, on in (
         ("wifi", wifi_text, wifi_text == "Connected"),
         ("signal", signal, registered),
-        ("data", "On" if data else "Off", data),
+        ("data", DATA_STATES[state][0], state in ("connected", "wifi")),
         ("roaming", "Yes" if roaming else "No", roaming),
         ("bluetooth", bluetooth_text, bluetooth_on),
         ("nfc", "Available" if nfc else "Unavailable", nfc),
@@ -229,6 +290,7 @@ def watch_radios():
     from gi.repository import Gio, GLib
 
     objects = {}  # by service
+    mobile = {}
     waiting = set()
     shown = None
 
@@ -237,7 +299,7 @@ def watch_radios():
         if len(objects) < len(RADIO_SERVICES):
             return  # At the start, one that has not answered yet would seem to be missing.
         status = radio_status({path: one for found in objects.values() for path, one in found.items()},
-                              any(Path("/sys/class/nfc").glob("*")))
+                              any(Path("/sys/class/nfc").glob("*")), mobile)
         if status != shown:
             shown = status
             print(json.dumps(status), flush=True)
@@ -271,9 +333,39 @@ def watch_radios():
         if any(interface in values[1] for interface in RADIO_SERVICES[service][1]):
             changed(service)
 
+    def follow_mobile_data():
+        link = socket.socket(socket.AF_UNIX)
+        link.setblocking(False)
+        try:
+            link.connect(MOBILE_DATA)
+        except OSError:  # The modem starts later than Home, and other phones have none.
+            return lose_mobile_data(link)
+        GLib.io_add_watch(link.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IOCondition.IN | GLib.IOCondition.HUP, hear, link, bytearray())
+        return False
+
+    def lose_mobile_data(link):
+        link.close()
+        mobile.clear()
+        report()
+        GLib.timeout_add(MOBILE_DATA_PAUSE, follow_mobile_data)
+        return False
+
+    def hear(_fileno, _condition, link, unread):
+        news = link.recv(65536)
+        if not news:
+            return lose_mobile_data(link)
+        unread += news
+        *lines, unread[:] = unread.split(b"\n")
+        if lines:
+            mobile.update(json.loads(lines[-1]))
+            report()
+        return True
+
     loop = GLib.MainLoop()
     GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT,
                       GLib.IOCondition.IN | GLib.IOCondition.HUP, lambda *_: loop.quit())
+    follow_mobile_data()
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
     except GLib.Error as error:
@@ -327,19 +419,8 @@ def execute(action, value="", secret=""):
         return run("bluetoothctl", action.removeprefix("bluetooth-"), value)
     if action in ("cellular-on", "cellular-off"):
         return run("nmcli", "radio", "wwan", action.removeprefix("cellular-")) or "Cellular radio request accepted."
-    if action == "cellular-connect":
-        apn = text(value, "APN", 100)
-        if not re.fullmatch(r"[A-Za-z0-9.-]+", apn):
-            raise ValueError("APN must contain only letters, numbers, dots and hyphens.")
-        name = "Mobile OS cellular"
-        profiles = run("nmcli", "-g", "NAME", "connection", "show").splitlines()
-        if name in profiles:
-            run("nmcli", "connection", "modify", name, "gsm.apn", apn)
-        else:
-            run("nmcli", "connection", "add", "type", "gsm", "ifname", "*",
-                "con-name", name, "apn", apn, "connection.autoconnect", "no",
-                "connection.permissions", "user:" + getpass.getuser())
-        return run("nmcli", "--wait", "30", "connection", "up", name)
+    if action in ("data-on", "data-off"):
+        return mobile_data(action == "data-on", value)
     if action == "brightness":
         return brightness(value)
     if action == "volume":
@@ -359,7 +440,7 @@ def main():
         print(json.dumps({"summary": execute(request.get("action", ""),
                                             request.get("value", ""), request.get("secret", ""))}))
     except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-        print(f"Hardware settings: {error}", file=sys.stderr)
+        print(error, file=sys.stderr)  # The shell shows this below the button.
         return 1
     return 0
 

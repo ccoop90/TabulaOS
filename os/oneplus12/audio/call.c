@@ -10,9 +10,14 @@
  * sound lasts as long as the connection, so the microphones never stay on without it.
  * Any program may send "louder" or "quieter" over a connection of its own. The answer is
  * the new volume in percent, or "no call".
+ *
+ * While the other phone rings, most networks send a ringing tone, but some leave it to
+ * this phone. The modem service then sends "ringing". The tone also lasts as long as the
+ * connection. It is mixed with what the network sends, as on Android.
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -58,6 +63,14 @@
 /* The calibration counts backwards: step 0 is the loudest. */
 #define VOLUME_MAX 9
 
+/* The ringing tone of North America: 440 and 480 Hz, on for 2 of every 6 seconds. Each is
+ * as loud as the networks' own, at the loudest step. Both begin and end at zero, so the
+ * tone does not click. */
+#define RING_ON (2 * RATE)
+#define RING_CYCLE (6 * RATE)
+#define RING_LEVEL -22.0
+#define STEP_LEVEL 3.0
+
 static struct chain hear = {
     .name = "call",
     .link_name = AMPLIFIERS,
@@ -100,9 +113,11 @@ static const struct { const char *name, *on, *off; } switches[] = {
     {"ADC4 Volume", "6", "0"},
 };
 
-static int listener = -1, holder = -1;
+static int listener = -1, holder = -1, ringer = -1;
 static bool on_speaker;
 static int volume = 6;
+static uint32_t click_filter;
+static long ring_at; /* samples since the tone began */
 
 bool in_call(void) {
     return hear.handle != 0;
@@ -143,9 +158,10 @@ static int set_volume(void) {
 static void stop_call(void) {
     const uint32_t mute = 1;
 
+    stop_player(); /* the ringing tone */
     if (hear.started) {
-        send_param(&hear, tagged(&hear, TAG_CLICK_FILTER, 0), PARAM_CLICK_FILTER_MUTE, &mute,
-                   sizeof(mute), "ending without a click");
+        send_param(&hear, click_filter, PARAM_CLICK_FILTER_MUTE, &mute, sizeof(mute),
+                   "ending without a click");
         usleep(1000);
     }
     close_sense();
@@ -156,16 +172,24 @@ static void stop_call(void) {
     set_route(false, false);
 }
 
+static int open_call(bool speaker) {
+    hear.device.list[0].value = speaker ? DEVICE_SPEAKER : DEVICE_EARPIECE;
+    hear.tuning.count = speaker;
+    talk.device.list[0].value = speaker ? DEVICE_SPEAKER_MICS : DEVICE_EARPIECE_MICS;
+    if (set_route(true, speaker) || open_chain(&hear, NULL, NULL) ||
+        open_chain(&talk, NULL, NULL))
+        return -EIO;
+    /* The ringing tone gives the link other keys, and then this tag cannot be found. */
+    click_filter = tagged(&hear, TAG_CLICK_FILTER, 0);
+    return 0;
+}
+
 static int start_call(bool speaker, bool muted) {
     const uint32_t line = VOICE_LINE, microphones[] = {VOICE_LINE, CHANNELS};
 
     stop_player();
     on_speaker = speaker;
-    hear.device.list[0].value = speaker ? DEVICE_SPEAKER : DEVICE_EARPIECE;
-    hear.tuning.count = speaker;
-    talk.device.list[0].value = speaker ? DEVICE_SPEAKER_MICS : DEVICE_EARPIECE_MICS;
-    if (set_route(true, speaker) || open_chain(&hear, NULL, NULL) ||
-        open_chain(&talk, NULL, NULL) ||
+    if (open_call(speaker) ||
         /* The voice line is for both chains, so both have to be open. */
         send_param(&hear, CALL_MANAGER, PARAM_VOICE_LINE, &line, sizeof(line), "voice line") ||
         send_param(&talk, CALL_MANAGER, PARAM_MICROPHONES, microphones, sizeof(microphones),
@@ -178,6 +202,36 @@ static int start_call(bool speaker, bool muted) {
     }
     fprintf(stderr, "call: sound is on, %s\n", speaker ? "loudspeakers" : "earpiece");
     return 0;
+}
+
+bool ringing(void) {
+    return ringer >= 0 && in_call();
+}
+
+static void stop_ringing(void) {
+    if (ringer < 0)
+        return;
+    close(ringer);
+    ringer = -1;
+    ring_at = 0;
+    if (in_call())
+        stop_player();
+}
+
+/* Plays the next 20 ms, and returns when there is room for more. */
+void ring(void) {
+    const double peak = pow(10, (RING_LEVEL - STEP_LEVEL * (VOLUME_MAX - volume)) / 20) * 32767;
+    int16_t data[BUFFER_FRAMES * CHANNELS];
+
+    for (int i = 0; i < BUFFER_FRAMES; i++, ring_at++) {
+        const long at = ring_at % RING_CYCLE;
+        const double angle = 2 * M_PI * at / RATE;
+
+        data[i * 2] = data[i * 2 + 1] =
+            at < RING_ON ? (int16_t)lrint(peak * (sin(440 * angle) + sin(480 * angle))) : 0;
+    }
+    if (start_player(on_speaker ? DEVICE_SPEAKER : DEVICE_EARPIECE) || play(data, sizeof(data)))
+        stop_ringing();
 }
 
 static bool obey(bool speaker, bool muted) {
@@ -253,18 +307,21 @@ int open_calls(const char *path, uid_t user, gid_t group) {
     return result;
 }
 
-void watch_calls(struct pollfd wait[2]) {
+void watch_calls(struct pollfd wait[CALL_WAITS]) {
     wait[0] = (struct pollfd){listener, POLLIN, 0};
     wait[1] = (struct pollfd){holder, POLLIN, 0};
+    wait[2] = (struct pollfd){ringer, POLLIN, 0};
 }
 
-void serve_calls(const struct pollfd wait[2]) {
+void serve_calls(const struct pollfd wait[CALL_WAITS]) {
     const struct timeval patience = {.tv_sec = 1};
     char text[32];
     int client;
 
     if (wait[1].revents && (!receive(holder, text, sizeof(text)) || !answer_call(holder, text)))
         hang_up();
+    if (wait[2].revents)
+        stop_ringing();
     if (!wait[0].revents)
         return;
     client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
@@ -274,6 +331,10 @@ void serve_calls(const struct pollfd wait[2]) {
     if (receive(client, text, sizeof(text))) {
         if (!strcmp(text, "louder") || !strcmp(text, "quieter")) {
             answer_volume(client, *text == 'l' ? 1 : -1);
+        } else if (!strcmp(text, "ringing")) {
+            stop_ringing();
+            ringer = client;
+            return;
         } else if (answer_call(client, text)) {
             /* The call service started again, and this call goes on. */
             if (holder >= 0)
@@ -286,6 +347,7 @@ void serve_calls(const struct pollfd wait[2]) {
 }
 
 void close_calls(void) {
+    stop_ringing();
     hang_up();
     if (listener >= 0)
         close(listener);

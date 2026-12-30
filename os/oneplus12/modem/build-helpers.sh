@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the two open-source helpers of the OnePlus 12 modem for ARM64: rmtfs hands
 # it its storage, and tqftpserv its files. Ubuntu 24.04 has older versions; with
-# those, this modem crashed again and again. Also builds ModemManager's library.
+# those, this modem crashed again and again. Also builds this project's own two:
+# ModemManager's library, and the program that moves the packets of mobile data.
 # PACKAGES is a folder with the unpacked ARM64 packages libqrtr1, libqrtr-dev,
 # libudev1 and libudev-dev of Ubuntu 24.04. OUTPUT also keeps the sources.
 set -eu
@@ -36,4 +37,5 @@ build rmtfs qmi_rmtfs.c qmi_tlv.c rmtfs.c rproc.c sharedmem.c storage.c util.c \
 build tqftpserv translate.c tqftpserv.c -lqrtr
 "$CC" -shared -fPIC -s -O2 -Wall -Wextra -o "$OUTPUT/lib/call-states.so" \
     "$SCRIPT_DIR/call-states.c" -ldl
-echo "Built: $OUTPUT/bin/rmtfs $OUTPUT/bin/tqftpserv $OUTPUT/lib/call-states.so"
+"$CC" -s -O2 -Wall -Wextra -o "$OUTPUT/bin/data-path" "$SCRIPT_DIR/data-path.c" -lpthread
+echo "Built: rmtfs, tqftpserv and data-path in $OUTPUT/bin, call-states.so in $OUTPUT/lib"

@@ -4,9 +4,11 @@ import json
 import os
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -77,7 +79,7 @@ class HardwareTests(unittest.TestCase):
             for action, value, secret in [
                 ("wifi-connect", "bad\nssid", ""),
                 ("wifi-connect", "Home", "bad\npassword"),
-                ("cellular-connect", "apn; reboot", ""),
+                ("data-on", "apn; reboot", ""),
                 ("volume", "200", ""),
             ]:
                 with self.assertRaises(ValueError):
@@ -90,10 +92,39 @@ class HardwareTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Not authorized"):
                 hardware.execute("wifi-on")
 
-    def test_no_backlight_has_no_success_fallback(self):
-        with patch.object(hardware.Path, "glob", return_value=[]):
-            with self.assertRaisesRegex(RuntimeError, "No backlight driver"):
-                hardware.execute("brightness", "50")
+    def test_services_that_do_not_answer_do_not_add_up(self):
+        everybody = threading.Barrier(7)
+
+        def silent(*command, timeout):
+            everybody.wait(5)  # Only gets past this when all of them are asked at once.
+            raise hardware.subprocess.TimeoutExpired(command[0], timeout)
+
+        with patch.object(hardware, "run", silent):
+            report = hardware.status()
+        self.assertEqual(report.count("Unavailable: "), 7)
+        self.assertLess(report.index("Wi-Fi radio"), report.index("Microphone mute"))
+
+    def test_brightness_is_written_where_that_is_allowed_and_asked_for_elsewhere(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(hardware, "BACKLIGHTS", folder))
+        run = self.enterContext(patch.object(hardware, "run", side_effect=lambda *words, **_:
+                                             'o "/session/one"' if "GetSession" in words else "1"))
+        with self.assertRaisesRegex(RuntimeError, "No backlight driver"):
+            hardware.execute("brightness", "50")
+        panel = folder / "panel0"
+        panel.mkdir()
+        (panel / "max_brightness").write_text("4000\n")
+        level = panel / "brightness"
+        level.write_text("7\n")
+        for percent, expected in ("50", "2000"), ("0", "40"), ("100", "4000"):
+            self.assertIn("Brightness set to", hardware.execute("brightness", percent))
+            self.assertEqual(level.read_text(), expected)
+        run.assert_not_called()
+        with patch.object(hardware.os, "access", return_value=False):
+            hardware.execute("brightness", "25")
+        self.assertEqual(level.read_text(), "4000")
+        self.assertEqual(run.call_args.args[4:], ("/session/one", "org.freedesktop.login1.Session",
+                                                  "SetBrightness", "ssu", "backlight", "panel0", "1000"))
 
     def test_unknown_and_invalid_requests_are_rejected(self):
         with patch.object(hardware.sys, "stdin", io.StringIO(json.dumps({"action": 2}))), \
@@ -102,6 +133,86 @@ class HardwareTests(unittest.TestCase):
             self.assertIn("Invalid", errors.getvalue())
         with self.assertRaises(ValueError):
             hardware.execute("unsupported")
+
+
+def data(state, **others):
+    """What the program that has the modem says about mobile data."""
+    return json.dumps({"on": state != "off", "apn": "", "state": state, "problem": "", **others}) + "\n"
+
+
+class MobileDataTests(unittest.TestCase):
+    """Switches mobile data, and plays the program that has the modem."""
+
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(hardware, "MOBILE_DATA", f"{folder}/door"))
+
+    def play(self, switch, before, *after):
+        """Says one thing before the wish comes, and the others after it."""
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(hardware.MOBILE_DATA)
+        server.listen()
+
+        def serve():
+            with server.accept()[0] as link, link.makefile("rw") as lines:
+                link.settimeout(10)
+                lines.write(before)
+                lines.flush()
+                self.wish = json.loads(lines.readline())
+                lines.write("".join(after))
+                lines.flush()
+                lines.readline()  # until the other side has gone
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            return switch()
+        finally:
+            thread.join()
+            server.close()
+            os.unlink(hardware.MOBILE_DATA)
+
+    def switch(self, action, value, *news):
+        return self.play(lambda: hardware.execute(action, value), *news)
+
+    def test_switches_it_on_and_waits_for_the_connection(self):
+        # What it says about the time before the wish does not count.
+        self.assertEqual(self.switch("data-on", "", data("off"), data("off"), data("connecting"),
+                                     data("connected")), "Mobile data is on.")
+        self.assertEqual(self.wish, {"on": True, "apn": ""})
+
+    def test_switches_it_off(self):
+        self.assertEqual(self.switch("data-off", "", data("connected", apn="a.b"), data("connected", apn="a.b"),
+                                     data("off", apn="a.b")), "Mobile data is off.")
+        self.assertEqual(self.wish, {"on": False, "apn": "a.b"})
+
+    def test_the_apn_stays_until_another_one_is_entered(self):
+        for value, old, new in (("", "", ""), ("", "a.b", "a.b"), ("c_d-1", "a.b", "c_d-1"),
+                                ("auto", "a.b", ""), ("Auto", "", "")):
+            with self.subTest(value=value, old=old):
+                summary = self.switch("data-on", value, data("off", apn=old), data("connected", apn=new))
+                self.assertEqual(self.wish, {"on": True, "apn": new})
+                self.assertEqual(f"Its APN is {new}." in summary, bool(new))
+
+    def test_says_why_it_waits(self):
+        for state, text in (("wifi", "when there is no Wi-Fi"), ("roaming", "is roaming"),
+                            ("no service", "waits for the mobile network")):
+            with self.subTest(state=state):
+                self.assertIn(text, self.switch("data-on", "", data("off"), data("connecting"), data(state)))
+
+    def test_a_failure_is_an_error(self):
+        with self.assertRaisesRegex(RuntimeError, "^Mobile data does not work: No address.$"):
+            self.switch("data-on", "", data("failed", problem="Old."), data("connecting"),
+                        data("failed", problem="No address."))
+
+    def test_does_not_wait_for_ever(self):
+        begun = time.monotonic()
+        self.assertIn("still connecting", self.play(
+            lambda: hardware.mobile_data(True, patience=0.1), data("off"), data("connecting")))
+        self.assertLess(time.monotonic() - begun, 5)
+
+    def test_there_may_be_no_modem(self):
+        with self.assertRaisesRegex(RuntimeError, "modem is not running"):
+            hardware.execute("data-on")
 
 
 NM, MM, BLUEZ = hardware.NM, hardware.MM, hardware.BLUEZ
@@ -131,9 +242,9 @@ def lte(state=8, quality=65, technology=LTE, **others):
 
 
 class RadioStatusTests(unittest.TestCase):
-    def texts(self, nfc=False, **state):
+    def texts(self, nfc=False, mobile=None, **state):
         objects = {path: one for found in phone(**state).values() for path, one in found.items()}
-        status = hardware.radio_status(objects, nfc)
+        status = hardware.radio_status(objects, nfc, mobile)
         self.bright = {name for name, one in status.items() if one["on"]}
         return {name: one["text"] for name, one in status.items()}
 
@@ -179,6 +290,15 @@ class RadioStatusTests(unittest.TestCase):
                 self.assertEqual(self.texts(modem=modem)["signal"], text)
                 self.assertEqual(self.bright, {"wifi", "signal"})
 
+    def test_mobile_data(self):
+        for state, text, bright in (
+                ("off", "Off", False), ("connecting", "Connecting", False), ("connected", "On", True),
+                ("wifi", "Ready", True), ("roaming", "Roaming", False), ("no service", "No service", False),
+                ("failed", "Failed", False)):
+            with self.subTest(state=state):
+                self.assertEqual(self.texts(modem=lte(), mobile={"state": state})["data"], text)
+                self.assertEqual("data" in self.bright, bright)
+
     def test_airplane_mode_means_that_every_radio_is_off(self):
         off = {"wifi": 20, "WirelessEnabled": False, "bluetooth": False}
         for modem in None, lte(3), lte(4):
@@ -201,9 +321,7 @@ class WatchTests(unittest.TestCase):
         gi.require_version("Gio", "2.0")
         from gi.repository import Gio, GLib
         self.Gio, self.GLib = Gio, GLib
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.folder = Path(folder.name)
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         environment = {**os.environ, "XDG_DATA_DIRS": str(self.folder), "XDG_DATA_HOME": str(self.folder)}
         # The bus can start ModemManager by itself, as on the phone.
         self.started = self.folder / "started"
@@ -214,9 +332,9 @@ class WatchTests(unittest.TestCase):
         self.address = daemon.stdout.readline().strip()
         self.environment = {**environment, "DBUS_SYSTEM_BUS_ADDRESS": self.address}
 
-    def start_watch(self):
-        self.watch = self.start([sys.executable, hardware.__file__, "watch"], stdin=subprocess.PIPE,
-                                env=self.environment)
+    def start_watch(self, *command):
+        self.watch = self.start([sys.executable, *(command or (hardware.__file__, "watch"))],
+                                stdin=subprocess.PIPE, env=self.environment)
 
     def start(self, command, **options):
         process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, bufsize=1, **options)
@@ -306,6 +424,32 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(self.next()["signal"], "Modem off")
         self.assertIsNone(self.next(0.6))
         self.assertFalse(self.started.exists())
+
+    def test_mobile_data_is_followed(self):
+        door = str(self.folder / "door")
+        self.start_watch("-c", "import importlib, sys; sys.path.insert(0, sys.argv[1]); "
+                         "hardware = importlib.import_module('hardware-settings'); "
+                         "hardware.MOBILE_DATA, hardware.MOBILE_DATA_PAUSE = sys.argv[2], 50; "
+                         "hardware.watch_radios()", str(Path(hardware.__file__).parent), door)
+        self.assertEqual(self.next()["data"], "Off")
+        for _ in range(2):  # The program that has the modem can start later, and again.
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(door)
+                server.listen()
+                server.settimeout(10)
+                link, _ = server.accept()
+                with link:
+                    news = data("connecting").encode()
+                    link.sendall(news[:20])
+                    self.assertIsNone(self.next(0.3))
+                    link.sendall(news[20:])
+                    self.assertEqual(self.next()["data"], "Connecting")
+                    link.sendall((data("connected") + data("wifi")).encode())
+                    self.assertEqual(self.next()["data"], "Ready")
+                    link.sendall(news[:20])
+                    self.assertIsNone(self.next(0.3))
+                os.unlink(door)
+            self.assertEqual(self.next()["data"], "Off")
 
     def test_it_ends_with_the_shell(self):
         self.start_watch()

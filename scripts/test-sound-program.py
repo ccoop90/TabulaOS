@@ -1,3 +1,4 @@
+import math
 import os
 from pathlib import Path
 import signal
@@ -140,7 +141,13 @@ int agm_session_start(uint64_t id) { return step("start %lu", (unsigned long)id)
 int agm_session_stop(uint64_t id) { return step("stop %lu", (unsigned long)id); }
 int agm_session_close(uint64_t id) { return step("close %lu", (unsigned long)id); }
 int agm_session_read(uint64_t id, void *data, size_t *size) { memset(data, 0, *size); usleep(20000); return step("read %lu", (unsigned long)id); }
-int agm_session_write(uint64_t id, void *data, size_t *size) { (void)size; usleep(5000); return step("write %lu %d", (unsigned long)id, *(uint8_t *)data); }
+int agm_session_write(uint64_t id, void *data, size_t *size) {
+    int file = open("sound", O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int bad = write(file, data, *size) < 0;
+    close(file);
+    usleep(5000);
+    return bad | step("write %lu %d", (unsigned long)id, *(uint8_t *)data);
+}
 struct mixer *mixer_open(unsigned int card) { return (struct mixer *)(uintptr_t)(card + 1); }
 void mixer_close(struct mixer *mixer) { (void)mixer; }
 struct mixer_ctl *mixer_get_ctl_by_name(struct mixer *mixer, const char *name) { (void)mixer; return (struct mixer_ctl *)name; }
@@ -198,9 +205,10 @@ class SoundTests(unittest.TestCase):
 
     def serve(self):
         os.mkfifo(self.root / "speaker", 0o600)
-        self.program = subprocess.Popen(
-            [self.built / "tabula-speaker", "--fifo", "speaker", "--calls", "call"], cwd=self.root,
-            stderr=open(self.root / "errors", "w"))
+        with open(self.root / "errors", "w") as errors:
+            self.program = subprocess.Popen(
+                [self.built / "tabula-speaker", "--fifo", "speaker", "--calls", "call"],
+                cwd=self.root, stderr=errors)
         self.addCleanup(self.program.wait)
         self.addCleanup(self.program.kill)
         self.pipe = os.open(self.root / "speaker", os.O_RDWR | os.O_NONBLOCK)
@@ -424,11 +432,177 @@ class SoundTests(unittest.TestCase):
     def test_ending_the_program_ends_the_call(self):
         self.serve()
         self.assertEqual(self.ask(self.connect(), "speaker"), "ok")
+        self.ring()
         self.fresh()
         self.program.send_signal(signal.SIGTERM)
         self.assertEqual(self.program.wait(5), 0)
-        self.in_order(self.fresh(), f"close {SENSE}", f"close {HEAR}", f"close {TALK}",
-                      "TX SMIC MUX1 = ZERO", "end")
+        self.in_order(self.fresh(), f"close {PLAYER}", f"close {SENSE}", f"close {HEAR}",
+                      f"close {TALK}", "TX SMIC MUX1 = ZERO", "end")
+
+    # The ringing tone
+
+    def ring(self):
+        ringer, before = self.connect(), self.steps().count(f"start {PLAYER}")
+        ringer.send(b"ringing")
+        self.wait_for(f"start {PLAYER}", before + 1)
+        return ringer
+
+    def sound(self, seconds):
+        """What was played, as samples of the left side. The right side has to be the same."""
+        size, played = int(seconds * 48000) * 4, self.root / "sound"
+        for _ in range(600):
+            if played.exists() and played.stat().st_size >= size:
+                break
+            time.sleep(0.01)
+        samples = memoryview(played.read_bytes()[:size]).cast("h")
+        self.assertEqual(len(samples), size // 2)
+        self.assertEqual(samples[::2].tolist(), samples[1::2].tolist())
+        return samples[::2].tolist()
+
+    @staticmethod
+    def strength(samples, hertz):
+        """How much of a frequency is in the samples, as a part of full strength."""
+        turns = [2 * math.pi * hertz * at / 48000 for at in range(len(samples))]
+        return 2 / len(samples) / 32767 * math.hypot(
+            sum(sample * math.sin(turn) for sample, turn in zip(samples, turns)),
+            sum(sample * math.cos(turn) for sample, turn in zip(samples, turns)))
+
+    def test_the_ringing_tone(self):
+        self.serve()
+        call = self.connect()
+        self.ask(call, "earpiece")
+        for _ in range(3):
+            self.ask(self.connect(), "louder")
+        self.fresh()
+        self.ring()
+        self.wait_for(f"start {PLAYER}")
+        samples = self.sound(6.5)
+        steps = self.fresh()
+        self.in_order(
+            steps, f"link {AMPLIFIERS} a2000000=a2000004 ac000000=ac000002 /",
+            f"sound {PLAYER} a1000000=a1000001 ab000000=1 / a4000000=0",
+            f"open {PLAYER} for this program", f"set {PLAYER} tag 19: 8001024 bb80 20018 20001",
+            f"start {PLAYER}")
+        self.assertEqual(steps.count(f"start {PLAYER}"), 1)
+        self.assertFalse([step for step in steps if step.startswith((f"open {SENSE}", f"stop {HEAR}"))
+                          or "tag 10a" in step])
+        # A second of the tone, its rest, and the start of the next one.
+        tone = samples[24000:72000]
+        for hertz in (440, 480):
+            self.assertAlmostEqual(20 * math.log10(self.strength(tone, hertz)), -22, delta=0.1)
+        for hertz in (400, 460, 880):
+            self.assertLess(self.strength(tone, hertz), 0.001)
+        self.assertFalse(any(samples[2 * 48000:6 * 48000]))
+        self.assertGreater(max(samples[6 * 48000:]), 2000)
+        # It neither begins nor ends with a click.
+        largest = max(abs(one - other) for one, other in zip(samples, samples[1:]))
+        self.assertLess(largest, 5200 * 2 * math.pi * 480 / 48000)
+
+    def test_the_ringing_tone_follows_the_volume_of_the_call(self):
+        self.serve()
+        self.ask(self.connect(), "earpiece")
+        self.ring()
+        before = max(self.sound(0.5))
+        self.assertEqual(self.ask(self.connect(), "louder"), "77")
+        self.ask(self.connect(), "louder")
+        (self.root / "sound").unlink()
+        self.assertAlmostEqual(20 * math.log10(max(self.sound(0.3)) / before), 6, delta=0.5)
+
+    def test_the_ringing_tone_ends_with_its_connection(self):
+        self.serve()
+        call = self.connect()
+        self.ask(call, "earpiece")
+        ringer = self.ring()
+        self.sound(0.2)
+        ringer.close()
+        self.wait_for(f"close {PLAYER}")
+        self.fresh()
+        busy = self.busy()
+        time.sleep(0.3)
+        self.assertLess(self.busy() - busy, 0.1)
+        self.assertEqual(self.fresh(), [])
+        # The next tone starts at the beginning again.
+        (self.root / "sound").unlink()
+        ringer = self.ring()
+        samples = self.sound(2.5)
+        self.assertTrue(any(samples[int(1.9 * 48000):2 * 48000]))
+        self.assertFalse(any(samples[2 * 48000:]))
+        ringer.close()
+        self.wait_for(f"close {PLAYER}")
+        # The call goes on, and ends without a click although the tone used its link.
+        self.assertEqual(self.ask(call, "earpiece muted"), "ok")
+        call.close()
+        self.wait_for("TX SMIC MUX1 = ZERO")
+        self.in_order(self.fresh(), f"set {HEAR} tag 3a: 800134f 1", f"stop {HEAR}")
+
+    def test_the_ringing_tone_goes_where_the_call_goes(self):
+        self.serve()
+        call = self.connect()
+        self.ask(call, "speaker")
+        self.fresh()
+        ringer = self.ring()
+        steps = self.fresh()
+        # The call protects the loudspeakers already, and goes on doing so.
+        self.assertIn(f"link {AMPLIFIERS} a2000000=a2000001 ac000000=ac000002 / ef000000=0", steps)
+        self.assertFalse([step for step in steps if "tag 10a" in step or f" {SENSE}" in step])
+        self.assertEqual(self.ask(call, "earpiece"), "ok")
+        self.wait_for(f"start {PLAYER}", 2)
+        self.in_order(self.fresh(), f"close {PLAYER}", f"close {SENSE}", f"stop {HEAR}",
+                      f"start {HEAR}", f"start {TALK}",
+                      f"link {AMPLIFIERS} a2000000=a2000004 ac000000=ac000002 /", f"start {PLAYER}")
+        self.assertEqual(self.ask(call, "speaker"), "ok")
+        self.wait_for(f"start {PLAYER}", 3)
+        self.fresh()
+        ringer.close()
+        self.wait_for(f"close {PLAYER}", 3)
+        self.assertNotIn(f"close {SENSE}", self.fresh())
+
+    def test_no_ringing_tone_without_a_call(self):
+        self.serve()
+        ringer = self.connect()
+        ringer.send(b"ringing")
+        time.sleep(0.1)
+        self.assertEqual(self.fresh(), [])
+        call = self.connect()
+        self.ask(call, "earpiece")
+        self.wait_for(f"start {PLAYER}")
+        call.close()
+        self.wait_for("TX SMIC MUX1 = ZERO")
+        self.in_order(self.fresh(), f"start {HEAR}", f"start {PLAYER}", f"close {PLAYER}",
+                      f"stop {HEAR}", f"close {TALK}")
+        time.sleep(0.1)
+        self.assertEqual(self.fresh(), [])
+
+    def test_a_call_goes_on_when_the_ringing_tone_fails(self):
+        self.serve()
+        for step in (f"open {PLAYER} for this program", f"start {PLAYER}"):
+            with self.subTest(step=step):
+                (self.root / "fail").unlink(missing_ok=True)
+                call = self.connect()
+                self.ask(call, "earpiece")
+                self.fail_at(step)
+                ringer = self.connect()
+                ringer.send(b"ringing")
+                self.assertEqual(ringer.recv(64), b"")
+                self.assertEqual(self.steps().count(step), 1)
+                self.assertEqual(self.ask(call, "earpiece"), "ok")
+                call.close()
+                self.wait_for("TX SMIC MUX1 = ZERO")
+
+    def test_music_comes_back_after_a_ringing_tone(self):
+        self.serve()
+        call = self.connect()
+        self.ask(call, "earpiece")
+        self.ring()
+        call.close()
+        self.wait_for("TX SMIC MUX1 = ZERO")
+        self.fresh()
+        self.play(3)
+        self.wait_for(f"write {PLAYER} 3")
+        self.in_order(
+            self.fresh(), f"link {AMPLIFIERS} a2000000=a2000001 ac000000=ac000002 / ef000000=0",
+            f"set {PLAYER} tag 10a: 1800b921 6058100 60000 0", f"start {PLAYER}", f"start {SENSE}",
+            f"write {PLAYER} 3")
 
     # Everything else
 

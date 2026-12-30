@@ -2,12 +2,15 @@ import asyncio
 import ctypes
 import importlib.util
 from pathlib import Path
+import socket
 import struct
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "os/oneplus12/modem/ims-service.py"
+sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location("ims_service", SCRIPT)
 ims = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ims)
@@ -17,19 +20,27 @@ PHONE, MODEM = 1, 0
 CALLER = MODEM, 77  # the modem's calling system
 ADDRESS = "2001:db8:1:2::9"
 SERVICES = {ims.WDS: (0, 11), ims.WDA: (0, 12), ims.DPM: (0, 13),
-            ims.IMS_SETTINGS: (0, 14), ims.IMS_STATUS: (0, 15)}
+            ims.IMS_SETTINGS: (0, 14), ims.IMS_STATUS: (0, 15), ims.VOICE: (0, 16)}
 NAMES = {address: service for service, address in SERVICES.items()}
+
+
+def profile_list(numbers):
+    """How the modem names its profiles."""
+    numbers = list(numbers)
+    return field(1, f"B{3 * len(numbers)}s", len(numbers), b"".join(bytes((0, one, 0)) for one in numbers))
 
 
 class FakePort:
     def __init__(self, network, receive):
         self.network, self.receive = network, receive
         self.address = PHONE, 100 + len(network.ports)
+        self.used = set()  # the addresses it sent to
         self.closed = False
         network.ports.append(self)
 
     def send(self, data, address):
         assert not self.closed, "used after it was closed"
+        self.used.add(tuple(address))
         self.network.deliver(self, data, tuple(address))
 
     def close(self):
@@ -101,9 +112,9 @@ class FakeModem:
     def ask(self, message, *fields, sender=CALLER, transaction=5):
         self.later(self.ports[0], ims.encode(ims.REQUEST, transaction, message, *fields), sender)
 
-    def start(self, name="ims", family=1, original=0x1234, sender=CALLER, subscription=0):
+    def start(self, name="ims", family=1, original=0x1234, sender=CALLER, subscription=0, kind=0):
         text = name.encode()
-        wanted = field(1, f"B{len(text)}sIIIHH", len(text), text, 2, 1, family, 1, 0xFFFF)
+        wanted = field(1, f"B{len(text)}sIIIHH", len(text), text, kind, 2, family, 1, 0xFFFF)
         self.ask(0x20, wanted, field(0x10, "I", original), field(0x13, "I", subscription),
                  sender=sender)
 
@@ -306,6 +317,97 @@ class ImsServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertEqual(self.modem.count(ims.WDS, 0x21), 1)
 
+    def emergency_profiles(self, **profiles):
+        """Each has a name, whether it is for emergencies, and whether it is switched off."""
+        found = {number: values for number, values in enumerate(profiles.items(), 1)}
+        self.modem.answers |= {
+            (ims.WDS, 0x2A): lambda fields: [profile_list(found)],
+            (ims.WDS, 0x2B): lambda fields: [
+                field(0x14, "3s", found[fields[1][1]][0].encode()),
+                *(field(key, "B", value) for key, value in zip((0x36, 0x2F), found[fields[1][1]][1]))],
+            (ims.WDS, 0x27): lambda fields: [field(1, "BB", 0, 9)]}
+
+    def asked(self, message):
+        return [fields for service, one, fields in self.modem.asked if (service, one) == (ims.WDS, message)]
+
+    async def test_an_emergency_call_gets_the_profile_for_emergencies(self):
+        for name, kind in ("sos", 2), ("SOS", 0), ("emergency", 0), ("any.name", 2), ("", 2):
+            with self.subTest(name=name, kind=kind):
+                self.emergency_profiles(one=(0,), two=(1, 1), sos=(1, 0), four=())
+                self.modem.start(name, kind=kind)
+                await self.settle()
+                self.assertEqual(self.asked(0x20)[-1], {
+                    0x14: (name or "sos").encode(), 0x31: b"\3", 0x19: b"\6", 0x30: b"\1", 0x35: b"\1"})
+                self.assertEqual(self.asked(0x27), [])
+                self.assertEqual(self.messages()[-1][3][0x11][5:], ADDRESS.encode())
+                self.modem.ask(0x21, field(1, "B", 1), field(0x10, "I", 0))
+                await self.settle()
+
+    async def test_an_emergency_call_makes_its_profile_if_there_is_none(self):
+        self.emergency_profiles(one=(0,), two=(1, 1))
+        self.modem.start("sos", kind=2)
+        await self.settle()
+        self.assertEqual(self.asked(0x27), [{1: b"\0", 0x14: b"sos", 0x11: b"\3", 0x36: b"\1"}])
+        self.assertEqual(self.asked(0x20)[-1][0x31], b"\x09")
+
+    async def test_both_emergency_connections_share_one_new_profile(self):
+        self.emergency_profiles()
+        made = []
+        self.modem.answers |= {
+            (ims.WDS, 0x2A): lambda fields: [profile_list(made)],
+            (ims.WDS, 0x2B): lambda fields: [field(0x36, "B", 1)],
+            (ims.WDS, 0x27): lambda fields: made.append(9 + len(made)) or [field(1, "BB", 0, made[-1])]}
+        for family in 0, 1:
+            self.modem.start("sos", family=family, kind=2)
+        await self.settle()
+        await self.settle()
+        self.assertEqual([(one[0x19], one[0x31]) for one in self.asked(0x20)], [(b"\4", b"\x09"), (b"\6", b"\x09")])
+        self.assertEqual(len(made), 1)
+
+    async def test_an_emergency_call_is_tried_without_such_a_profile(self):
+        for message, answer in (0x27, (94,)), (0x27, []), (0x2A, (94,)), (0x2A, [field(1, "B", 3)]):
+            with self.subTest(message=message, answer=answer):
+                self.emergency_profiles()
+                self.modem.answers[ims.WDS, message] = lambda fields: answer
+                self.modem.start("sos", kind=2)
+                await self.settle()
+                self.assertEqual(self.asked(0x20)[-1][0x31], b"\1")  # the one that the modem named
+                self.assertEqual(self.messages()[-1][3][0x11][5:], ADDRESS.encode())
+                self.modem.ask(0x21, field(1, "B", 1), field(0x10, "I", 0))
+                await self.settle()
+
+    async def test_an_emergency_call_never_shares_another_connection(self):
+        """That one was opened without telling the carrier about an emergency."""
+        self.emergency_profiles(one=(0,), sos=(1, 0))
+        self.modem.start(original=1)
+        await self.settle()
+        for original in 2, 3:  # These two belong together.
+            self.modem.start(original=original, kind=2)
+        await self.settle()
+        self.assertEqual([one[0x31] for one in self.asked(0x20)], [b"\1", b"\2"])
+        self.assertEqual([len(call.requests) for call in self.service.calls.values()], [1, 2])
+
+    async def test_other_calls_do_not_look_for_profiles(self):
+        self.modem.start()
+        await self.settle()
+        self.assertEqual(self.asked(0x2A) + self.asked(0x27), [])
+
+    async def test_the_same_news_twice_changes_nothing(self):
+        self.modem.restart()
+        await self.settle()
+        for service in ims.VOICE, ims.IMS_STATUS:
+            self.assertEqual(sum(SERVICES[service] in port.used and not port.closed
+                                 for port in self.modem.ports), 1)
+
+    async def test_each_connection_has_its_own_number(self):
+        for count in range(16):
+            self.modem.start(f"ims{count}")
+        await self.settle()
+        used = [fields[0x11][0] for service, message, fields in self.modem.asked
+                if (service, message) == (ims.WDS, 0xA2)]
+        self.assertEqual(used, list(range(1, 16)))  # Mobile data has the next one.
+        self.assertEqual(len(self.service.calls), 15)
+
     async def test_two_connections_prepare_the_path_once(self):
         self.modem.start(family=0)
         self.modem.start(family=1)
@@ -405,7 +507,8 @@ class ImsServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reports_whether_calls_and_texts_work(self):
         # Without choosing the SIM first, the modem answers with an error.
-        order = [(service, message) for service, message, _ in self.modem.asked]
+        order = [(service, message) for service, message, _ in self.modem.asked
+                 if service != ims.VOICE]
         self.assertEqual(order, [(ims.IMS_SETTINGS, 0x98), (ims.IMS_SETTINGS, 0x90),
                                  (ims.IMS_STATUS, 0x33), (ims.IMS_STATUS, 0x22),
                                  (ims.IMS_STATUS, 0x20), (ims.IMS_STATUS, 0x21)])
@@ -419,13 +522,172 @@ class ImsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.said("texts over LTE: not available; calls over LTE: not available"))
 
 
+class RingingToneTests(unittest.IsolatedAsyncioTestCase):
+    """The numbers in here come from the phone's own Android files."""
+
+    DIALING, RINGING_THERE, TALKING = 1, 5, 3
+    settle, said = ImsServiceTests.settle, ImsServiceTests.said
+
+    async def asyncSetUp(self):
+        self.path = f"{self.enterContext(tempfile.TemporaryDirectory())}/call"
+        self.start_sound_program()
+        self.enterContext(mock.patch.object(ims.RingingTone, "path", self.path))
+        self.modem = FakeModem()
+        self.log = []
+        self.start_service()
+        await self.settle()
+
+    def start_service(self):
+        self.service = ims.ImsData(self.modem.open, FakeLink(self.modem.steps), self.log.append)
+
+    async def asyncTearDown(self):
+        self.service.close()
+
+    def start_sound_program(self):
+        self.sound = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(self.sound.close)
+        self.sound.bind(self.path)
+        self.sound.listen()
+        self.sound.setblocking(False)
+
+    def tone(self):
+        """The connection that asks for the tone."""
+        connection, _ = self.sound.accept()
+        self.addCleanup(connection.close)
+        connection.setblocking(False)
+        self.assertEqual(connection.recv(32), b"ringing")
+        return connection
+
+    def assert_no_tone(self):
+        self.assertRaises(BlockingIOError, self.sound.accept)
+
+    def assert_plays(self, tone):
+        self.assertRaises(BlockingIOError, tone.recv, 32)
+
+    def assert_ended(self, tone):
+        self.assertEqual(tone.recv(32), b"")
+
+    async def calls(self, *states, tones=None):
+        """Tells the state of each call, and who makes the ringing tone of some."""
+        fields = [field(1, f"B{7 * len(states)}s", len(states), b"".join(
+            bytes((call, state, 0, 1, 4, 0, 0)) for call, state in enumerate(states, 1)))]
+        if tones is not None:
+            fields.append(field(0x12, f"B{2 * len(tones)}s", len(tones), b"".join(
+                map(bytes, tones.items()))))
+        self.modem.tell(ims.VOICE, 0x2E, *fields)
+        await self.settle()
+
+    async def test_asks_for_news_about_calls(self):
+        asked = [fields for service, message, fields in self.modem.asked
+                 if (service, message) == (ims.VOICE, 0x03)]
+        self.assertEqual(asked, [{0x13: b"\1"}])
+        self.assert_no_tone()
+
+    async def test_plays_from_the_first_ring_to_the_answer(self):
+        await self.calls(self.DIALING, tones={})
+        self.assert_no_tone()
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        tone = self.tone()
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        self.assert_no_tone()  # The first one goes on.
+        self.assert_plays(tone)
+        await self.calls(self.TALKING, tones={1: 1})
+        self.assert_ended(tone)
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        self.assert_plays(self.tone())
+
+    async def test_leaves_the_tone_to_the_network(self):
+        for tones in None, {}, {1: 0}, {2: 1}:
+            with self.subTest(tones=tones):
+                await self.calls(self.RINGING_THERE, tones=tones)
+                self.assert_no_tone()
+
+    async def test_the_network_can_take_over(self):
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        tone = self.tone()
+        await self.calls(self.RINGING_THERE, tones={1: 0})
+        self.assert_ended(tone)
+
+    async def test_only_the_ringing_call_counts(self):
+        await self.calls(self.TALKING, self.RINGING_THERE, tones={1: 1, 2: 0})
+        self.assert_no_tone()
+        await self.calls(self.TALKING, self.RINGING_THERE, tones={1: 0, 2: 1})
+        tone = self.tone()
+        await self.calls(self.TALKING)
+        self.assert_ended(tone)
+
+    async def test_other_and_damaged_news_do_no_harm(self):
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        tone = self.tone()
+        self.modem.tell(ims.VOICE, 0x33, field(1, "B", 1))
+        await self.settle()
+        self.assert_plays(tone)
+        for fields in ([], [field(1, "0s", b"")], [field(1, "BB", 1, 1), field(0x12, "B", 1)],
+                       [field(1, "B2s", 9, b"\1\5"), field(0x12, "B1s", 9, b"\1")]):
+            self.modem.tell(ims.VOICE, 0x2E, *fields)
+            await self.settle()
+            self.assertIsNone(self.service.tone.connection)
+
+    async def test_the_tone_ends_with_the_modem(self):
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        tone = self.tone()
+        self.modem.stop()
+        await self.settle()
+        self.assert_ended(tone)
+        self.modem.restart()
+        await self.settle()
+        self.assertEqual(self.modem.count(ims.VOICE, 0x03), 2)
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        self.assert_plays(self.tone())
+
+    async def test_the_tone_ends_with_this_program(self):
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        tone = self.tone()
+        self.service.close()
+        await self.settle()
+        self.assert_ended(tone)
+
+    async def test_calls_go_on_without_the_sound_program(self):
+        self.sound.close()
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        self.assertTrue(self.said("could not ask for the ringing tone"))
+        Path(self.path).unlink()
+        self.start_sound_program()
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        self.assert_plays(self.tone())
+
+    async def test_a_modem_that_was_too_busy_is_asked_again(self):
+        self.modem.stop()
+
+        def busy(fields):
+            del self.modem.answers[ims.VOICE, 0x03]
+            raise TimeoutError("no answer to message 0x3")
+        self.modem.answers[ims.VOICE, 0x03] = busy
+        with mock.patch.object(ims.ImsData, "PAUSE", 0.01):
+            self.modem.restart()
+            await self.settle()
+            await asyncio.sleep(0.05)
+            await self.settle()
+        await self.calls(self.RINGING_THERE, tones={1: 1})
+        self.assert_plays(self.tone())
+
+    async def test_a_modem_without_this_news_is_no_problem(self):
+        self.service.close()
+        self.modem.answers[ims.VOICE, 0x03] = lambda fields: (94,)
+        self.modem.ports.clear()
+        self.start_service()
+        await self.settle()
+        self.assertTrue(self.said("could not follow the calls"))
+        self.modem.start()
+        await self.settle()
+        self.assertTrue(self.said("opened ims (IPv6)"))
+
+
 class LinkTests(unittest.IsolatedAsyncioTestCase):
     """The exact bytes for the driver, checked against its header, msm_rmnet.h."""
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.link = ims.Link()
         self.link.system = f"{self.root}/"
         for path in ("sys/class/net/rmnet_ipa0", "proc/sys/net/ipv6/conf/rmnet_ipa0"):
@@ -435,9 +697,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.status = 0
         self.refuse = None
         self.sent, self.set_flags = [], []
-        patcher = mock.patch.object(ims.fcntl, "ioctl", self.ioctl)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(mock.patch.object(ims.fcntl, "ioctl", self.ioctl))
 
     def ioctl(self, device, request, data):
         name, content = data[:16].rstrip(b"\0"), data[16:]
@@ -499,7 +759,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 class PortTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_socket_receives_answers_and_closes(self):
         # Opening a real modem socket would load a driver, so this uses a local one.
-        with mock.patch.object(ims.socket, "AF_QIPCRTR", ims.socket.AF_INET):
+        with mock.patch.object(socket, "AF_QIPCRTR", socket.AF_INET):
             arrived = asyncio.Queue()
             first, second = (ims.Port(lambda *news: arrived.put_nowait(news)) for _ in range(2))
         for port in first, second:

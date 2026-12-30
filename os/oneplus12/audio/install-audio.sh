@@ -48,6 +48,8 @@ for name in $LIBRARIES; do need_arm64 "lib/$name"; done
 for name in $PLUGINS; do need "dsp/$name"; done
 for name in $SETTINGS; do need "etc/$name"; done
 
+# Its presence makes the phone start sound, so it is gone while the files change.
+rm -f "$AUDIO/bin/start-audio"
 for name in $modules order; do
     install -D -m 0644 "$BUNDLE/modules/$name" "$AUDIO/modules/$name"
 done
@@ -70,6 +72,5 @@ install -D -m 0644 "$SCRIPT_DIR/tabula-audio.pa" \
 mkdir -p "$ROOT/var/lib/tabula-audio"
 [ -e "$ROOT/var/lib/tabula-audio/acdb_cal.acdbdelta" ] ||
     : > "$ROOT/var/lib/tabula-audio/acdb_cal.acdbdelta"
-# Last, because its presence is what makes the phone start sound.
 install -D -m 0755 "$SCRIPT_DIR/start-audio.sh" "$AUDIO/bin/start-audio"
 echo "Speaker files installed; sound starts with the phone."

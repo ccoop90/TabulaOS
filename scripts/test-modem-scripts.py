@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -306,7 +307,7 @@ class StartModemTests(unittest.TestCase):
 
 
 class InstallModemTests(unittest.TestCase):
-    FILES = "bin/rmtfs", "bin/tqftpserv", "lib/call-states.so", "modules/ipanetm.ko"
+    FILES = "bin/rmtfs", "bin/tqftpserv", "bin/data-path", "lib/call-states.so", "modules/ipanetm.ko"
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -325,8 +326,14 @@ class InstallModemTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         files = self.target / "usr/local/lib/tabula-modem"
-        for name in ("rmtfs", "tqftpserv", "ims-service", "start-modem"):
+        for name in ("rmtfs", "tqftpserv", "data-path", "ims-service", "start-modem"):
             self.assertEqual((files / "bin" / name).stat().st_mode & 0o777, 0o755)
+        # The service finds its modules next to it. It has no other place to look.
+        found = subprocess.run(
+            [sys.executable, "-c", "import runpy, sys; sys.path[0] = sys.argv[1]; "
+             "print(runpy.run_path(sys.argv[1] + '/ims-service')['MobileData'].__module__)", files / "bin"],
+            cwd="/", capture_output=True, text=True)
+        self.assertEqual((found.stdout, found.stderr), ("mobile_data\n", ""))
         for name in ("modules/ipanetm.ko", "lib/call-states.so"):
             self.assertEqual((files / name).stat().st_mode & 0o777, 0o644)
         rules = (self.target / "etc/udev/rules.d/85-tabula-modem.rules").read_text()

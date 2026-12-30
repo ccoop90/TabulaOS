@@ -12,6 +12,7 @@
 
 #define RATE 48000
 #define CHANNELS 2
+#define BUFFER_FRAMES 960 /* 20 ms */
 
 /* The sound card's link to the amplifiers of the earpiece and the loudspeakers. */
 #define AMPLIFIERS "MI2S-LPAIF-RX-SECONDARY"
@@ -69,14 +70,20 @@ int protect_speakers(struct chain *chain);
 int open_sense(void);
 void close_sense(void);
 
-/* Makes the player let go of the amplifiers. */
+/* Plays sound from this program, BUFFER_FRAMES of 16-bit samples each time. During a call
+ * it is mixed with the voice, so it has to go to the same device. */
+int start_player(uint32_t device); /* does nothing if it already runs */
+int play(void *data, size_t size);
 void stop_player(void);
 
 /* Phone calls, asked for over a socket that only this user may use. */
+#define CALL_WAITS 3
 int open_calls(const char *path, uid_t user, gid_t group);
-void watch_calls(struct pollfd wait[2]);
-void serve_calls(const struct pollfd wait[2]);
+void watch_calls(struct pollfd wait[CALL_WAITS]);
+void serve_calls(const struct pollfd wait[CALL_WAITS]);
 bool in_call(void);
+bool ringing(void);
+void ring(void);
 void close_calls(void);
 
 #endif

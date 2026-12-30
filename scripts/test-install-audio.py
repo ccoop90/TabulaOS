@@ -1,5 +1,6 @@
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -59,6 +60,17 @@ class AudioInstallTests(unittest.TestCase):
         self.assertEqual(self.install().returncode, 0)
         self.assertEqual(state.read_text(), "kept")
         self.assertFalse((self.audio / "tabula-audio").exists())
+
+    def test_interrupted_update_does_not_start_with_a_mix_of_files(self):
+        self.install()
+        plugins = self.audio / "dsp"
+        shutil.rmtree(plugins)
+        plugins.touch()
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertFalse((self.audio / "bin/start-audio").exists())
+        plugins.unlink()
+        self.assertEqual(self.install().returncode, 0)
+        self.assertTrue((self.audio / "bin/start-audio").exists())
 
     def test_refuses_missing_module(self):
         (self.bundle / "modules/second.ko").unlink()

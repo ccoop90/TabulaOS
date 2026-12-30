@@ -7,10 +7,21 @@ a network such as "ims", and waits for that connection's address. On Android,
 ims-dataservice-daemon answers. The calls and texts themselves stay inside the
 modem and never pass through this program.
 
+For an emergency call the modem can ask for a special network. Nobody can test this
+without calling for help, so it follows Android's own programs closely.
+
+While a called phone rings, some networks leave the ringing tone to this phone. The
+modem says so, and then this program asks the sound program for the tone.
+
+Only one program can own the data path to the modem, so mobile_data.py runs in here
+too.
+
 The messages of service 770 were worked out by Richard Acayan for 81voltd. The
-other message numbers come from libqmi and ModemManager.
+other message numbers come from libqmi and ModemManager, and the ringing tone's
+from the phone's own Android files.
 """
 import asyncio
+import contextlib
 import ctypes
 import fcntl
 import functools
@@ -21,12 +32,15 @@ import socket
 import struct
 import time
 
-REQUEST, RESPONSE, INDICATION = 0, 2, 4
+from mobile_data import MobileData
+from qmi import (CONNECTION_NEWS, DPM, FOR_EMERGENCIES, IMS_SETTINGS, IMS_STATUS, INDICATION,
+                 NAME, REQUEST, RESPONSE, SWITCHED_OFF, VOICE, WDA, WDS, Client, Port, Refused,
+                 decode, encode, field, number, own_address, read_profiles)
+
 # The directory of services on the modem's message network (QRTR).
 CONTROL = 0xFFFFFFFE
 BYE, NEW_SERVER, DEL_SERVER, DEL_CLIENT, NEW_LOOKUP = 3, 4, 5, 6, 10
-# Services on the modem, and the one here.
-WDS, IMS_SETTINGS, WDA, IMS_STATUS, DPM = 1, 18, 26, 33, 47
+# The service here, and its messages.
 IMS_DATA = 770
 START, STOP, CHANGED = 0x20, 0x21, 0x20
 NETWORK_ENDED, INTERNAL, UNKNOWN_ID, NOT_SUPPORTED = 13, 1, 9, 94
@@ -34,132 +48,13 @@ NETWORK_ENDED, INTERNAL, UNKNOWN_ID, NOT_SUPPORTED = 13, 1, 9, 94
 ENDPOINT = 4, 1  # the data path inside the chip (IPA), first interface
 RAW_IP, QMAP, QMAP_V5 = 2, 5, 9
 PACKET_BYTES, PACKET_COUNT = 16384, 32
-# Calls, texts and emergency calls only. This service never opens the internet.
-ALLOWED = re.compile(r"ims|volte|sos|emerg", re.IGNORECASE)
+# What the modem may ask for: calls, texts and emergency calls, but never the internet.
+ALLOWED = re.compile(r"ims|volte", re.IGNORECASE)
+EMERGENCY, EMERGENCY_NAMES = 2, re.compile(r"sos|emerg", re.IGNORECASE)  # the kind says it too
+BOTH_FAMILIES = 3
 
-
-def field(number, layout, *values):
-    data = struct.pack("<" + layout, *values)
-    return struct.pack("<BH", number, len(data)) + data
-
-
-def encode(kind, transaction, message, *fields):
-    body = b"".join(fields)
-    return struct.pack("<BHHH", kind, transaction, message, len(body)) + body
-
-
-def decode(packet):
-    kind, transaction, message, length = struct.unpack_from("<BHHH", packet)
-    if len(packet) != 7 + length:
-        raise ValueError("damaged message")
-    fields, start = {}, 7
-    while start < len(packet):
-        key, size = struct.unpack_from("<BH", packet, start)
-        start += 3 + size
-        if start > len(packet):
-            raise ValueError("damaged message")
-        fields[key] = packet[start - size:start]
-    return kind, transaction, message, fields
-
-
-def number(data, size=4):
-    if data is None or len(data) < size:
-        raise ValueError("a number is missing")
-    return int.from_bytes(data[:size], "little")
-
-
-class Refused(Exception):
-    """The modem said no."""
-
-    def __init__(self, message, fields):
-        reason = f"message {message:#x} was refused with error {number(fields[2][2:], 2)}"
-        if 0x10 in fields and message == START:
-            reason += f", call end reason {number(fields[0x10], 2)}"
-        if 0x11 in fields and message == START:
-            reason += ", details %d/%d" % struct.unpack_from("<Hh", fields[0x11])
-        super().__init__(reason)
-
-
-class Port:
-    """A socket on the modem's message network."""
-
-    def __init__(self, receive):
-        self.receive = receive
-        self.socket = socket.socket(socket.AF_QIPCRTR, socket.SOCK_DGRAM)
-        self.address = self.socket.getsockname()
-        self.loop = asyncio.get_running_loop()
-        self.loop.add_reader(self.socket, self.read)
-
-    def read(self):
-        try:
-            data, sender = self.socket.recvfrom(65536, socket.MSG_DONTWAIT)
-        except OSError:
-            return
-        self.receive(data, sender)
-
-    def send(self, data, address):
-        self.socket.sendto(data, address)
-
-    def close(self):
-        self.loop.remove_reader(self.socket)
-        self.socket.close()
-
-
-class Client:
-    """A conversation with one of the modem's services."""
-
-    def __init__(self, open_port, address, told=None):
-        self.address = address
-        self.told = told
-        self.waiting = {}
-        self.last = 0
-        self.port = open_port(self.receive)
-
-    def receive(self, data, sender):
-        if tuple(sender) != self.address:
-            return
-        try:
-            kind, transaction, message, fields = decode(data)
-        except (ValueError, struct.error):
-            return
-        if kind == INDICATION and self.told:
-            self.told(message, fields)
-        elif kind == RESPONSE:
-            answer = self.waiting.get(transaction)
-            if answer and not answer.done():
-                answer.set_result(fields)
-
-    def send(self, message, *fields):
-        self.last = self.last % 0xFFFF + 1
-        self.port.send(encode(REQUEST, self.last, message, *fields), self.address)
-        return self.last
-
-    async def ask(self, message, *fields, seconds=15):
-        transaction = self.send(message, *fields)
-        answer = self.waiting[transaction] = asyncio.get_running_loop().create_future()
-        try:
-            async with asyncio.timeout(seconds):
-                fields = await answer
-        except TimeoutError:
-            raise TimeoutError(f"no answer to message {message:#x}") from None
-        finally:
-            self.waiting.pop(transaction, None)
-        if number(fields.get(2), 2):
-            raise Refused(message, fields)
-        return fields
-
-    async def suggest(self, message, *fields):
-        """Asks for something that is allowed to be refused."""
-        try:
-            await self.ask(message, *fields)
-            return True
-        except Refused:
-            return False
-
-    def close(self):
-        self.port.close()
-        for answer in self.waiting.values():
-            answer.cancel()
+CALL_NEWS, ALL_CALLS = 0x03, 0x2E
+RINGS_THERE, TONE_FROM_PHONE = 5, 1  # a call's state, and who makes its ringing tone
 
 
 class Link:
@@ -230,9 +125,9 @@ class Call:
 
     def __init__(self, key, name, profile, path):
         self.key, self.name, self.profile, self.path = key, name, profile, path
-        self.family = key[1]
+        _, self.family, self.emergency = key
         self.requests = []
-        self.address = self.client = self.handle = self.task = None
+        self.address = self.client = self.task = None
 
     def __str__(self):
         return f"{self.name} (IPv{self.family})"
@@ -246,8 +141,39 @@ class Request:
         self.original, self.subscription = original, subscription
 
 
+class RingingTone:
+    """The sound program plays the tone for as long as it is connected."""
+
+    path = "/run/tabula-audio/call"
+
+    def __init__(self, say):
+        self.say = say
+        self.connection = None
+
+    def play(self, wanted):
+        if wanted == bool(self.connection):
+            return
+        if not wanted:
+            self.connection.close()
+            self.connection = None
+            return
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        connection.settimeout(1)
+        try:
+            connection.connect(self.path)
+            connection.send(b"ringing")
+        except OSError as error:
+            self.say(f"could not ask for the ringing tone: {error}")
+            connection.close()
+            return
+        self.say("the network leaves the ringing tone to this phone")
+        self.connection = connection
+
+
 class ImsData:
     """Service 770."""
+
+    PAUSE = 10
 
     def __init__(self, open_port, link, say):
         self.open_port, self.link, self.say = open_port, link, say
@@ -256,12 +182,16 @@ class ImsData:
         self.requests = {}
         self.path = None
         self.held = []
-        self.watcher = None
+        self.choosing = asyncio.Lock()
+        self.tone = RingingTone(say)
+        self.watches, self.watchers = {}, {}
         self.indications = 0
         self.port = open_port(self.receive)
         self.control(NEW_SERVER, IMS_DATA, 1)  # The kernel knows the address.
-        for service in WDS, WDA, DPM, IMS_SETTINGS, IMS_STATUS:
+        for service in WDS, WDA, DPM, IMS_SETTINGS:
             self.control(NEW_LOOKUP, service)
+        self.follow(VOICE, self.watch_calls)
+        self.follow(IMS_STATUS, self.watch_registration)
 
     def control(self, *values):
         self.port.send(struct.pack("<5I", *values, *[0] * (5 - len(values))),
@@ -286,19 +216,41 @@ class ImsData:
             self.services[first] = node, port
             if first == WDS:
                 self.say("the modem is ready")  # start-modem.sh waits for this line.
-            elif first == IMS_STATUS:
-                self.watch_again()
+            if first in self.watches:
+                self.unfollow(first)
+                self.watchers[first] = asyncio.create_task(self.keep_watching(self.watches[first]))
         elif event == DEL_SERVER and self.services.get(first) == (node, port):
             del self.services[first]
+            self.unfollow(first)
             if first in (WDS, WDA, DPM):
                 self.forget()
         elif event == BYE and first != self.port.address[0]:
+            for service in self.services:
+                self.unfollow(service)
             self.services.clear()
             self.forget()
         elif event == DEL_CLIENT:
             for request in list(self.requests.values()):
                 if request.sender == (first, second):
                     self.release(request, tell=False)
+
+    def follow(self, service, watch):
+        """Runs watch for as long as the modem offers this service."""
+        self.watches[service] = watch
+        self.control(NEW_LOOKUP, service)
+
+    async def keep_watching(self, watch):
+        """The modem can be too busy to answer in time. Then this starts over."""
+        while True:
+            try:
+                return await watch()
+            except OSError as error:
+                self.say(f"starts over in {self.PAUSE} seconds: {error}")
+            await asyncio.sleep(self.PAUSE)
+
+    def unfollow(self, service):
+        if service in self.watchers:
+            self.watchers.pop(service).cancel()
 
     async def client(self, service, told=None):
         for _ in range(100):
@@ -356,15 +308,17 @@ class ImsData:
         family = {0: 4, 1: 6}.get(family)
         self.say(f"the modem asks for {name} (IPv{family}, profile {profile}, kind {kind}/{choice}, "
                  f"SIM {subscription})")
-        if not ALLOWED.search(name) or not family:
+        emergency = kind == EMERGENCY or bool(EMERGENCY_NAMES.search(name))
+        if not (emergency or ALLOWED.search(name)) or not family:
             self.say("refused: only connections for calls and texts are opened here")
             return reply(NOT_SUPPORTED)
+        name = name or "sos"
         identity = next(free for free in range(1, 256) if free not in self.requests)
-        key = name.lower(), family
+        key = name.lower(), family, emergency
         call = self.calls.get(key)
         if not call:
             used = {other.path for other in self.calls.values()}
-            path = next(free for free in range(1, 17) if free not in used)
+            path = next(free for free in range(1, MobileData.PATH) if free not in used)
             call = self.calls[key] = Call(key, name, profile, path)
         request = self.requests[identity] = Request(identity, sender, original, subscription, call)
         call.requests.append(request)
@@ -409,22 +363,18 @@ class ImsData:
 
     async def connect(self, call):
         try:
-            if not self.path:
-                self.path = asyncio.create_task(self.open_path())
-            # One request can end while another still waits for the path.
-            await asyncio.shield(self.path)
+            await self.prepare_path()
             call.client = client = await self.client(WDS, functools.partial(self.call_news, call))
-            await client.suggest(0xAF, field(1, "I", 1))  # the first SIM
-            await client.suggest(0x4D, field(1, "B", call.family))
-            await client.ask(0xA2, field(0x10, "II", *ENDPOINT), field(0x11, "B", call.path),
-                             field(0x13, "I", 1))
-            wanted = [field(0x14, f"{len(call.name)}s", call.name.encode()),
-                      field(0x19, "B", call.family), field(0x30, "B", 1), field(0x35, "B", 1)]
+            await self.bind(client, call.path, call.family)
+            wanted = [field(NAME, f"{len(call.name)}s", call.name.encode())]
+            if call.emergency:
+                # The modem asks for IPv4 and IPv6 at once, and both need the same profile.
+                async with self.choosing:
+                    call.profile = await self.emergency_profile(client, *wanted) or call.profile
             if 0 < call.profile < 256:
                 wanted.append(field(0x31, "B", call.profile))
-            started = await client.ask(START, *wanted, seconds=60)
-            call.handle = number(started.get(1))
-            call.address = await self.read_address(client, call.family)
+            await client.connect(call.family, *wanted)
+            call.address, _ = await own_address(client, call.family, 0x8100)
         except Exception as error:
             self.say(f"could not open {call}: {error or type(error).__name__}")
             self.end(call)
@@ -432,6 +382,37 @@ class ImsData:
         self.say(f"opened {call}")
         for request in call.requests:
             self.tell(request, call.address)
+
+    async def emergency_profile(self, client, name):
+        """The modem tells the carrier about an emergency if the connection's profile says so.
+
+        Like Android, this takes such a profile, or else makes one.
+        """
+        try:
+            for profile, settings in (await read_profiles(client)).items():
+                if any(settings.get(FOR_EMERGENCIES, b"")) and not any(settings.get(SWITCHED_OFF, b"")):
+                    self.say(f"profile {profile} is for emergencies")
+                    return profile
+            made = await client.ask(0x27, field(1, "B", 0), name, field(0x11, "B", BOTH_FAMILIES),
+                                    field(FOR_EMERGENCIES, "B", 1))
+            self.say(f"made profile {made[1][1]} for emergencies")
+            return made[1][1]
+        except (Refused, OSError, ValueError, LookupError) as error:
+            self.say(f"there is no profile for emergencies: {error or type(error).__name__}")
+
+    async def prepare_path(self):
+        if not self.path:
+            self.path = asyncio.create_task(self.open_path())
+        # One connection can end while another still waits for the path.
+        await asyncio.shield(self.path)
+
+    @staticmethod
+    async def bind(client, path, family):
+        """Ties a client to its number on the data path. It then opens one connection there."""
+        await client.suggest(0xAF, field(1, "I", 1))  # the first SIM
+        await client.suggest(0x4D, field(1, "B", family))
+        await client.ask(0xA2, field(0x10, "II", *ENDPOINT), field(0x11, "B", path),
+                         field(0x13, "I", 1))
 
     async def open_path(self):
         try:
@@ -462,18 +443,8 @@ class ImsData:
         # matter: the phone's end of the path groups the packets, by the limits set here.
         self.link.prepare(PACKET_BYTES, min(count, PACKET_COUNT))
 
-    async def read_address(self, client, family):
-        for _ in range(10):
-            found = await client.ask(0x2D, field(0x10, "I", 0x8100))
-            if family == 4 and any(found.get(0x1E, b"")):
-                return socket.inet_ntop(socket.AF_INET, found[0x1E][3::-1])
-            if family == 6 and any(found.get(0x25, b"")[:16]):
-                return socket.inet_ntop(socket.AF_INET6, found[0x25][:16])
-            await asyncio.sleep(1)
-        raise OSError("the carrier gave no address")
-
     def call_news(self, call, message, fields):
-        if message == 0x22 and call.address and fields.get(1):
+        if message == CONNECTION_NEWS and call.address and fields.get(1):
             state, changed = fields[1][0], any(fields[1][1:2])
             if state == 1 or changed:
                 self.say(f"the carrier {'changed' if changed else 'ended'} {call}")
@@ -487,11 +458,6 @@ class ImsData:
         if call.task and call.task is not asyncio.current_task():
             call.task.cancel()
         if call.client:
-            if call.handle is not None:
-                try:
-                    call.client.send(STOP, field(1, "I", call.handle))
-                except OSError:
-                    pass  # The modem is gone, and the call with it.
             call.client.close()
 
     def let_go(self):
@@ -499,14 +465,33 @@ class ImsData:
             client.close()
         self.held = []
 
-    # Whether calls and texts work. This is only reported.
+    # News from the modem
 
-    def watch_again(self):
-        if self.watcher:
-            self.watcher.cancel()
-        self.watcher = asyncio.create_task(self.watch())
+    async def watch_calls(self):
+        try:
+            with contextlib.closing(await self.client(VOICE, self.voice_news)) as client:
+                await client.ask(CALL_NEWS, field(0x13, "B", 1))
+                await asyncio.Event().wait()  # Keep listening.
+        except (Refused, ValueError) as error:
+            self.say(f"could not follow the calls, so ringing tones may be missing: {error}")
+        finally:
+            self.tone.play(False)
 
-    async def watch(self):
+    def voice_news(self, message, fields):
+        if message == ALL_CALLS:
+            self.tone.play(self.needs_tone(fields))
+
+    @staticmethod
+    def needs_tone(fields):
+        # Each field starts with the number of its entries. An entry of the first is a
+        # call's number, its state and five other facts; one of the second is a call's
+        # number and who makes the tone.
+        calls, tones = (fields.get(key, b"")[1:] for key in (1, 0x12))
+        return any((call, TONE_FROM_PHONE) in zip(tones[::2], tones[1::2])
+                   for call, state in zip(calls[::7], calls[1::7]) if state == RINGS_THERE)
+
+    async def watch_registration(self):
+        """Whether calls and texts work. This is only reported."""
         clients = []
         try:
             settings = await self.client(IMS_SETTINGS)
@@ -526,7 +511,7 @@ class ImsData:
             self.registration(registered.get(0x12), registered.get(0x11))
             self.available(await status.ask(0x21))
             await asyncio.Event().wait()  # Keep listening.
-        except (Refused, OSError, ValueError) as error:
+        except (Refused, ValueError) as error:
             self.say(f"could not read the calling status: {error}")
         finally:
             for client in clients:
@@ -561,8 +546,8 @@ class ImsData:
         self.say(f"texts over LTE: {states[min(texts, 2)]}; calls over LTE: {states[min(calls, 2)]}")
 
     def close(self):
-        if self.watcher:
-            self.watcher.cancel()
+        for watcher in self.watchers.values():
+            watcher.cancel()
         for request in list(self.requests.values()):
             self.release(request)
         if self.path:
@@ -580,9 +565,11 @@ async def main():
     for name in signal.SIGTERM, signal.SIGINT:
         asyncio.get_running_loop().add_signal_handler(name, finished.set)
     service = ImsData(Port, Link(), say)
+    data = MobileData(service, lambda text: say(f"mobile data: {text}"))
     say("ready for the modem")
     await finished.wait()
-    service.close()
+    service.close()  # first, because start-modem waits only a few seconds
+    await data.close()
 
 
 if __name__ == "__main__":
