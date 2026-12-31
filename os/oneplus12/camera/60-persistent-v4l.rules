@@ -1,0 +1,13 @@
+# This file takes the place of udev's own file of the same name and so switches it off:
+# a rules file in /etc stands for every file of its name in /usr/lib.
+#
+# udev's file makes udev run a helper (v4l_id) on every video device the moment it
+# appears, and the helper opens the device to ask what it can do. The driver of the
+# phone's cameras does not bear that. It puts the device of its image processor into /dev
+# a few milliseconds before it is ready behind it, and an opening in that gap stops the
+# kernel (cam_icp_subdev_open), which restarts the phone. On Android nothing opens the
+# camera devices but the camera service.
+#
+# What goes with it: the links under /dev/v4l and the ID_V4L_* notes on video devices,
+# which nothing on Tabula uses. camera-steps.sh loads no camera driver while a rules file
+# that udev reads still runs the helper.

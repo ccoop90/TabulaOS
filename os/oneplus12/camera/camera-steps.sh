@@ -115,6 +115,28 @@ control_files() {
     done
 }
 
+# udev runs a helper on every new video device (v4l_id, from its rules file 60-persistent-v4l.rules), and
+# the helper opens the device to ask what it can do. The camera driver does not bear that while it loads:
+# it puts the device of its image processor into /dev a few milliseconds before it is ready behind it, and
+# an opening in that gap stops the kernel (cam_icp_subdev_open), which restarts the phone. So Tabula's file
+# of the same name, which is installed with this, switches udev's own off, and no driver is loaded while
+# a rules file that udev reads still runs the helper. This names such files. udev reads these folders in
+# this order, and a file stands for every file of its name in a later folder.
+helper_rules() {
+    seen=
+    for folder in etc run usr/local/lib usr/lib lib; do
+        for file in $S/$folder/udev/rules.d/*.rules; do
+            # Only a file is taken to stand for its name, or a link to one or to the null device, which is
+            # the usual way to switch a name off.
+            [ -f "$file" ] || [ -c "$file" ] || continue
+            name=${file##*/}
+            case " $seen " in *" $name "*) continue ;; esac
+            seen="$seen $name"
+            if grep -v -E '^[[:space:]]*#' "$file" | grep -q v4l_id; then echo "$file"; fi
+        done
+    done
+}
+
 # Makes the corner's own versions of files of Android in $T/instead, from the attached partitions. The
 # launcher lays each over the file of the same path, in the corner only ("run --instead FOLDER"). Slot B
 # itself is never written.
@@ -231,6 +253,13 @@ drivers)
     else
         loaded_before=0
         [ -f $M/vendor_dlkm/lib/modules/camera.ko ] || { say "Android's partitions are not attached"; exit 1; }
+        helper=$(helper_rules)
+        if [ -n "$helper" ]; then
+            say "udev would open the camera devices while their driver loads, which can restart the phone:" \
+                "v4l_id in" $helper
+            say "nothing is loaded (Tabula's 60-persistent-v4l.rules in /etc/udev/rules.d switches that off)"
+            exit 1
+        fi
         # A driver that fails can restart the phone. A note stays on disk while the drivers load and a little
         # longer. If it is still there at the next try, the phone has restarted meanwhile: that try is left
         # out, and the one after it loads them again.

@@ -33,7 +33,7 @@ slot, and that is where TabulaOS is. It can destroy TabulaOS and your files in i
 | Speaker, music, volume keys | Work |
 | Calls with sound, and texts | Work over LTE. Tried with one carrier |
 | Mobile data, the ringing tone, alarms, lighting a dark screen for a call or an alarm, switching off | Written, not tried on the phone yet |
-| Cameras | The front camera and the main back camera gave photos and videos in a trial by hand, with Android's driver and camera service in a sealed corner of Tabula. The parts that give them to Vision are written, not tried on the phone yet. See [the cameras](docs/oneplus-12-linux-bringup.md#the-cameras) |
+| Cameras | The front camera and the main back camera gave photos and videos in a trial by hand, with Android's driver and camera service in a sealed corner of Tabula. The service that gives them to Vision runs on the phone, and both cameras have come on through it. Vision's own camera page is not confirmed there yet. See [the cameras](docs/oneplus-12-linux-bringup.md#the-cameras) |
 | Headphones, Bluetooth, NFC, positioning | Not tried yet |
 | Standby, screen lock, encryption of the storage | Missing |
 

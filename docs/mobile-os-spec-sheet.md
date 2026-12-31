@@ -183,7 +183,8 @@ and removed with their picture.
 otherwise any camera that GStreamer finds through libcamera or V4L2. It stops when
 another page or app takes the screen, and completes a recording first. This passed with
 pretended cameras and sound only. **On the OnePlus 12 two cameras gave photos and videos
-in a trial by hand; the service that gives them to Vision has not run on the phone yet**
+in a trial by hand, and both have come on through the service that gives them to Vision;
+Vision's own camera page is not confirmed on the phone yet**
 (see [the cameras](oneplus-12-linux-bringup.md#the-cameras)). There is no flash, focus,
 zoom or exposure control.
 
@@ -214,7 +215,7 @@ zoom or exposure control.
 | Start | After three starts that did not reach Home, the phone goes to its bootloader instead of trying again. With a boot image from 2026-12-29 or later, which has not run on the phone yet, it does so also after three crashes soon after Home, and it checks its file system at every start |
 | Drivers | The phone's own kernel modules, firmware and calibration files, which are not in this repository |
 | Protection of the phone | The partitions with its identity are read-only while the modem runs. The loudspeakers do not play without the amplifiers' feedback. Sound or the modem is left out of the next start if it crashed the phone |
-| Cameras | Android's own driver and camera service, read from slot B. The service runs in a sealed corner: its own file tree and processes, no network, no modem, only the camera devices, few privileges, and none of the files that the phone maker's drivers put into `/proc`. Not tried on the phone in this form yet |
+| Cameras | Android's own driver and camera service, read from slot B. The service runs in a sealed corner: its own file tree and processes, no network, no modem, only the camera devices, few privileges, and none of the files that the phone maker's drivers put into `/proc`. Ran on the phone in this form with both cameras |
 | Missing | A driver for the graphics chip, open drivers for the cameras, standby, a screen lock, encryption of the storage, and an updater |
 
 See [OnePlus 12 Linux bring-up](oneplus-12-linux-bringup.md) for detailed

@@ -458,6 +458,120 @@ class StepsTests(Phone):
         self.assertEqual(self.step("drivers").returncode, 0)
         self.assertIn("camera", self.loaded())
 
+    # udev's own rules file for video devices, as Ubuntu has it, and Tabula's file of the same name.
+    UDEVS_RULES = ('ACTION=="remove", GOTO="persistent_v4l_end"\nSUBSYSTEM!="video4linux", '
+                   'GOTO="persistent_v4l_end"\n\nIMPORT{program}="v4l_id $devnode"\n\nLABEL="persistent_v4l_end"\n')
+    TABULAS_RULES = STEPS.with_name("60-persistent-v4l.rules")
+
+    def refused_for(self, *files):
+        """That the step loads nothing and says why, naming these rules files."""
+        result = self.drivers()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        first, second = result.stdout.splitlines()
+        self.assertEqual(first, "camera: udev would open the camera devices while their driver loads, which can "
+                                "restart the phone: v4l_id in " + " ".join(str(self.phone / file) for file in files))
+        self.assertIn("nothing is loaded", second)
+        self.assertEqual(self.loaded(), ["cam_needs"])
+        self.assertFalse(any(" drivers " in call or " firmware " in call for call in self.calls()))
+        self.assertFalse(self.note.exists())
+
+    def test_no_driver_loads_while_udev_would_open_the_new_devices(self):
+        # The helper that udev runs on every new video device opens it, and the camera driver's device of
+        # its image processor is there before it can be opened: the kernel stopped and the phone restarted.
+        self.put("phone/usr/lib/udev/rules.d/60-persistent-v4l.rules", self.UDEVS_RULES)
+        self.put("phone/usr/lib/udev/rules.d/50-udev-default.rules", 'SUBSYSTEM=="video4linux", GROUP="video"\n')
+        self.refused_for("usr/lib/udev/rules.d/60-persistent-v4l.rules")
+        # A try that was refused has not used up the one that is left out after a restart during the load.
+        self.note.parent.mkdir(parents=True)
+        self.note.write_text("")
+        self.assertEqual(self.step("drivers").returncode, 1)
+        self.assertTrue(self.note.exists())
+        self.note.unlink()
+        # With Tabula's file in /etc, udev's own is switched off, and the drivers load.
+        self.put("phone/etc/udev/rules.d/60-persistent-v4l.rules", self.TABULAS_RULES.read_text())
+        result = self.step("drivers")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.calls()[-5:], LOADING)
+
+    def test_tabulas_rules_file_runs_nothing(self):
+        lines = [line for line in self.TABULAS_RULES.read_text().splitlines() if line.strip()]
+        self.assertTrue(lines)
+        self.assertTrue(all(line.startswith("#") for line in lines), "a rule in it would not switch udev's file off")
+        # The name is the one of udev's own file, where this computer has it.
+        udevs = Path("/usr/lib/udev/rules.d") / self.TABULAS_RULES.name
+        if udevs.exists():
+            self.assertIn("v4l_id", udevs.read_text())
+
+    def test_a_file_stands_for_those_of_its_name_in_udevs_later_folders_only(self):
+        self.put("phone/usr/lib/udev/rules.d/60-persistent-v4l.rules", self.UDEVS_RULES)
+        # An empty file in the folder for the time until the next restart switches it off as well, and so does a
+        # link to the null device, which is the usual way.
+        for switch in ("file", "link"):
+            with self.subTest(switch):
+                masking = self.phone / "run/udev/rules.d/60-persistent-v4l.rules"
+                masking.parent.mkdir(parents=True, exist_ok=True)
+                masking.unlink(missing_ok=True)
+                if switch == "file":
+                    masking.write_text("")
+                else:
+                    masking.symlink_to("/dev/null")
+                self.assertEqual(self.step("check").returncode, 0)
+                self.assertEqual(self.helper_rules(), "")
+        # Further up, udev's own file is back: /etc comes first.
+        self.put("phone/etc/udev/rules.d/60-persistent-v4l.rules", self.UDEVS_RULES)
+        self.assertEqual(self.helper_rules().split(), [f"{self.phone}/etc/udev/rules.d/60-persistent-v4l.rules"])
+
+    def helper_rules(self):
+        """What the step's own look at udev's rules names, without a step around it."""
+        script = STEPS.read_text()
+        function = script[script.index("helper_rules() {"):]
+        function = function[:function.index("\n}\n") + 3]
+        return subprocess.run(["sh", "-c", f'S="$PHONE"\n{function}helper_rules'], env=self.environment, text=True,
+                              stdout=subprocess.PIPE, check=True).stdout.strip()
+
+    def test_the_helper_under_another_name_and_what_only_looks_like_it(self):
+        # A rule of another file that runs it counts, in whichever of udev's folders.
+        for folder in ("etc", "run", "usr/local/lib", "usr/lib"):
+            with self.subTest(folder):
+                rules = self.put(f"phone/{folder}/udev/rules.d/61-more.rules",
+                                 'SUBSYSTEM=="video4linux", IMPORT{program}="/usr/lib/udev/v4l_id $devnode"\n')
+                self.assertEqual(self.helper_rules(), str(rules))
+                rules.unlink()
+        # A line that is switched off does not, nor a file that udev does not read.
+        self.put("phone/etc/udev/rules.d/61-more.rules", '# IMPORT{program}="v4l_id $devnode"\n  #v4l_id\n')
+        self.put("phone/etc/udev/rules.d/62-more.rules.dpkg-old", 'IMPORT{program}="v4l_id $devnode"\n')
+        self.put("phone/etc/udev/v4l_id.rules", 'IMPORT{program}="v4l_id $devnode"\n')
+        self.assertEqual(self.helper_rules(), "")
+        # A rule counts whatever stands before the helper's name in its line.
+        rules = self.put("phone/etc/udev/rules.d/64-more.rules", 'ENV{NOTE}=="a#b", IMPORT{program}="v4l_id $devnode"\n')
+        self.assertEqual(self.helper_rules(), str(rules))
+        rules.unlink()
+        # A folder of the name, or a link that leads nowhere, is not taken to switch anything off (udev 255
+        # lets them, but nothing says that it has to): the file below still counts.
+        self.put("phone/usr/lib/udev/rules.d/65-more.rules", 'IMPORT{program}="v4l_id $devnode"\n')
+        for kind in ("folder", "link"):
+            with self.subTest(kind):
+                above = self.phone / "etc/udev/rules.d/65-more.rules"
+                if kind == "folder":
+                    above.mkdir()
+                else:
+                    above.rmdir()
+                    above.symlink_to("nowhere")
+                self.assertEqual(self.helper_rules(), f"{self.phone}/usr/lib/udev/rules.d/65-more.rules")
+        (self.phone / "etc/udev/rules.d/65-more.rules").unlink()
+        (self.phone / "usr/lib/udev/rules.d/65-more.rules").unlink()
+        # Two files that run it are both named.
+        self.put("phone/etc/udev/rules.d/63-more.rules", 'RUN+="v4l_id $devnode"\n')
+        self.put("phone/usr/lib/udev/rules.d/60-persistent-v4l.rules", self.UDEVS_RULES)
+        self.refused_for("etc/udev/rules.d/63-more.rules", "usr/lib/udev/rules.d/60-persistent-v4l.rules")
+
+    def test_drivers_that_are_loaded_are_used_whatever_udev_would_do(self):
+        # The opening that matters comes while the driver loads: afterwards its devices can be opened.
+        self.assertEqual(self.drivers().returncode, 0)
+        self.put("phone/usr/lib/udev/rules.d/60-persistent-v4l.rules", self.UDEVS_RULES)
+        result = self.step("drivers")
+        self.assertEqual((result.returncode, result.stdout), (0, "camera: the drivers were loaded before\n"))
+
     def started(self, *words):
         """A step that runs in a group of its own, so that all it leaves behind can be asked to end, or ended."""
         step = subprocess.Popen(["sh", STEPS, *words], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,

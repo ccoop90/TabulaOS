@@ -11,6 +11,8 @@ ARM64 = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00\xb7\x00" + bytes(44)
 X86 = ARM64.replace(b"\xb7\x00", b"\x3e\x00")
 PROGRAMS = ("bin/tabula-android", "own/bin/tabula-camera", "own/bin/seal", "own/lib/libtabula-android.so")
 RULE = "etc/udev/rules.d/86-tabula-camera.rules"
+# Stands for udev's own file of this name, whose helper opens every new video device.
+HELPER_OFF = "etc/udev/rules.d/60-persistent-v4l.rules"
 # Where each file of this repository goes under the camera's own folder, and with which rights.
 OURS = {
     "bin/camera-service": ("camera-service.py", 0o755),
@@ -67,9 +69,39 @@ class CameraInstallTests(unittest.TestCase):
         self.assertEqual([line for line in rule.read_text().splitlines() if not line.startswith("#")],
                          ['SUBSYSTEM=="video4linux", OWNER="root", GROUP="root", MODE="0600"',
                           'SUBSYSTEM=="media", OWNER="root", GROUP="root", MODE="0600"'])
+        # And the file that switches off udev's helper, which opened a camera device while its driver loaded.
+        off = self.target / HELPER_OFF
+        self.assertEqual(off.read_bytes(), (CAMERA / "60-persistent-v4l.rules").read_bytes())
+        self.assertEqual(off.stat().st_mode & 0o777, 0o644)
+        self.assertEqual([line for line in off.read_text().splitlines() if line and not line.startswith("#")], [])
         everything = [str(path.relative_to(self.target)) for path in self.target.rglob("*") if path.is_file()]
         self.assertEqual(sorted(everything),
-                         sorted([RULE, *(f"usr/local/lib/tabula-camera/{name}" for name in installed)]))
+                         sorted([RULE, HELPER_OFF, *(f"usr/local/lib/tabula-camera/{name}" for name in installed)]))
+
+    def test_the_helper_is_off_before_the_camera_service_is_there(self):
+        # The service's file makes the phone start it, and it loads the drivers when Vision asks: the file that
+        # keeps udev's helper from their devices is in place by then.
+        installer = INSTALLER.read_text()
+        self.assertLess(installer.index('"$ROOT/etc/udev/rules.d/60-persistent-v4l.rules"'),
+                        installer.index('"$CAMERA/bin/camera-service"\necho'))
+        # The step that loads the drivers looks for the helper in udev's rules, under the name that is installed.
+        steps = (CAMERA / "camera-steps.sh").read_text()
+        self.assertIn("if grep -v -E '^[[:space:]]*#' \"$file\" | grep -q v4l_id; then echo \"$file\"; fi", steps)
+        self.assertIn("for folder in etc run usr/local/lib usr/lib lib; do", steps)
+
+    def test_udev_is_told_only_on_the_running_system(self):
+        # Into a folder, as for an image or a package, nothing of this computer is touched.
+        commands = Path(self.bundle.parent, "commands")
+        commands.mkdir()
+        told = Path(self.bundle.parent, "told")
+        (commands / "udevadm").write_text(f'#!/bin/sh\necho "$*" >> "{told}"\n')
+        (commands / "udevadm").chmod(0o755)
+        result = subprocess.run(["sh", INSTALLER, self.target, self.bundle], capture_output=True, text=True,
+                                env={**os.environ, "PATH": f"{commands}:{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(told.exists())
+        self.assertIn('if [ -z "$ROOT" ] && command -v udevadm >/dev/null 2>&1; then\n    udevadm control --reload',
+                      INSTALLER.read_text())
 
     def test_the_files_are_where_the_scripts_look_for_them(self):
         self.install()

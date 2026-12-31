@@ -46,5 +46,11 @@ install -D -m 0644 "$SCRIPT_DIR/properties" "$CAMERA/own/properties"
 install -D -m 0644 "$SCRIPT_DIR/android-files.sha256" "$CAMERA/etc/android-files.sha256"
 install -D -m 0755 "$SCRIPT_DIR/camera-steps.sh" "$CAMERA/bin/camera-steps"
 install -D -m 0644 "$SCRIPT_DIR/86-tabula-camera.rules" "$ROOT/etc/udev/rules.d/86-tabula-camera.rules"
+# Stands for udev's file of the same name, which would open every camera device while its driver loads.
+install -D -m 0644 "$SCRIPT_DIR/60-persistent-v4l.rules" "$ROOT/etc/udev/rules.d/60-persistent-v4l.rules"
+# udev finds changed rules by itself, but only with the next device and a few seconds late.
+if [ -z "$ROOT" ] && command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload || echo "warning: udev was not told to read its rules again" >&2
+fi
 install -D -m 0755 "$SCRIPT_DIR/camera-service.py" "$CAMERA/bin/camera-service"
 echo "Camera files installed; the camera service starts with the phone and loads nothing until Vision asks."

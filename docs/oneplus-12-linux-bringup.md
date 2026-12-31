@@ -3801,7 +3801,7 @@ had removed its note. A phone that was restarted twice within a minute came up w
 modem. `autostart.sh` now ignores the hang-up and removes the note as soon as the phone's
 start program asks it to end.
 
-A start can also end with the modem running and the SIM left out. That happened once, on
+A start can also end with the modem running and the SIM left out. That was first seen on
 2026-12-29, when the modem was started by hand 54 minutes after the phone. The modem had
 read the card and found its two applications, but had opened no main session on it.
 ModemManager then reports the SIM as missing ("GW primary session index unknown",
@@ -3815,11 +3815,19 @@ main session after ten seconds, the modem is stopped and started once more, and 
 once. No card, a card that cannot be read, and a question without an answer are no
 reasons for that. In a good start the session is there within a second after the modem's
 services appear; in its first moment the modem can still report no card at all. On the
-phone the check has run in two good starts so far, both on 2026-12-30: a start of the modem
-by hand, and a start of the whole phone. Each time the log said "SIM: in use (ready)" five
-seconds after "starting the modem", and the phone was back on the network as before. The
-stop and the second start have run against a simulated modem only, because the fault has
-not come back.
+phone the check ran in good starts first, on 2026-12-30: a start of the modem by hand, and
+starts of the whole phone. Each time the log said "SIM: in use (ready)" five seconds after
+"starting the modem", and the phone was back on the network as before. Until then the stop
+and the second start had run against a simulated modem only.
+
+**The fault came back at a start of the phone on 2026-12-31, and the check put it right by
+itself.** Fifteen seconds after "starting the modem" the log said "SIM: there, but the modem
+has not taken it into use" and "the modem starts once more, because it left the SIM out".
+The modem was stopped ("the phone's identity partitions are unchanged") and started again
+eight seconds later, and five seconds after that the log said "SIM: in use (ready)". The
+phone registered at home on LTE, and calls and texts over LTE were available 101 seconds
+after its start. So the fault was no single event: it has been seen twice now, on
+2026-12-29 and on 2026-12-31.
 
 The logs are `/var/log/tabula-modem.log`, `tabula-ims.log`, `tabula-modem-watch.log` and
 `tabula-modem-manager.log`, which lists the states of each call without its number. To keep
@@ -3950,8 +3958,11 @@ Courier draws only the part of a long email or text that is on the screen (`piec
 ### The cameras
 
 **The front camera and the main camera on the back gave photos and videos on 2026-12-30, in a
-trial by hand. The parts that give them to the Vision app are written, and have run on a PC and
-in an emulated phone only: nothing of them is tried on the phone yet.**
+trial by hand. The parts that give them to the Vision app are on the phone since that day. The
+first opening of the camera in Vision restarted the phone, and so did the second: a helper of
+udev had opened a camera device while its driver was loading. That is repaired, and both
+cameras have since come on through the installed service, with a test program in Vision's
+place. Vision's own camera page is not confirmed on the phone yet.**
 
 No open driver knows this phone's camera sensors and its image processor. Android's driver and
 Android's camera service do, so Tabula uses both as the phone's own Android has them, read from
@@ -3980,9 +3991,9 @@ At the first request after a start of the phone, `camera-steps` does this:
    tried with (`android-files.sha256`). With another Android the cameras stay off.
 2. It runs `seal` in the corner, which tries from inside what the corner must refuse. If one
    thing is not refused, the cameras stay off.
-3. `drivers` waits until sound and the modem have finished starting, loads the four drivers and
-   waits for the stabilizer check to end (see the rules below). They stay loaded until the phone
-   restarts.
+3. `drivers` makes sure that udev would not open the new devices, waits until sound and the
+   modem have finished starting, loads the four drivers and waits for the stabilizer check to
+   end (see the rules below). They stay loaded until the phone restarts.
 
 At every request, `stream` makes sure that the cameras' devices are still root's alone and then
 runs the corner until Vision lets go of the camera, and `release` detaches the partitions again.
@@ -4072,6 +4083,7 @@ into every program of the corner, gives them out after those of Android's `build
 | `android-files.sha256` | The checksums of the 25 files of Android |
 | `camera-steps.sh` | The steps `check`, `drivers`, `stream` and `release` |
 | `86-tabula-camera.rules` | A udev rule that keeps the cameras' devices root's alone from the moment they appear |
+| `60-persistent-v4l.rules` | Holds no rule. In `/etc/udev/rules.d` it takes the place of udev's own file of that name, whose helper opens every new video device |
 | `camera-service.py` | The service for Vision. It runs the steps, hands over the pipe, and switches the camera off |
 | `build-camera.sh` | Builds the bundle on a PC with Android's NDK. Its head says what else it needs |
 | `install-camera.sh` | Installs all of it from the bundle (`TABULA_CAMERA=/path/to/bundle` for `install-native.sh`). It loads no driver and starts nothing |
@@ -4084,6 +4096,18 @@ To keep the cameras off, move `/usr/local/lib/tabula-camera/bin/camera-service` 
 
 Rules that protect the phone:
 
+- **Nothing may open a camera device while `camera.ko` loads.** The driver puts the device of
+  its image processor into `/dev` a few milliseconds before the driver behind it is ready, and
+  an opening in that gap stops the kernel: `cam_icp_subdev_open` calls through an empty
+  pointer. On Android only the camera service opens these devices. On Tabula udev did: its
+  rules file `60-persistent-v4l.rules` runs a helper, `v4l_id`, on every new video device, and
+  the helper opens the device to ask what it can do. Tabula's file of the same name in
+  `/etc/udev/rules.d` holds no rule and stands in the place of udev's, so the helper is not
+  run. What goes with it are the links under `/dev/v4l` and the `ID_V4L_*` notes on video
+  devices, which nothing on Tabula uses. `camera-steps drivers` looks first, through udev's
+  folders in udev's order, whether a rules file that udev reads still runs the helper. If one
+  does, it names the file and loads nothing, and Vision says that the camera did not start.
+  Whoever loads the drivers by hand (`tabula-android drivers`) has to look too.
 - **Never interrupt the stabilizer check, and never restart the phone while it runs.** When
   `camera.ko` loads, it compares the firmware of the tele camera's stabilizer with its own copy,
   as it does at every start of Android, and writes it again only if the two differ. On
@@ -4126,50 +4150,95 @@ The cameras, as Android's camera service lists them. Vision offers the two that 
 | `device@1.1/vendor_qti/4` | back | 90 | 4640x3488 | 13.30 mm | Focus motor, flash |
 | `device@1.1/vendor_qti/5` | back | 90 | 4096x3072 | 6.06 mm | Several sensors, focus motor, flash |
 
-What ran on the phone, on 2026-12-30, each step started by hand:
+What ran on the phone on 2026-12-30, each step started by hand:
 
 - The four drivers loaded within a second, with no fault of the kernel.
 - Thirty frames came from each of the two cameras: 16 a second from the front camera in the
   light of a room, and 30 a second from the main camera on the back.
 - A second copy of Vision's service read the pipe as its camera, and took one photo and one
   video of four seconds without sound from each camera. The owner said that the four files are
-  good.
+  good, and that Vision's Photos and Videos show them properly on the phone.
+
+**The fault of 2026-12-30.** The camera for Vision was installed that afternoon.
+`camera-service.py` and `camera-steps.sh` had passed their tests on a PC
+(`scripts/test-camera-service.py`, `test-camera-steps.py`, `test-install-camera.py`,
+`test-build-camera.py`) and in an emulated phone: QEMU with the phone's kernel and a copy of
+Android's partitions, in which a stand-in plays Android's camera service. On the phone they had
+not run, and the emulated phone has no udev. The owner's first opening of the camera page
+restarted the phone, and so did the second.
+
+- Both times the kernel had gone down: the boot log had no line of a session that ended, and
+  the power chip's lines in the kernel's log said "WARM_RESET", where an ordinary restart says
+  "HARD_RESET". The phone restarts about seven seconds after its kernel stops, so the time of
+  such a restart says little about the moment of the fault.
+- The same sequence was then run under supervision, with the kernel told to write a fault down
+  and go on (`panic_on_oops` at 0) and a program that copied the kernel's log to a PC line by
+  line. Its first run named the fault: "Unable to handle kernel paging request at virtual
+  address fffffffffffffffc", "Internal error: Oops", `Comm: v4l_id`, `pc :
+  cam_icp_subdev_open+0x120/0x1dc [camera]`, 81 ms after the camera driver's first line. So
+  the kernel stopped while the driver loaded, before any camera was opened.
+- In the driver's source (`drivers/cam_icp/cam_icp_subdev.c`), `cam_icp_component_bind` makes
+  the device with `cam_subdev_probe()`, and only afterwards does `cam_node_init()` fill in what
+  the device's open function calls through.
+- In the trial by hand the same helper had opened the same device a moment later, when it was
+  ready. That was luck, and the line "FW download failed" in that day's log was its trace.
+- With udev's rules file switched off, the back camera came on twice through the installed
+  service that evening: the first frame 11.2 seconds after the request when the drivers had to
+  be loaded first, and 5.7 seconds with the drivers loaded.
+
+What follows from it is the first of the rules above, and a rule for the work itself: a change
+to the camera's steps or to the corner gets a supervised run on the phone before it is left for
+use there.
+
+What ran on the phone on 2026-12-31, with the repair installed and after a restart: 141 seconds
+after the phone's start a test program asked the camera service, which the session had
+started, for the back camera, as Vision's service does.
+
+- `check` found the 25 files of Android to be the tried ones, and the seal held in the corner
+  as it is now. (In the trial the corner still shared the phone's network, had one privilege
+  more, the one to open a file by its number, saw all of `/proc`, could read the kernel's log,
+  and could have asked for a queue of requests. `seal` tries all five. The launcher also made
+  the folders of the corner's `/data` from outside then, where a link that a program of the
+  corner had left would have led it into Tabula's files. It makes them from inside now.)
+- The four drivers loaded with no fault of the kernel and no line of udev's helper, where the
+  run that named the fault had 23 of those. The stabilizer check ended with both versions the
+  same. No device was found open to other programs, so the udev rule works, and the
+  stabilizers' control files in `/proc` were root's alone afterwards.
+- Thirty frames of 1280x720 came through the pipe, the first one 11.3 seconds after the
+  request. Nothing was kept of them. When the program left, the service switched the camera off
+  and the corner ended by itself. The note on disk was gone within a minute after the load.
+- An hour later the same program asked for the front camera, with the drivers still loaded:
+  thirty frames again, the first one 5.5 seconds after the request, and no fault of the kernel.
 
 What has not run on the phone:
 
-- `camera-service.py` and `camera-steps.sh`, and so the camera inside the Vision app. They
-  passed their tests on a PC (`scripts/test-camera-service.py`, `test-camera-steps.py`,
-  `test-install-camera.py`, `test-build-camera.py`) and in an emulated phone: QEMU with the
-  phone's kernel and a copy of Android's partitions, in which a stand-in plays Android's camera
-  service. How long a camera takes to open is not measured.
-- The corner as it is now. In the trial it still shared the phone's network, had one privilege
-  more, the one to open a file by its number, saw all of `/proc`, could read the kernel's log,
-  and could have asked for a queue of requests. `seal` now tries all five. The launcher also made
-  the folders of the corner's `/data` from outside, where a link that a program of the corner had
-  left would have led it into Tabula's files. It makes them from inside now.
-- The step that makes the driver's control files root's alone. In the emulated phone a stand-in
-  driver made the same files: the phone's user could write them before the step and not after
-  it, and a corner that was running when the driver loaded never saw them.
-- What a review of this code led to on 2026-12-30: the note that goes at an ordinary restart,
-  the wait for sound and the modem, the word about the stabilizer check, and the devices that
-  are closed to others again before every use. These passed their tests on a PC with stand-ins.
-  The udev rule has run nowhere: the emulated phone has no udev. After the drivers have loaded,
-  the service's log says how many devices `camera-steps` found open to others and closed: none,
-  if the rule works.
+- Vision's own camera page: the picture on the screen, a photo and a video from there. In the
+  runs above a test program stood in Vision's place.
+- A request in the first two minutes after a start, when `drivers` waits for sound and the
+  modem. The word about a stabilizer check that has not ended. The note at an ordinary restart
+  while the drivers load. The camera going off when a call begins. These passed their tests on
+  a PC with stand-ins.
 - The four other cameras, a photo in the sensor's full size (a photo is a frame of the stream),
-  sound in a video, and a camera during a call.
+  sound in a video, and what a camera that is on does to a call.
 
 Not there: focus by touch, zoom, the flash and a choice of exposure.
 
 Lines that look like faults and are none:
 
-- When the drivers load: `Invalid ioctl cmd`, `Wrong ioctl`, and "FW download failed" of the
-  image processor. udev looks at the new devices.
+- When the drivers load: values that the drivers look for in the device tree and do without
+  (`get ... failed rc:-22, default 0`).
 - At each start of the camera service: `No free index available`, and `vendor_id: 0x38 expected
   vendor_id 0x34` of a sensor that is found all the same. The service also prints most of what
   it says as errors (`E CamX : [ERROR]`) when all is well.
-- At the end of the corner: `Cannot Send, Core 5 is Inactive` and "release invoked associated
-  userspace process has died".
+- When the front camera stops: `Failed in Driver cmd: 1` of its sensor.
+- At the end of the corner: `Cannot Send, Core 5 is Inactive`, `Failed to send SSR update to
+  core 5`, and "release invoked associated userspace process has died".
+
+Lines that are a warning:
+
+- When the drivers load: `Invalid ioctl cmd`, `Wrong ioctl`, `Invalid command`, or "FW download
+  failed" of the image processor. A program is opening the new devices, as udev's helper did.
+  With Tabula's rules file in place there are none.
 
 ## Device safety
 
