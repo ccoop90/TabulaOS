@@ -1,6 +1,6 @@
-//! Two fingers on the map. Under X11, the shell's window only gets a mouse that follows the first
-//! finger. While the map is on screen, this listens to the touchscreen itself. It takes nothing
-//! away from the window or from other programs, and it hears nothing once the map is left.
+//! Two fingers on a map or a graph. Under X11, the shell's window only gets a mouse that follows the first
+//! finger. While one of them is on screen, this listens to the touchscreen itself. It takes nothing
+//! away from the window or from other programs, and it hears nothing once it is left.
 
 use makepad_widgets::SignalToUI;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr};
@@ -141,7 +141,7 @@ impl Listener {
     pub fn start() -> Option<Self> {
         let listener = Self { fingers: Arc::default(), ended: Arc::default() };
         let (fingers, ended) = (listener.fingers.clone(), listener.ended.clone());
-        let begun = std::thread::Builder::new().name("compass-fingers".to_string()).spawn(move || listen(&fingers, &ended));
+        let begun = std::thread::Builder::new().name("two-fingers".to_string()).spawn(move || listen(&fingers, &ended));
         begun.is_ok().then_some(listener)
     }
 

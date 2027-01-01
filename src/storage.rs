@@ -4,17 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The folder for the events of Old Calendar.
-const EVENTS: &str = "calendar";
-
 static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredFile {
-    pub name: String,
-    pub path: PathBuf,
-    pub size: u64,
-}
 
 #[derive(Clone, Debug)]
 pub struct DataStore {
@@ -80,37 +70,6 @@ impl DataStore {
             Err(error) => Err(error),
         }
     }
-
-    /// Saves an event of Old Calendar, in iCalendar format.
-    pub fn save_event(&self, contents: &str) -> io::Result<PathBuf> {
-        let directory = self.root.join(EVENTS);
-        fs::create_dir_all(&directory)?;
-        let path = directory.join(format!("{}.ics", unique_id()));
-        fs::write(&path, contents)?;
-        Ok(path)
-    }
-
-    pub fn list_events(&self) -> io::Result<Vec<StoredFile>> {
-        let mut files = Vec::new();
-        let entries = match fs::read_dir(self.root.join(EVENTS)) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(files),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let metadata = entry.metadata()?;
-            if metadata.is_file() {
-                files.push(StoredFile {
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    path: entry.path(),
-                    size: metadata.len(),
-                });
-            }
-        }
-        files.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(files)
-    }
 }
 
 fn unique_id() -> String {
@@ -169,38 +128,21 @@ mod tests {
     }
 
     #[test]
-    fn saves_and_lists_calendar_events() {
+    fn persists_shell_state() {
         let temp = TestDirectory::new();
         let store = DataStore::new(temp.0.join("data")).unwrap();
-        assert_eq!(store.list_events().unwrap(), []);
-        let path = store.save_event("BEGIN:VCALENDAR").unwrap();
-
-        assert!(path.starts_with(store.root().join("calendar")));
-        assert_eq!(path.extension().unwrap(), "ics");
-        let files = store.list_events().unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(
-            fs::read_to_string(&files[0].path).unwrap(),
-            "BEGIN:VCALENDAR"
-        );
-    }
-
-    #[test]
-    fn persists_shell_state_separately_from_calendar_records() {
-        let temp = TestDirectory::new();
-        let store = DataStore::new(temp.0.join("data")).unwrap();
-        store.save_state("clock-alarm", "07:30").unwrap();
+        store.save_state("weather-zip", "97216").unwrap();
 
         assert_eq!(
-            store.read_state("clock-alarm").unwrap().as_deref(),
-            Some("07:30")
+            store.read_state("weather-zip").unwrap().as_deref(),
+            Some("97216")
         );
-        store.save_state("clock-alarm", "off").unwrap();
+        store.save_state("weather-zip", "90210").unwrap();
         assert_eq!(
-            store.read_state("clock-alarm").unwrap().as_deref(),
-            Some("off")
+            store.read_state("weather-zip").unwrap().as_deref(),
+            Some("90210")
         );
-        assert_eq!(store.read_state("../clock-alarm").unwrap(), None);
+        assert_eq!(store.read_state("../weather-zip").unwrap(), None);
     }
 
     #[test]

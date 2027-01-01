@@ -42,21 +42,19 @@ and platform-native system permission dialogs.
   default and can be enabled in Tabula Settings; that preference is saved.
 - The OnePlus session shows a one-time safety notice and a Settings link; it
   does not provision credentials, locale or time zone.
-- Home's existing calendar and weather widgets use Tabula's local `.ics` files
-  and US ZIP/National Weather Service data, respectively. Their buttons now
-  open GNOME Calendar and GNOME Weather; their data is separate and is not
-  automatically imported or synchronized. The old controls remain available
-  under Old Calendar and Old Weather.
-- The time button opens GNOME Clocks. Its alarms ring only while it runs, so
-  Back hides it instead of closing it, and the shell starts it behind Home if
-  one of its alarms is on.
-- Old Clock has one daily alarm and one timer of Tabula's own, which GNOME
-  Clocks does not show. They ring until somebody answers or ten minutes have
-  passed, also when the shell is busy or an app is open. The alert covers a
-  part of the screen and can be answered there. With a boot image from
-  2026-12-29 or later it also lights a dark screen. Nothing rings while the
-  phone is off. What was due then is shown after the start, without sound. All
-  of this was tested on a PC only.
+- Home's calendar zone stays in its place and belongs to Tabula Chronos. It shows
+  this week with a dot for each event, the next event, and the next alarm or the
+  timer that runs. All of it can be tapped.
+- Home's weather widget uses US ZIP/National Weather Service data. Its button opens
+  GNOME Weather, whose data is separate. The old controls remain available under
+  Old Weather.
+- The time button opens the world clocks of Chronos.
+- Alarms, timers and reminders ring until somebody answers or ten minutes have
+  passed, also when the shell is busy or an app is open; a reminder is heard once.
+  The alert covers a part of the screen and can be answered or put off there. With
+  a boot image from 2026-12-29 or later it also lights a dark screen. Nothing rings
+  while the phone is off. What was due then is shown after the start, without
+  sound. A timer's alert was tried on the OnePlus 12; an alert with a dark screen was not.
 - The on-screen keyboard is the shell's own. It corrects slips, offers words while
   typing and after a word, reads words drawn with a finger, and has emoji, a number
   page, accents and signs under long presses, keys for editing text, and its own
@@ -71,7 +69,7 @@ and platform-native system permission dialogs.
   accessibility bridge. This depends on the app exposing usable scrolling.
 - Dunst presents application notifications as compact cards. Critical
   notifications do not expire automatically, though an application can
-  withdraw its own notification. Clock's persistent alerts use a separate
+  withdraw its own notification. Chronos's persistent alerts use a separate
   presenter; application notification delivery and wake remain unverified
   on the handset.
 - Settings opens Tabula's settings: battery percentage, Wi-Fi, Bluetooth, the
@@ -97,8 +95,9 @@ client reports an error instead of falling back to an Android app.
 | Maps and directions | Tabula Compass, built into the shell |
 | Files | Thunar |
 | Notes | Gnote |
-| Calculator | GNOME Calculator |
-| Calendar / Clock / Weather | GNOME Calendar / GNOME Clocks / GNOME Weather |
+| Calculator | Tabula Abacus, built into the shell |
+| Calendar, world clocks, alarms, timers | Tabula Chronos, built into the shell |
+| Weather | GNOME Weather |
 | Settings | Tabula preferences and hardware controls, with a GNOME Settings button |
 
 Home has one Courier slate for all of these, and the app list has one COURIER tile. The slate
@@ -107,7 +106,7 @@ texts and email are listed together. Missed calls stay marked there until Courie
 
 The slates of Tabula's own apps carry their icons in gold lines: a raven with a letter for Courier, a
 wolf for Remus, a hawk for Zephyr, a lighthouse for Beacon, an open book for Almanac, a compass rose
-for Compass and an eye for Vision. The pictures in `src/icons/` are grey: a
+for Compass, an hourglass for Chronos, an abacus for Abacus and an eye for Vision. The pictures in `src/icons/` are grey: a
 point's brightness says how much gold it gets, so the colour stays in the shell.
 
 Home's Settings slate opens Settings. It shows the state of Wi-Fi, the mobile signal, mobile data,
@@ -301,6 +300,56 @@ On 2027-01-01 the live map, search, places, ways and speed limits answered the O
 servers in 0.2 to 1.2 seconds, for places in Vaduz. Transitous answered a PC in about one second
 for Zurich, Bern and New York. Test fingers sent through the touchscreen's device
 zoomed the map at more than 30 pictures a second; real fingers are not confirmed yet.
+
+**Calendar and time:** Chronos shows the calendars of Evolution Data Server, where GNOME Calendar kept
+its events as well, so they are still there. They hold what was entered on the phone, the birthdays of
+Courier's contacts, calendars that are followed by their link, and those of online accounts such as
+Google, Microsoft 365 or Nextcloud, which are synchronized in both directions. Events can last
+minutes or days, repeat with or without a last day, have a place, notes and a reminder, and go to any
+calendar. One day of a series, the days from there on, or all of them can be changed and deleted. Rules
+of repetition and reminders that only other apps can make are shown and kept. An event from another time
+zone stays in it. A place opens in Compass, a link in Beacon. A `.ics` file shows what is in it before
+any of it is added. Events cannot be searched, and nobody can be invited or answered from here; the
+guests that other apps have put on an event stay on it.
+
+World clocks know about 4,300 cities of GNOME Weather's library and change with their zones; all of
+them can be moved by hours to find a time for a call. Alarms have days of the week, a name and a time
+to snooze, and can skip once. Up to 50 timers run side by side. They count the time since the phone
+was started, so setting the clock does not move them; after a restart only the clock is left to go by.
+The one on screen shows tenths of a second, and its alert is asked for at the moment that it ends, not
+at the next full second. The stopwatch goes on while nobody looks.
+
+The alarm and timer of Old Clock, the events of Old Calendar, and the alarms and cities of GNOME
+Clocks are taken over once. GNOME Calendar and GNOME Clocks are no longer installed. An alarm is for
+the time of day: a clock that is set forward past it can skip it, and one that is set back does not
+repeat it.
+
+Calendars, series, files and a followed link passed on a PC against a real Evolution Data Server.
+On 2027-01-01 Chronos ran on the OnePlus 12 with its calendars: an event was added and deleted again, and a
+timer showed its alert in time, played its sound with the speaker muted, and ended with STOP. The sound has not been heard by anybody
+there yet, and no online account has been synchronized.
+
+**Calculator:** Abacus opens as it was left. The pocket calculator works from left to right, as those
+made of plastic do: 2 + 3 × 4 = is 20, and the line above the number says so. It has percent, a root, a
+memory and a paper tape whose results can be tapped to go on with them.
+
+GRAPHING turns it into a calculator like a TI-89. Answers are exact, with a decimal value below, or
+decimal throughout. It solves equations and systems of them, factors, expands, differentiates,
+integrates, finds limits and sums, solves differential equations, and knows matrices, lists, complex
+numbers, units, distributions and loans: about 110 functions, all in a catalog with their help. Values
+and functions can be stored. A calculation that takes long can be stopped, and ends itself after a minute.
+
+It draws up to twelve things at once, and tells from how they are written what they are: y from x, polar
+curves, curves from t, sequences, differential equations with their directions, equations and regions in
+x and y, points, and surfaces that turn under a finger. A finger moves the graph, runs along a curve or
+measures an area; zeros, extremes and crossings are marked and can be tapped. There are tables, and
+statistics with seven kinds of curves fitted to points.
+
+There are no programs as in TI-BASIC, no geometry and no spreadsheet. Where SymPy is missing, numbers,
+graphs, tables and statistics still work. A graph is zoomed with two fingers, with
+buttons or with two quick taps. GNOME Calculator is no longer installed. On the OnePlus 12 its algebra
+begins in 0.2 seconds and answers simple questions in less than that, and a graph follows test fingers at about 30 pictures
+a second. Real fingers are not confirmed yet.
 
 **Offline knowledge:** Almanac shows packs from the Kiwix library. Nothing is installed at
 first; GET THE ESSENTIALS fetches Wikipedia in Simple English, Wikivoyage and WikEM, about

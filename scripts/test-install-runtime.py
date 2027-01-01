@@ -278,6 +278,8 @@ mount() {
             # Compass may ask the modem for the position.
             ("etc/polkit-1/rules.d/50-mobile-os-hardware.rules", b"ModemManager1.Location"),
             (f"{library}/runtime/compass-service.py", b"Tabula Compass"),
+            (f"{library}/runtime/chronos-service.py", b"Tabula Chronos"),
+            (f"{library}/runtime/abacus-service.py", b"Tabula Abacus"),
             (f"{library}/runtime/beacon/Readability.js", b"Apache License"),
             (f"{library}/runtime/beacon/Readability-readerable.js", b"isProbablyReaderable"),
         ):

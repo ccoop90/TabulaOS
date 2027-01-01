@@ -15,13 +15,14 @@ MAX_REQUEST_BYTES = 16384
 # These kinds are opened by apps that are part of the shell. Courier fills in what the link says,
 # and the user sends or calls.
 SHELL_APPS = {"browser": "beacon", "calls": "courier", "messages": "courier", "email": "courier", "maps": "compass",
-              "vision": "vision"}
+              "vision": "vision", "calendar": "chronos"}
 # Files are sent here by their MIME type, as mobile-os-open.desktop and mobileos-mimeapps.list say.
 FILE_KINDS = {extension: kind for kind, extensions in {
     "pdf": ".pdf",
     "text": ".txt .md .csv",
     "vision": ".png .jpg .jpeg .webp .gif .bmp .mp4 .m4v .mov .webm .mkv .avi .3gp",
     "media": ".mp3 .ogg .oga .opus",
+    "calendar": ".ics",
     "archive": ".zip .tar .gz .tgz",
     "office": ".doc .docx .odt .rtf .xls .xlsx .ods .ppt .pptx .odp",
 }.items() for extension in extensions.split()}
@@ -61,6 +62,10 @@ def request_for(uri):
         if not parsed.path and not parsed.query.startswith("body="):
             raise ValueError("SMS links must include a recipient.")
         return {"kind": "messages", "uri": uri}
+    if parsed.scheme in ("webcal", "webcals"):
+        if not parsed.hostname:
+            raise ValueError("Calendar links must include a hostname.")
+        return {"kind": "calendar", "uri": uri}
     if parsed.scheme == "geo":
         if not parsed.path:
             raise ValueError("Map links must include a location.")

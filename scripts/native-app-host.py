@@ -36,10 +36,7 @@ APP_NAMES = {
 CLIENT_APPS = {
     "files": "Thunar",
     "notes": "Gnote",
-    "calculator": "GNOME Calculator",
     "remus": "Remus",
-    "calendar": "GNOME Calendar",
-    "clock": "GNOME Clocks",
     "weather": "GNOME Weather",
     "settings": "GNOME Settings",
     "bluetooth-settings": "Bluetooth pairing",
@@ -47,10 +44,8 @@ CLIENT_APPS = {
 }
 
 def client_command_for(kind):
-    if kind in ("calendar", "clock", "weather", "settings"):
+    if kind in ("weather", "settings"):
         return [{
-            "calendar": "gnome-calendar",
-            "clock": "gnome-clocks",
             "weather": "gnome-weather",
             "settings": "gnome-control-center",
         }[kind]]
@@ -62,8 +57,6 @@ def client_command_for(kind):
         return ["thunar", str(Path.home())]
     if kind == "notes":
         return ["gnote"]
-    if kind == "calculator":
-        return ["gnome-calculator"]
     if kind == "remus":
         return ["tabula-remus"]
     raise ValueError("Unsupported client application: " + kind)
@@ -483,7 +476,7 @@ RAW_BUTTON_RELEASE, RAW_TOUCH_BEGIN, RAW_TOUCH_END = 16, 22, 24
 # A finger that travels further than this (in layout pixels) scrolls; it does not select a field.
 TAP_TRAVEL = 16
 
-# Resident apps (e.g. GNOME Clocks) hide their last window instead of exiting.
+# Resident apps hide their last window instead of exiting.
 WINDOWLESS_TERM_AFTER = 5.0
 WINDOWLESS_KILL_AFTER = 10.0
 

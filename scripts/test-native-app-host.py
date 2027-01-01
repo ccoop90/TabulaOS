@@ -390,9 +390,7 @@ class NativeAppHostTests(unittest.TestCase):
         self.assertRaises(ValueError, host.client_command_for, "unknown")
 
     def test_replacement_apps_are_launched_directly(self):
-        for kind, executable in (("calendar", "gnome-calendar"),
-                                 ("clock", "gnome-clocks"),
-                                 ("weather", "gnome-weather"),
+        for kind, executable in (("weather", "gnome-weather"),
                                  ("settings", "gnome-control-center")):
             with self.subTest(kind=kind):
                 self.assertEqual(host.client_command_for(kind), [executable])

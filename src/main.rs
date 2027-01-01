@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod abacus;
+use abacus::Abacus;
 mod almanac;
 use almanac::Almanac;
 mod beacon;
@@ -16,18 +18,18 @@ use compass::Compass;
 mod courier;
 use courier::{Courier, Tab, Wish};
 mod door;
-mod file_browser;
 mod folders;
 mod keyboard;
 use keyboard::{InputState, Keyboard, Target};
 mod list;
 mod native_apps;
 mod navigation;
+mod pinch;
 mod power;
 use native_apps::NativeApps;
 mod battery;
-mod clock;
-use clock::{ClockService, ClockStatus};
+mod chronos;
+use chronos::{Chronos, Entry};
 mod service;
 mod settings;
 use settings::{HardwareSettings, REFRESH};
@@ -72,24 +74,23 @@ fn main() {
     program::app_main();
 }
 
-const HOME_APPS: [(&str, &str, &str); 14] = [
+const HOME_APPS: [(&str, &str, &str); 13] = [
     ("courier", "Courier", "COURIER"),
     ("browser", "Beacon", "BEACON"),
     ("camera", "Camera", "CAMERA"),
     ("photos", "Vision", "VISION"),
     ("maps", "Compass", "COMPASS"),
     ("music", "Zephyr", "ZEPHYR"),
-    ("calendar", "Calendar", "CALENDAR"),
-    ("clock", "Clock", "CLOCK"),
+    ("chronos", "Chronos", "CHRONOS"),
     ("weather", "Weather", "WEATHER"),
     ("files", "Files", "FILES"),
     ("notes", "Notes", "NOTES"),
-    ("calculator", "Calculator", "CALCULATOR"),
+    ("calculator", "Abacus", "ABACUS"),
     ("settings", "Settings", "SETTINGS"),
     ("almanac", "Almanac", "ALMANAC"),
 ];
 
-fn home_app_slots() -> [&'static [LiveId]; 14] {
+fn home_app_slots() -> [&'static [LiveId]; 13] {
     [
         ids!(courier_button),
         ids!(browser_button),
@@ -97,8 +98,7 @@ fn home_app_slots() -> [&'static [LiveId]; 14] {
         ids!(photos_button),
         ids!(maps_button),
         ids!(music_button),
-        ids!(calendar_button),
-        ids!(clock_button),
+        ids!(chronos_button),
         ids!(weather_button),
         ids!(files_button),
         ids!(notes_button),
@@ -109,10 +109,12 @@ fn home_app_slots() -> [&'static [LiveId]; 14] {
 }
 
 /// The pictures on the slates: how much of the line's colour each point has.
-fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 7] {
+fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 9] {
     [
+        (ids!(abacus_icon), include_bytes!("icons/abacus.png")),
         (ids!(almanac_icon), include_bytes!("icons/almanac.png")),
         (ids!(beacon_icon), include_bytes!("icons/beacon.png")),
+        (ids!(chronos_icon), include_bytes!("icons/chronos.png")),
         (ids!(compass_icon), include_bytes!("icons/compass.png")),
         (ids!(courier_icon), include_bytes!("icons/courier.png")),
         (ids!(remus_icon), include_bytes!("icons/remus.png")),
@@ -129,9 +131,20 @@ impl AppUsage {
         match state {
             None => Ok(Self::default()),
             Some(value) => serde_json::from_str(value)
-                .map(Self)
+                .map(|counts| Self(counts).with_chronos())
                 .map_err(|error| format!("Invalid app usage data: {error}")),
         }
+    }
+
+    /// Chronos has taken the place of two apps, and gets what was counted for them.
+    fn with_chronos(mut self) -> Self {
+        let counts = ["calendar", "clock"].map(|old| self.0.remove(old).unwrap_or(0));
+        let count = counts.into_iter().fold(0, u64::saturating_add);
+        if count > 0 {
+            let all = self.0.entry("chronos".to_string()).or_default();
+            *all = all.saturating_add(count);
+        }
+        self
     }
 
     fn ordered(&self) -> Vec<(&'static str, &'static str, &'static str)> {
@@ -413,44 +426,6 @@ script_mod! {
             border_radius: uniform(0.0)
         }
     }
-
-    let CalendarOpenButton = PlainButton{
-        reset_hover_on_click: true
-        width: Fill
-        height: 48
-        padding: 0
-        align: Align{x: 0.5 y: 0.5}
-        draw_text +: {
-            color: ShellText
-            color_hover: ShellText
-            color_down: ShellText
-            text_style: theme.font_bold{font_size: 16}
-        }
-        draw_bg +: {
-            color: uniform(ShellBg)
-            color_hover: uniform(ShellHover)
-            color_down: uniform(ShellHover)
-            border_size: uniform(0.0)
-            border_radius: uniform(0.0)
-        }
-    }
-
-
-    mod.widgets.StoredFileBrowserBase = #(file_browser::StoredFileBrowser::register_widget(vm))
-    mod.widgets.StoredFileBrowser = set_type_default() do mod.widgets.StoredFileBrowserBase{
-        width: Fill
-        height: Fill
-        PortalList{
-            width: Fill
-            height: Fill
-            CalendarFileRow := View{width: Fill height: 64 flow: Down padding: 6
-                file_title := Label{width: Fill height: Fit text: ""}
-                file_details := Label{width: Fill height: Fit text: ""}
-            }
-        }
-    }
-
-
 
     let SlateTab = Button{
         grab_key_focus: false
@@ -812,6 +787,66 @@ script_mod! {
         draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 17}}
     }
 
+    mod.widgets.AbacusKeysBase = #(abacus::view::AbacusKeys::register_widget(vm))
+    mod.widgets.AbacusKeys = set_type_default() do mod.widgets.AbacusKeysBase{
+        width: Fill
+        height: Fill
+        draw_label +: {text_style: theme.font_regular{font_size: 20}}
+    }
+
+    mod.widgets.AbacusEntryBase = #(abacus::view::AbacusEntry::register_widget(vm))
+    mod.widgets.AbacusEntry = set_type_default() do mod.widgets.AbacusEntryBase{
+        width: Fill
+        height: Fill
+        draw_text +: {text_style: theme.font_regular{font_size: 17}}
+    }
+
+    mod.widgets.AbacusTapeBase = #(abacus::view::AbacusTape::register_widget(vm))
+    mod.widgets.AbacusTape = set_type_default() do mod.widgets.AbacusTapeBase{
+        width: Fill
+        height: Fill
+        draw_text +: {text_style: theme.font_regular{font_size: 17}}
+    }
+
+    mod.widgets.AbacusGraphBase = #(abacus::view::AbacusGraph::register_widget(vm))
+    mod.widgets.AbacusGraph = set_type_default() do mod.widgets.AbacusGraphBase{
+        width: Fill
+        height: Fill
+        draw_text +: {text_style: theme.font_regular{font_size: 9}}
+    }
+
+    mod.widgets.AbacusTableBase = #(abacus::view::AbacusTable::register_widget(vm))
+    mod.widgets.AbacusTable = set_type_default() do mod.widgets.AbacusTableBase{
+        width: Fill
+        height: Fill
+        draw_text +: {text_style: theme.font_regular{font_size: 14}}
+    }
+
+    mod.widgets.ChronosMonthBase = #(chronos::view::ChronosMonth::register_widget(vm))
+    mod.widgets.ChronosMonth = set_type_default() do mod.widgets.ChronosMonthBase{
+        width: Fill
+        height: Fit
+        draw_number +: {text_style: theme.font_bold{font_size: 12}}
+        draw_name +: {text_style: theme.font_bold{font_size: 10}}
+    }
+
+    mod.widgets.ChronosDialBase = #(chronos::view::ChronosDial::register_widget(vm))
+    mod.widgets.ChronosDial = set_type_default() do mod.widgets.ChronosDialBase{
+        width: Fill
+        height: Fit
+        draw_number +: {text_style: theme.font_regular{font_size: 20}}
+        draw_name +: {text_style: theme.font_regular{font_size: 11}}
+    }
+
+    mod.widgets.ChronosZoneBase = #(chronos::view::ChronosZone::register_widget(vm))
+    mod.widgets.ChronosZone = set_type_default() do mod.widgets.ChronosZoneBase{
+        width: Fill
+        height: Fit
+        draw_title +: {text_style: theme.font_bold{font_size: 11}}
+        draw_number +: {text_style: theme.font_bold{font_size: 13}}
+        draw_name +: {text_style: theme.font_bold{font_size: 9}}
+    }
+
     mod.widgets.VisionTilesBase = #(vision::grid::VisionTiles::register_widget(vm))
     let VisionTiles = mod.widgets.VisionTilesBase{
         width: Fill
@@ -1138,95 +1173,6 @@ script_mod! {
                             spacing: 8
                             padding: 16
                             visible: false
-
-                            calendar_app_panel := View{
-                                width: Fill
-                                height: Fill
-                                flow: Down
-                                spacing: 12
-                                Label{
-                                    height: 38
-                                    text: "CALENDAR"
-                                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 22}}
-                                }
-                                Label{
-                                    width: Fill
-                                    height: 42
-                                    text: "Events are saved locally as .ics calendar files."
-                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
-                                }
-                                calendar_event_when_input := AppTextInput{
-                                    width: Fill
-                                    height: 50
-                                    empty_text: "YYYY-MM-DD HH:MM"
-                                    autocorrect: Disabled
-                                    autocapitalize: None
-                                    return_key_type: Next
-                                }
-                                calendar_event_title_input := AppTextInput{
-                                    width: Fill
-                                    height: 50
-                                    empty_text: "Event title"
-                                    autocorrect: Enabled
-                                    return_key_type: Done
-                                }
-                                calendar_save_event_button := PhoneActionButton{text: "Save event"}
-                                calendar_app_status := Label{
-                                    width: Fill
-                                    height: 28
-                                    max_lines: 2
-                                    text: "Saved events."
-                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 12}}
-                                }
-                                calendar_files_browser := mod.widgets.StoredFileBrowser{
-                                    width: Fill
-                                    height: Fill
-                                }
-                            }
-
-                            clock_app_panel := View{
-                                width: Fill
-                                height: Fill
-                                flow: Down
-                                spacing: 12
-                                visible: false
-                                Label{
-                                    height: 38
-                                    text: "CLOCK"
-                                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 22}}
-                                }
-                                Label{
-                                    width: Fill
-                                    height: Fit
-                                    text: "An alarm or timer rings while the phone is on, until you answer it or ten minutes have passed."
-                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
-                                }
-                                timer_seconds_input := AppTextInput{
-                                    width: Fill
-                                    height: 50
-                                    empty_text: "Timer duration in seconds"
-                                    input_mode: Numeric
-                                    autocorrect: Disabled
-                                    return_key_type: Done
-                                }
-                                clock_timer_button := PhoneActionButton{text: "Start timer"}
-                                clock_alarm_input := AppTextInput{
-                                    width: Fill
-                                    height: 50
-                                    empty_text: "Daily alarm time (HH:MM)"
-                                    autocorrect: Disabled
-                                    autocapitalize: None
-                                    return_key_type: Done
-                                }
-                                clock_save_alarm_button := PhoneActionButton{text: "Save alarm"}
-                                clock_app_status := Label{
-                                    width: Fill
-                                    height: Fill
-                                    max_lines: 6
-                                    text: "No timer running. No alarm set."
-                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 14}}
-                                }
-                            }
 
                             weather_app_panel := View{
                                 width: Fill
@@ -1683,6 +1629,304 @@ script_mod! {
                                 almanac_smaller := SlateControl{height: Fill text: "A −"}
                                 almanac_larger := SlateControl{height: Fill text: "A +"}
                             }
+                        }
+
+                        abacus_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 6
+                            View{
+                                width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                Label{
+                                    width: Fill height: Fit
+                                    text: "TABULA ABACUS"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                }
+                                abacus_mode := SlateControl{width: 112 height: 32 text: "GRAPHING"}
+                            }
+                            abacus_tabs := View{
+                                visible: false
+                                width: Fill height: 44 flow: Right
+                                abacus_tab_home := SlateTab{height: Fill text: "HOME"}
+                                abacus_tab_plots := SlateTab{height: Fill text: "Y ="}
+                                abacus_tab_graph := SlateTab{height: Fill text: "GRAPH"}
+                                abacus_tab_table := SlateTab{height: Fill text: "TABLE"}
+                                abacus_tab_data := SlateTab{height: Fill text: "DATA"}
+                            }
+                            abacus_back := SlateBack{visible: false}
+                            abacus_first := View{
+                                visible: false
+                                width: Fill height: 36 flow: Right
+                                abacus_do_0 := SlateTab{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+                                abacus_do_1 := SlateTab{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+                                abacus_do_2 := SlateTab{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+                                abacus_do_3 := SlateTab{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+                                abacus_do_4 := SlateTab{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+                            }
+                            abacus_note := SlateNote{max_lines: 4 text_overflow: Ellipsis}
+                            abacus_readout := View{
+                                visible: false
+                                width: Fill height: 44 padding: Inset{left: 12 right: 12}
+                                abacus_readout_text := Label{
+                                    width: Fill height: Fit max_lines: 2
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 11}}
+                                }
+                            }
+                            abacus_tape_box := View{width: Fill height: Fill abacus_tape := mod.widgets.AbacusTape{}}
+                            abacus_graph_box := View{visible: false width: Fill height: Fill abacus_graph := mod.widgets.AbacusGraph{}}
+                            abacus_table_box := View{visible: false width: Fill height: Fill abacus_table := mod.widgets.AbacusTable{}}
+                            abacus_list := mod.widgets.SlateList{visible: false}
+                            abacus_empty := View{
+                                visible: false
+                                width: Fill height: Fill padding: 12
+                                abacus_empty_text := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            abacus_second := View{
+                                visible: false
+                                width: Fill height: 44 flow: Right
+                                abacus_do_5 := SlateTab{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+                                abacus_do_6 := SlateTab{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+                                abacus_do_7 := SlateTab{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+                                abacus_do_8 := SlateTab{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+                                abacus_do_9 := SlateTab{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+                            }
+                            abacus_shown := View{
+                                width: Fill height: 92 flow: Down padding: Inset{left: 12 right: 12}
+                                View{
+                                    width: Fill height: 24 flow: Right
+                                    abacus_memory := Label{
+                                        visible: false
+                                        width: Fit height: Fit text: "M"
+                                        draw_text +: {color: SlateAmber text_style: theme.font_bold{font_size: 13}}
+                                    }
+                                    View{width: Fill height: Fit align: Align{x: 1.0}
+                                        abacus_running := Label{
+                                            width: Fit height: Fit max_lines: 1
+                                            draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 13}}
+                                        }
+                                    }
+                                }
+                                View{width: Fill height: 64 align: Align{x: 1.0 y: 0.5}
+                                    abacus_display := Label{
+                                        width: Fit height: Fit max_lines: 1
+                                        draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 34}}
+                                    }
+                                }
+                            }
+                            abacus_entry_box := View{
+                                visible: false
+                                width: Fill height: 66 flow: Down spacing: 4
+                                View{width: Fill height: 46 abacus_entry := mod.widgets.AbacusEntry{}}
+                                abacus_hint := Label{
+                                    width: Fill height: 16 max_lines: 1 text_overflow: Ellipsis
+                                    padding: Inset{left: 12 right: 12}
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 9}}
+                                }
+                            }
+                            abacus_keys_box := View{width: Fill height: Fit abacus_keys := mod.widgets.AbacusKeys{}}
+                        }
+
+                        chronos_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 8
+                            View{
+                                width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                Label{
+                                    width: Fill height: Fit
+                                    text: "TABULA CHRONOS"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                }
+                            }
+                            chronos_tabs := View{
+                                width: Fill height: 48 flow: Right
+                                chronos_tab_calendar := SlateTab{text: "CALENDAR"}
+                                chronos_tab_clocks := SlateTab{text: "CLOCKS"}
+                                chronos_tab_alarms := SlateTab{text: "ALARMS"}
+                                chronos_tab_timers := SlateTab{text: "TIMERS"}
+                            }
+                            chronos_back := SlateBack{visible: false draw_text +: {text_overflow: Ellipsis}}
+                            chronos_note := SlateNote{max_lines: 5 text_overflow: Ellipsis}
+                            chronos_month_bar := View{
+                                visible: false
+                                width: Fill height: 44 flow: Right spacing: 4
+                                chronos_earlier := SlateControl{width: 56 height: Fill text: "‹" draw_text +: {text_style: theme.font_bold{font_size: 16}}}
+                                chronos_month_name := SlateControl{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                                chronos_later := SlateControl{width: 56 height: Fill text: "›" draw_text +: {text_style: theme.font_bold{font_size: 16}}}
+                            }
+                            chronos_month_box := View{visible: false width: Fill height: Fit chronos_month := mod.widgets.ChronosMonth{}}
+                            chronos_modes := View{
+                                visible: false
+                                width: Fill height: 40 flow: Right spacing: 4
+                                chronos_timer_mode := SlateTab{height: Fill text: "TIMER"}
+                                chronos_watch_mode := SlateTab{height: Fill text: "STOPWATCH"}
+                            }
+                            chronos_here := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down padding: Inset{top: 8 bottom: 8 left: 12}
+                                chronos_here_time := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 40}}
+                                }
+                                chronos_here_day := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            // The tenths repaint only this.
+                            chronos_digits_box := View{
+                                visible: false new_batch: true
+                                width: Fill height: 150 align: Align{x: 0.5 y: 0.5}
+                                show_bg: true draw_bg +: {color: RemusPanel}
+                                chronos_digits := Label{
+                                    width: Fit height: Fit
+                                    draw_text +: {color: SlateAmber text_style: theme.font_regular{font_size: 46}}
+                                }
+                            }
+                            chronos_dial_box := View{visible: false width: Fill height: Fit chronos_dial := mod.widgets.ChronosDial{}}
+                            chronos_presets := View{
+                                visible: false
+                                width: Fill height: 44 flow: Right spacing: 4
+                                chronos_preset_0 := SlateControl{height: Fill text: "1 MIN"}
+                                chronos_preset_1 := SlateControl{height: Fill text: "3 MIN"}
+                                chronos_preset_2 := SlateControl{height: Fill text: "5 MIN"}
+                                chronos_preset_3 := SlateControl{height: Fill text: "10 MIN"}
+                                chronos_preset_4 := SlateControl{height: Fill text: "30 MIN"}
+                            }
+                            chronos_timer_box := View{
+                                visible: false width: Fill height: Fit
+                                chronos_timer_name := CourierInput{width: Fill empty_text: "What the timer is for (optional)" return_key_type: Done}
+                            }
+                            chronos_city_box := View{
+                                visible: false width: Fill height: Fit
+                                chronos_city := CourierInput{width: Fill empty_text: "City" autocorrect: Disabled return_key_type: Search}
+                            }
+                            chronos_name_box := View{
+                                visible: false width: Fill height: Fit
+                                chronos_name := CourierInput{width: Fill empty_text: "Name, such as Work" return_key_type: Done}
+                            }
+                            chronos_link_box := View{
+                                visible: false width: Fill height: Fit
+                                chronos_link := CourierInput{width: Fill empty_text: "https:// or webcal:// link" autocorrect: Disabled autocapitalize: None return_key_type: Done}
+                            }
+                            chronos_event := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 12 padding: 12
+                                chronos_event_title := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 20}}
+                                }
+                                chronos_event_text := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13 line_spacing: 1.35}}
+                                }
+                                chronos_event_map := SlateControl{height: 48 text: "SHOW IN COMPASS"}
+                                chronos_event_link := SlateControl{height: 48 text: "OPEN LINK"}
+                            }
+                            chronos_edit := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 4
+                                chronos_title := CourierInput{width: Fill empty_text: "Title" return_key_type: Next}
+                                chronos_place := CourierInput{width: Fill empty_text: "Place" return_key_type: Next}
+                                chronos_about := CourierInput{width: Fill empty_text: "Notes" is_multiline: true}
+                                chronos_all_day := SlateControl{height: 48 margin: Inset{top: 8}}
+                                View{width: Fill height: 48 flow: Right spacing: 4
+                                    chronos_from_day := SlateControl{height: Fill}
+                                    chronos_from_time := SlateControl{width: 120 height: Fill}
+                                }
+                                View{width: Fill height: 48 flow: Right spacing: 4
+                                    chronos_to_day := SlateControl{height: Fill}
+                                    chronos_to_time := SlateControl{width: 120 height: Fill}
+                                }
+                                chronos_repeat := SlateControl{height: 48 margin: Inset{top: 8}}
+                                chronos_until := SlateControl{height: 48}
+                                chronos_remind := SlateControl{height: 48}
+                                chronos_event_calendar := SlateControl{height: 48}
+                            }
+                            chronos_alarm := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 4
+                                View{width: Fill height: 48 flow: Right
+                                    chronos_day_0 := SlateTab{}
+                                    chronos_day_1 := SlateTab{}
+                                    chronos_day_2 := SlateTab{}
+                                    chronos_day_3 := SlateTab{}
+                                    chronos_day_4 := SlateTab{}
+                                    chronos_day_5 := SlateTab{}
+                                    chronos_day_6 := SlateTab{}
+                                }
+                                chronos_alarm_days := Label{
+                                    width: Fill height: Fit padding: Inset{left: 12 top: 6 bottom: 10}
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 12}}
+                                }
+                                chronos_alarm_name := CourierInput{width: Fill empty_text: "What the alarm is for (optional)" return_key_type: Done}
+                                chronos_snooze := SlateControl{height: 48 margin: Inset{top: 8}}
+                                chronos_skip := SlateControl{height: 48}
+                                chronos_alarm_delete := SlateControl{height: 48}
+                            }
+                            chronos_list := mod.widgets.SlateList{visible: false}
+                            chronos_empty := View{
+                                width: Fill height: Fill padding: 12
+                                chronos_empty_text := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            chronos_day_actions := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                chronos_calendars := SlateControl{width: 120 height: Fill text: "CALENDARS"}
+                                chronos_new_event := SlatePrimary{height: Fill text: "NEW EVENT"}
+                            }
+                            chronos_event_actions := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                chronos_event_delete := SlateControl{height: Fill text: "DELETE"}
+                                chronos_event_edit := SlateControl{height: Fill text: "CHANGE"}
+                            }
+                            chronos_shift := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                chronos_shift_back := SlateControl{height: Fill text: "− 1 HOUR"}
+                                chronos_shift_now := SlateControl{height: Fill text: "NOW"}
+                                chronos_shift_on := SlateControl{height: Fill text: "+ 1 HOUR"}
+                            }
+                            chronos_clock_actions := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                chronos_clock_up := SlateControl{height: Fill text: "MOVE UP"}
+                                chronos_clock_remove := SlateControl{height: Fill text: "REMOVE"}
+                            }
+                            chronos_calendar_actions := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down spacing: 4
+                                View{width: Fill height: 48 flow: Right spacing: 4
+                                    chronos_new_calendar := SlateControl{height: Fill text: "NEW CALENDAR"}
+                                    chronos_subscribe := SlateControl{height: Fill text: "FOLLOW A LINK"}
+                                }
+                                View{width: Fill height: 48 flow: Right spacing: 4
+                                    chronos_accounts := SlateControl{height: Fill text: "ONLINE ACCOUNTS"}
+                                    chronos_synchronize := SlateControl{height: Fill text: "SYNCHRONIZE NOW"}
+                                }
+                                chronos_week := SlateControl{height: 48}
+                            }
+                            chronos_found_to := SlateControl{visible: false height: 48}
+                            chronos_forever := SlateControl{visible: false height: 48 text: "WITHOUT END"}
+                            chronos_three := View{
+                                visible: false
+                                width: Fill height: 56 flow: Right spacing: 4
+                                chronos_left := SlateControl{height: Fill}
+                                chronos_middle := SlateControl{height: Fill}
+                                chronos_right := SlateControl{height: Fill}
+                            }
+                            chronos_main := SlatePrimary{visible: false}
                         }
 
                         compass_panel := View{
@@ -2190,39 +2434,8 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
                             }
                         }
 
-                        calendar_panel := RoundedView{
-                            width: Fill
-                            height: 112
-                            flow: Down
-                            spacing: 4
-                            padding: 12
-                            draw_bg +: {
-                                color: SlateIndigo
-                                border_radius: 0
-                                border_size: 0
-                                border_color: #x161616
-                            }
-                            calendar_month := CalendarOpenButton{
-                                height: 32
-                                align: Align{x: 0.0 y: 0.5}
-                                draw_bg +: {
-                                    color: uniform(SlateIndigo)
-                                    color_hover: uniform(SlateIndigo)
-                                    color_down: uniform(SlateIndigo)
-                                }
-                                text: "NEXT EVENT"
-                            }
-                            events_text := Label{
-                                width: Fill
-                                height: 28
-                                max_lines: 2
-                                text: "No upcoming events. Add entries to events.txt."
-                                draw_text +: {
-                                    color: ShellText
-                                    text_style: theme.font_regular{font_size: 11}
-                                }
-                            }
-                        }
+                        // Everything in it is a way into Chronos.
+                        calendar_panel := View{width: Fill height: 112 chronos_zone := mod.widgets.ChronosZone{height: Fill}}
 
                         utility_title := Label{
                             height: 24
@@ -2330,6 +2543,16 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
                                         slate_compass := PassiveSlate{width: Fill height: Fill text: "COMPASS\nMaps and directions"}
                                         IconPlace{compass_icon := SlateIcon{width: 112 height: 112}}
                                     }
+                                    View{width: Fill height: 176 flow: Right spacing: 8
+                                        View{width: Fill height: Fill flow: Overlay
+                                            slate_chronos := PassiveSlate{text: "CHRONOS\nCalendar, alarms"}
+                                            IconPlace{align: Align{x: 1.0 y: 1.0} padding: Inset{right: 10 bottom: 6} chronos_icon := SlateIcon{width: 96 height: 96}}
+                                        }
+                                        View{width: Fill height: Fill flow: Overlay
+                                            slate_abacus := PassiveSlate{text: "ABACUS\nCalculator"}
+                                            IconPlace{align: Align{x: 1.0 y: 1.0} padding: Inset{right: 10 bottom: 6} abacus_icon := SlateIcon{width: 96 height: 96}}
+                                        }
+                                    }
                                     vision_slate := View{width: Fill height: 180 flow: Overlay
                                         slate_gallery := PassiveSlate{text: "VISION\nPhotos & videos"}
                                         IconPlace{vision_icon := SlateIcon{}}
@@ -2422,27 +2645,25 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
                                     music_button := UtilityTile{text: "ZEPHYR"}
                                 }
                                 View{width: Fill height: 68 flow: Right spacing: 12
-                                    calendar_button := UtilityTile{text: "CALENDAR"}
-                                    clock_button := UtilityTile{text: "CLOCK"}
+                                    chronos_button := UtilityTile{text: "CHRONOS"}
                                     weather_button := UtilityTile{text: "WEATHER"}
-                                }
-                                View{width: Fill height: 68 flow: Right spacing: 12
                                     files_button := UtilityTile{text: "FILES"}
-                                    notes_button := UtilityTile{text: "NOTES"}
-                                    calculator_button := UtilityTile{text: "CALCULATOR"}
                                 }
                                 View{width: Fill height: 68 flow: Right spacing: 12
+                                    notes_button := UtilityTile{text: "NOTES"}
+                                    calculator_button := UtilityTile{text: "ABACUS"}
                                     settings_button := UtilityTile{text: "SETTINGS"}
+                                }
+                                View{width: Fill height: 68 flow: Right spacing: 12
                                     almanac_button := UtilityTile{text: "ALMANAC"}
+                                    View{width: Fill height: Fill}
                                     View{width: Fill height: Fill}
                                 }
                                 Label{
                                     width: Fill height: Fit max_lines: 8
-                                    text: "Previous Tabula data and alarms are separate from GNOME apps. Home calendar and weather still use Tabula data."
+                                    text: "Home shows the weather of the old app, whose data is separate from GNOME Weather."
                                 }
                                 View{width: Fill height: 68 flow: Right spacing: 12
-                                    legacy_calendar := UtilityTile{text: "OLD CALENDAR"}
-                                    legacy_clock := UtilityTile{text: "OLD CLOCK"}
                                     legacy_weather := UtilityTile{text: "OLD WEATHER"}
                                 }
                                 legacy_settings := UtilityTile{text: "TABULA HARDWARE / POWER"}
@@ -2520,7 +2741,7 @@ pub struct App {
     #[rust]
     weather_offline: bool,
     #[rust]
-    event_minute: Option<(i32, u32, u32, u32, u32)>,
+    clock_minute: Option<(u32, u32)>,
     #[rust]
     calendar_day: Option<(i32, u32, u32)>,
     #[rust]
@@ -2530,13 +2751,9 @@ pub struct App {
     #[rust]
     store: Option<DataStore>,
     #[rust]
-    clock: ClockService,
+    chronos: Chronos,
     #[rust]
-    timer_remaining: Option<u64>,
-    #[rust]
-    alarm_time: Option<String>,
-    #[rust]
-    clock_error: Option<String>,
+    abacus: Abacus,
     #[rust]
     native_apps: NativeApps,
     /// The app on screen was asked to close then, and may refuse.
@@ -2580,8 +2797,8 @@ pub struct App {
 enum AppScreen {
     #[default]
     Home,
-    Calendar,
-    Clock,
+    Abacus,
+    Chronos,
     Weather,
     Zephyr,
     Vision,
@@ -2595,7 +2812,7 @@ enum AppScreen {
 impl AppScreen {
     /// These are part of the shell. They have lists that scroll by themselves.
     fn is_own_app(self) -> bool {
-        matches!(self, Self::Zephyr | Self::Vision | Self::Almanac | Self::Compass | Self::Beacon | Self::Courier)
+        matches!(self, Self::Abacus | Self::Chronos | Self::Zephyr | Self::Vision | Self::Almanac | Self::Compass | Self::Beacon | Self::Courier)
     }
 }
 
@@ -2769,6 +2986,8 @@ impl App {
         self.ui.widget(cx, ids!(zephyr_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(vision_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(almanac_panel)).set_visible(cx, false);
+        self.ui.widget(cx, ids!(abacus_panel)).set_visible(cx, false);
+        self.ui.widget(cx, ids!(chronos_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(compass_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(beacon_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(courier_panel)).set_visible(cx, false);
@@ -2776,6 +2995,7 @@ impl App {
         self.courier.leave();
         self.refresh_vision_slate(cx);
         self.refresh_almanac_slate(cx);
+        self.chronos.show_zone(cx, &self.ui);
         self.refresh_compass_slate(cx);
         self.refresh_beacon_slate(cx);
         self.refresh_courier_slate(cx);
@@ -2852,6 +3072,12 @@ impl App {
             .widget(cx, ids!(almanac_panel))
             .set_visible(cx, screen == AppScreen::Almanac);
         self.ui
+            .widget(cx, ids!(abacus_panel))
+            .set_visible(cx, screen == AppScreen::Abacus);
+        self.ui
+            .widget(cx, ids!(chronos_panel))
+            .set_visible(cx, screen == AppScreen::Chronos);
+        self.ui
             .widget(cx, ids!(compass_panel))
             .set_visible(cx, screen == AppScreen::Compass);
         self.ui
@@ -2865,24 +3091,10 @@ impl App {
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: #(fixed)});
         self.refresh_navigation_clock(cx);
         for (id, visible) in [
-            (ids!(calendar_app_panel), screen == AppScreen::Calendar),
-            (ids!(clock_app_panel), screen == AppScreen::Clock),
             (ids!(weather_app_panel), screen == AppScreen::Weather),
             (ids!(native_reader_panel), screen == AppScreen::NativeReader),
         ] {
             self.ui.widget(cx, id).set_visible(cx, visible);
-        }
-        match screen {
-            AppScreen::Calendar => self.refresh_calendar_list(cx),
-            AppScreen::Clock => {
-                self.ask_clock_status(cx);
-                if let Some(alarm) = self.alarm_time.as_deref() {
-                    self.ui
-                        .text_input(cx, ids!(clock_alarm_input))
-                        .set_text(cx, alarm);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -2947,6 +3159,53 @@ impl App {
         }
     }
 
+    fn open_abacus(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let data = self.store()?.root().to_path_buf();
+        self.show_workspace(cx, AppScreen::Abacus);
+        self.abacus.open(cx, &self.ui, &data);
+        self.ui.redraw(cx);
+        Ok(())
+    }
+
+    fn open_chronos(&mut self, cx: &mut Cx, entry: Entry) {
+        self.show_workspace(cx, AppScreen::Chronos);
+        self.chronos.open(cx, &self.ui, entry);
+        self.ui.redraw(cx);
+    }
+
+    /// Opens Chronos from Home.
+    fn enter_chronos(&mut self, cx: &mut Cx, entry: Entry) {
+        if let Err(error) = self.record_app_usage("chronos") {
+            log!("mobile-os-shell: {error}");
+        }
+        self.origins.clear();
+        self.open_chronos(cx, entry);
+    }
+
+    fn poll_chronos(&mut self, cx: &mut Cx) {
+        if self.chronos.poll(cx, &self.ui) && self.current_screen == AppScreen::Home {
+            self.chronos.show_zone(cx, &self.ui);
+        }
+        self.grant_chronos_wishes(cx);
+        if self.chronos.is_wanted() {
+            if self.current_screen != AppScreen::Chronos {
+                let place = self.place(cx);
+                self.origins.opened_from(place);
+            }
+            self.open_chronos(cx, Entry::Stay);
+        }
+    }
+
+    fn grant_chronos_wishes(&mut self, cx: &mut Cx) {
+        open_links(self.chronos.take_errands());
+        if self.chronos.wants_accounts() {
+            if let Err(error) = self.open_client_app(cx, "online-accounts", Some(Origin::Chronos)) {
+                self.chronos.say(format!("Online accounts unavailable: {error}"));
+                self.open_chronos(cx, Entry::Stay);
+            }
+        }
+    }
+
     fn open_compass(&mut self, cx: &mut Cx) -> Result<(), String> {
         let data = self.store()?.root().to_path_buf();
         self.show_workspace(cx, AppScreen::Compass);
@@ -2964,7 +3223,7 @@ impl App {
         if self.compass.poll(cx, &self.ui) {
             self.refresh_compass_slate(cx);
         }
-        self.run_compass_errands();
+        open_links(self.compass.take_errands());
         if self.compass.is_wanted() {
             if self.current_screen != AppScreen::Compass {
                 let place = self.place(cx);
@@ -2972,23 +3231,6 @@ impl App {
             }
             if let Err(error) = self.open_compass(cx) {
                 log!("mobile-os-shell: Compass: {error}");
-            }
-        }
-    }
-
-    /// Hands links from Compass to the app that opens them, in the same way as any other app's.
-    fn run_compass_errands(&mut self) {
-        for link in self.compass.take_errands() {
-            let opener = std::process::Command::new("/usr/bin/python3")
-                .arg(service::helper("native-app-open.py"))
-                .arg(&link)
-                .spawn();
-            match opener {
-                Ok(mut opener) => {
-                    // Nobody waits for it, but it must not stay behind as a zombie.
-                    std::thread::spawn(move || opener.wait());
-                }
-                Err(error) => log!("mobile-os-shell: Compass: a link was not opened: {error}"),
             }
         }
     }
@@ -3126,6 +3368,15 @@ impl App {
         if self.current_screen == AppScreen::Almanac && self.almanac.back(cx, &self.ui) {
             return;
         }
+        if self.current_screen == AppScreen::Abacus && self.abacus.back(cx, &self.ui) {
+            return;
+        }
+        if self.current_screen == AppScreen::Chronos {
+            if !self.chronos.back(cx, &self.ui) {
+                self.go_back(cx);
+            }
+            return;
+        }
         if self.current_screen == AppScreen::Compass {
             if !self.compass.back(cx, &self.ui) {
                 self.go_back(cx);
@@ -3159,6 +3410,7 @@ impl App {
             AppScreen::Courier => Some(Origin::Courier),
             AppScreen::Beacon => Some(Origin::Beacon),
             AppScreen::Compass => Some(Origin::Compass),
+            AppScreen::Chronos => Some(Origin::Chronos),
             AppScreen::NativeReader => self.native_apps.foreground().map(Origin::App),
             _ if self.ui.widget(cx, ids!(power_settings)).visible() => Some(Origin::Settings),
             _ => None,
@@ -3171,6 +3423,7 @@ impl App {
             match origin {
                 Origin::Courier => return self.open_courier(cx, None),
                 Origin::Beacon => return self.open_beacon(cx),
+                Origin::Chronos => return self.open_chronos(cx, Entry::Stay),
                 Origin::Compass => match self.open_compass(cx) {
                     Ok(()) => return,
                     Err(error) => log!("mobile-os-shell: {error}"),
@@ -3220,13 +3473,7 @@ impl App {
 
     /// Back in a contained app.
     fn close_native_app(&mut self, cx: &mut Cx) {
-        let stays = self.native_apps.stays();
-        let left = if stays { self.native_apps.hide() } else { self.native_apps.request_close() };
-        match left {
-            Ok(()) if stays => {
-                self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
-                self.go_back(cx);
-            }
+        match self.native_apps.request_close() {
             Ok(()) => {
                 self.show_app_status(cx, "Close the app or resolve its save prompt to return.");
                 self.close_asked = self.native_apps.has_opened().then(Instant::now);
@@ -3287,6 +3534,11 @@ impl App {
     fn open_file(&mut self, cx: &mut Cx, kind: &str, path: PathBuf) -> Result<(), String> {
         if kind == "vision" {
             return self.show_vision(cx, |vision, cx, ui, data| vision.open_file(cx, ui, data, &path));
+        }
+        if kind == "calendar" {
+            self.chronos.open_file(&path);
+            self.open_chronos(cx, Entry::Stay);
+            return Ok(());
         }
         #[cfg(target_os = "linux")]
         {
@@ -3370,143 +3622,6 @@ impl App {
                 }
                 AppScreen::Courier | AppScreen::NativeReader => {}
                 _ => self.ui.label(cx, ids!(utility_status)).set_text(cx, &status),
-            }
-        }
-    }
-
-    fn refresh_calendar_list(&mut self, cx: &mut Cx) {
-        let events = self.store().and_then(|store| {
-            store.list_events().map_err(|error| {
-                log!("mobile-os-shell: could not list Calendar files: {error}");
-                "Unable to list Calendar files; see the shell log.".to_string()
-            })
-        });
-        let status = match &events {
-            Ok(events) if events.is_empty() => "No saved events yet.".to_string(),
-            Ok(events) => format!("{} saved.", events.len()),
-            Err(error) => error.clone(),
-        };
-        self.ui.label(cx, ids!(calendar_app_status)).set_text(cx, &status);
-        if let Some(mut browser) = self
-            .ui
-            .widget(cx, ids!(calendar_files_browser))
-            .borrow_mut::<file_browser::StoredFileBrowser>()
-        {
-            browser.set_files(cx, events.unwrap_or_default());
-        }
-    }
-
-    /// Asks for what Old Clock shows. The answer comes to `poll_clock`.
-    fn ask_clock_status(&mut self, cx: &mut Cx) {
-        if !self.clock.is_busy() {
-            self.ask_clock(cx, "status", "");
-        }
-    }
-
-    fn ask_clock(&mut self, cx: &mut Cx, action: &'static str, argument: &str) {
-        if let Err(error) = self.clock.ask(action, argument) {
-            log!("mobile-os-shell: {error}");
-            self.ui.label(cx, ids!(clock_app_status)).set_text(cx, &error);
-        }
-    }
-
-    fn poll_clock(&mut self, cx: &mut Cx) {
-        while let Some((action, answer)) = self.clock.poll() {
-            match answer {
-                Ok(status) => {
-                    if action != "status" {
-                        self.clock_error = None;
-                    }
-                    self.show_clock_status(cx, status);
-                }
-                Err(error) if action == "status" => {
-                    self.ui.label(cx, ids!(clock_app_status)).set_text(cx, &error);
-                }
-                Err(error) => {
-                    log!("mobile-os-shell: {error}");
-                    self.clock_error = Some(error);
-                    self.ask_clock_status(cx);
-                }
-            }
-        }
-    }
-
-    fn show_clock_status(&mut self, cx: &mut Cx, status: ClockStatus) {
-        self.timer_remaining = status.remaining;
-        self.alarm_time = status.alarm;
-        self.ui.button(cx, ids!(clock_timer_button)).set_text(
-            cx,
-            if self.timer_remaining.is_some() {
-                "Stop timer"
-            } else {
-                "Start timer"
-            },
-        );
-        let timer = self
-            .timer_remaining
-            .map(format_timer)
-            .unwrap_or_else(|| "No timer running".to_string());
-        let alarm = self
-            .alarm_time
-            .as_deref()
-            .map(|time| format!("Daily alarm: {time}"))
-            .unwrap_or_else(|| "No alarm set".to_string());
-        let mut lines = vec![timer, alarm];
-        lines.extend(status.warning);
-        lines.extend(self.clock_error.clone());
-        self.ui.label(cx, ids!(clock_app_status)).set_text(cx, &lines.join("\n"));
-    }
-
-    fn save_calendar_event(&mut self, cx: &mut Cx) {
-        let when = self
-            .ui
-            .text_input(cx, ids!(calendar_event_when_input))
-            .text();
-        let title = self
-            .ui
-            .text_input(cx, ids!(calendar_event_title_input))
-            .text();
-        let parsed = match parse_local_event(&format!("{when} | {title}")) {
-            Ok(Some(event)) => event,
-            Ok(None) => {
-                self.ui
-                    .label(cx, ids!(calendar_app_status))
-                    .set_text(cx, "Enter a date, time, and event title.");
-                return;
-            }
-            Err(error) => {
-                self.ui
-                    .label(cx, ids!(calendar_app_status))
-                    .set_text(cx, &format!("Event not saved: {error}."));
-                return;
-            }
-        };
-        let (year, month, day, hour, minute) = parsed.timestamp;
-        let contents = format!(
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mobile OS//Calendar//EN\r\nBEGIN:VEVENT\r\nDTSTART:{year:04}{month:02}{day:02}T{hour:02}{minute:02}00\r\nSUMMARY:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-            escape_ical(&parsed.title)
-        );
-        let saved = self.store().and_then(|store| {
-            store.save_event(&contents).map_err(|error| format!("Could not save file: {error}"))
-        });
-        match saved {
-            Ok(path) => {
-                self.ui.label(cx, ids!(calendar_app_status)).set_text(
-                    cx,
-                    &format!(
-                        "Event saved locally: {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                );
-                self.event_minute = None;
-                self.update_clock(cx);
-                self.refresh_calendar_list(cx);
-            }
-            Err(error) => {
-                log!("mobile-os-shell: {error}");
-                self.ui
-                    .label(cx, ids!(calendar_app_status))
-                    .set_text(cx, &error);
             }
         }
     }
@@ -3664,19 +3779,6 @@ impl App {
         }
     }
 
-    fn save_alarm(&mut self, cx: &mut Cx) {
-        let value = self.ui.text_input(cx, ids!(clock_alarm_input)).text();
-        let alarm = value.trim().to_ascii_lowercase();
-        if alarm != "off" && !valid_alarm_time(&alarm) {
-            self.clock_error =
-                Some("Enter a 24-hour alarm time such as 07:30, or type off.".to_string());
-            self.ask_clock_status(cx);
-            return;
-        }
-        self.ui.text_input(cx, ids!(clock_alarm_input)).set_text(cx, &alarm);
-        self.ask_clock(cx, "set-alarm", &alarm);
-    }
-
     fn update_font_sizes(&mut self, cx: &mut Cx) {
         let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
         if size.x <= 0.0 || size.y <= 0.0 {
@@ -3693,19 +3795,12 @@ impl App {
             let mut slate = self.ui.widget(cx, id);
             script_apply_eval!(cx, slate, {height: #(slate_size)});
         }
-        let mut month = self.ui.widget(cx, ids!(calendar_month));
-        script_apply_eval!(cx, month, {draw_text.text_style.font_size: #(16.0 * scale)});
-        let mut events_text = self.ui.widget(cx, ids!(events_text));
-        script_apply_eval!(cx, events_text, {draw_text.text_style.font_size: #(11.0 * scale)});
         let mut utility_title = self.ui.widget(cx, ids!(utility_title));
         script_apply_eval!(cx, utility_title, {draw_text.text_style.font_size: #(11.0 * scale)});
         let mut utility_status = self.ui.widget(cx, ids!(utility_status));
         script_apply_eval!(cx, utility_status, {draw_text.text_style.font_size: #(10.0 * scale)});
 
         let font_targets: &[(&[LiveId], f64)] = &[
-            (ids!(calendar_save_event_button), 14.0),
-            (ids!(clock_timer_button), 14.0),
-            (ids!(clock_save_alarm_button), 14.0),
             (ids!(weather_save_button), 14.0),
             (ids!(weather_locate_button), 14.0),
         ];
@@ -3728,9 +3823,8 @@ impl App {
     fn update_clock(&mut self, cx: &mut Cx) {
         let now = makepad_civil_time::local_now();
         let time = format_home_clock(now.hour, now.minute);
-        let minute_key = (now.year, now.month, now.day, now.hour, now.minute);
-
-        if self.event_minute != Some(minute_key) {
+        if self.clock_minute != Some((now.hour, now.minute)) {
+            self.clock_minute = Some((now.hour, now.minute));
             self.ui.button(cx, ids!(time_label)).set_text(cx, &time);
         }
         self.refresh_navigation_clock(cx);
@@ -3743,14 +3837,8 @@ impl App {
                 "{}, {} {}", WEEKDAYS[weekday], MONTHS[(now.month - 1) as usize], now.day
             ).to_uppercase());
         }
-        if self.event_minute != Some(minute_key) {
-            let events = upcoming_events_text(now, self.store.as_ref());
-            self.event_minute = Some(minute_key);
-            self.ui.label(cx, ids!(events_text)).set_text(cx, &events);
-        }
-
-        if self.current_screen == AppScreen::Clock {
-            self.ask_clock_status(cx);
+        if self.current_screen == AppScreen::Home {
+            self.chronos.show_zone(cx, &self.ui);
         }
     }
 
@@ -3769,6 +3857,19 @@ impl App {
             }
             self.origins.clear();
             self.open_beacon(cx);
+            return;
+        }
+        if app_id == "chronos" {
+            self.enter_chronos(cx, Entry::Stay);
+            return;
+        }
+        if app_id == "calculator" {
+            if let Err(error) = self.record_app_usage(app_id) {
+                log!("mobile-os-shell: {error}");
+            }
+            if let Err(error) = self.open_abacus(cx) {
+                self.ui.label(cx, ids!(utility_status)).set_text(cx, &format!("{name} unavailable: {error}"));
+            }
             return;
         }
         if app_id == "almanac" {
@@ -4021,6 +4122,10 @@ impl MatchEvent for App {
                 }
                 self.zephyr.load_settings(&store);
                 self.almanac.load(store.root());
+                self.chronos.load(store.root());
+                if let Err(error) = self.chronos.listen() {
+                    log!("mobile-os-shell: {error}");
+                }
                 self.compass.load(store.root());
                 if let Err(error) = self.compass.listen() {
                     log!("mobile-os-shell: Compass hears no other apps: {error}");
@@ -4059,7 +4164,6 @@ impl MatchEvent for App {
         self.update_font_sizes(cx);
         self.update_clock(cx);
         self.update_battery_bar(cx);
-        self.ask_clock_status(cx);
         self.refresh_weather(cx);
         self.clock_tick = Some(cx.start_interval(1.0));
     }
@@ -4075,9 +4179,16 @@ impl MatchEvent for App {
         if self.current_screen == AppScreen::Almanac {
             self.almanac.handle_actions(cx, &self.ui, actions);
         }
+        if self.current_screen == AppScreen::Abacus {
+            self.abacus.handle_actions(cx, &self.ui, actions);
+        }
+        if self.current_screen == AppScreen::Chronos {
+            self.chronos.handle_actions(cx, &self.ui, actions);
+            self.grant_chronos_wishes(cx);
+        }
         if self.current_screen == AppScreen::Compass {
             self.compass.handle_actions(cx, &self.ui, actions);
-            self.run_compass_errands();
+            open_links(self.compass.take_errands());
         }
         if self.current_screen == AppScreen::Beacon {
             self.beacon.handle_actions(cx, &self.ui, actions);
@@ -4218,8 +4329,10 @@ impl MatchEvent for App {
             (ids!(slate_weather), "Weather", "weather"),
             (ids!(slate_audio), "Zephyr", "music"),
             (ids!(slate_settings), "Settings", "settings"),
+            (ids!(slate_abacus), "Abacus", "calculator"),
             (ids!(slate_almanac), "Almanac", "almanac"),
             (ids!(slate_beacon), "Beacon", "browser"),
+            (ids!(slate_chronos), "Chronos", "chronos"),
             (ids!(slate_compass), "Compass", "maps"),
             (ids!(slate_gallery), "Vision", "photos"),
         ] {
@@ -4227,14 +4340,8 @@ impl MatchEvent for App {
                 self.activate_utility(cx, name, app_id);
             }
         }
-        if self.ui.button(cx, ids!(calendar_month)).clicked(actions) {
-            self.activate_utility(cx, "Calendar", "calendar");
-        } else if self.ui.button(cx, ids!(time_label)).clicked(actions) {
-            self.activate_utility(cx, "Clock", "clock");
-        } else if self.ui.button(cx, ids!(legacy_calendar)).clicked(actions) {
-            self.show_workspace(cx, AppScreen::Calendar);
-        } else if self.ui.button(cx, ids!(legacy_clock)).clicked(actions) {
-            self.show_workspace(cx, AppScreen::Clock);
+        if self.ui.button(cx, ids!(time_label)).clicked(actions) {
+            self.enter_chronos(cx, Entry::Clocks);
         } else if self.ui.button(cx, ids!(legacy_weather)).clicked(actions) {
             self.show_workspace(cx, AppScreen::Weather);
         } else if self.ui.button(cx, ids!(legacy_settings)).clicked(actions) {
@@ -4251,38 +4358,6 @@ impl MatchEvent for App {
             .clicked(actions)
         {
             self.locate_weather(cx);
-        } else if self
-            .ui
-            .button(cx, ids!(calendar_save_event_button))
-            .clicked(actions)
-        {
-            self.save_calendar_event(cx);
-        } else if self
-            .ui
-            .button(cx, ids!(clock_timer_button))
-            .clicked(actions)
-        {
-            if self.timer_remaining.is_some() {
-                self.ask_clock(cx, "stop-timer", "");
-            } else {
-                let duration = self.ui.text_input(cx, ids!(timer_seconds_input)).text();
-                match duration.trim().parse::<u64>() {
-                    Ok(seconds) if (1..=604_800).contains(&seconds) => {
-                        self.ask_clock(cx, "start-timer", &seconds.to_string());
-                    }
-                    _ => {
-                        self.clock_error =
-                            Some("Enter a timer duration from 1 to 604800 seconds.".to_string());
-                        self.ask_clock_status(cx);
-                    }
-                }
-            }
-        } else if self
-            .ui
-            .button(cx, ids!(clock_save_alarm_button))
-            .clicked(actions)
-        {
-            self.save_alarm(cx);
         }
 
         for (slot, (app_id, name, _)) in home_app_slots().into_iter().zip(self.tiles.clone()) {
@@ -4357,16 +4432,7 @@ impl AppMain for App {
                 self.battery_ticks = 0;
                 self.update_battery_bar(cx);
             }
-            #[cfg(target_os = "linux")]
-            if let Some(store) = &self.store {
-                // An app gets the place that Home has.
-                let bounds = self.pixels(cx, ids!(shell_content_scroll));
-                if let Err(error) = self.native_apps.keep_alarms(store.root(), bounds) {
-                    log!("mobile-os-shell: alarms will not ring: {error}");
-                }
-            }
             self.poll_native_apps(cx);
-            self.poll_clock(cx);
             self.poll_hardware_settings(cx);
             if let Err(error) = self.hardware_settings.watch_radios() {
                 log!("mobile-os-shell: {error}");
@@ -4377,6 +4443,10 @@ impl AppMain for App {
             self.vision.tick(cx, &self.ui);
             self.poll_almanac(cx);
             self.almanac.tick(cx, &self.ui);
+            self.abacus.poll(cx, &self.ui);
+            self.abacus.tick(cx, &self.ui);
+            self.poll_chronos(cx);
+            self.chronos.tick(cx, &self.ui);
             self.poll_compass(cx);
             self.compass.tick(cx, &self.ui);
             self.poll_beacon(cx);
@@ -4395,12 +4465,13 @@ impl AppMain for App {
         self.match_event(cx, event);
         if matches!(event, Event::Signal) {
             self.poll_native_apps(cx);
-            self.poll_clock(cx);
             self.poll_hardware_settings(cx);
             self.refresh_settings_slate(cx);
             self.poll_zephyr(cx);
             self.poll_vision(cx);
             self.poll_almanac(cx);
+            self.abacus.poll(cx, &self.ui);
+            self.poll_chronos(cx);
             self.poll_compass(cx);
             self.poll_beacon(cx);
             self.poll_courier(cx);
@@ -4418,6 +4489,22 @@ impl AppMain for App {
             self.almanac.handle_event(cx, &self.ui, event);
         } else if self.almanac.is_open() {
             self.almanac.leave();
+        }
+        if self.current_screen == AppScreen::Abacus {
+            self.abacus.handle_event(cx, &self.ui, event);
+        } else if self.abacus.is_open() {
+            self.abacus.leave(cx, &self.ui);
+        }
+        if self.current_screen == AppScreen::Chronos {
+            self.chronos.handle_event(cx, &self.ui, event);
+        } else if self.chronos.is_open() {
+            self.chronos.leave(cx);
+        }
+        if self.current_screen == AppScreen::Home && !self.ui.widget(cx, ids!(power_settings)).visible() {
+            let entry = list::pointer(event).and_then(|pointer| self.chronos.follow_zone(cx, &self.ui, pointer));
+            if let Some(entry) = entry {
+                self.enter_chronos(cx, entry);
+            }
         }
         if self.current_screen == AppScreen::Compass {
             self.compass.handle_event(cx, &self.ui, event);
@@ -4484,7 +4571,23 @@ impl AppMain for App {
     }
 }
 
-const WEEKDAYS_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+/// Hands links from Tabula's own apps to the app that opens them, in the same way as any other app's.
+fn open_links(links: Vec<String>) {
+    for link in links {
+        let opener = std::process::Command::new("/usr/bin/python3")
+            .arg(service::helper("native-app-open.py"))
+            .arg(&link)
+            .spawn();
+        match opener {
+            Ok(mut opener) => {
+                // Nobody waits for it, but it must not stay behind as a zombie.
+                std::thread::spawn(move || opener.wait());
+            }
+            Err(error) => log!("mobile-os-shell: a link was not opened: {error}"),
+        }
+    }
+}
+
 const WEEKDAYS: [&str; 7] = [
     "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
 ];
@@ -4502,206 +4605,6 @@ const MONTHS: [&str; 12] = [
     "November",
     "December",
 ];
-
-#[derive(Debug, PartialEq, Eq)]
-struct LocalEvent {
-    timestamp: (i32, u32, u32, u32, u32),
-    title: String,
-}
-
-/// Parse one local `YYYY-MM-DD HH:MM | Title` entry from events.txt.
-fn parse_local_event(line: &str) -> Result<Option<LocalEvent>, String> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return Ok(None);
-    }
-    let (date_time, title) = line
-        .split_once('|')
-        .ok_or_else(|| "expected `YYYY-MM-DD HH:MM | Event title`".to_string())?;
-    let title = title.trim();
-    if title.is_empty() {
-        return Err("event title cannot be empty".to_string());
-    }
-    let mut date_time = date_time.split_whitespace();
-    let date = date_time
-        .next()
-        .ok_or_else(|| "expected a date and time before `|`".to_string())?;
-    let time = date_time
-        .next()
-        .ok_or_else(|| "expected a date and time before `|`".to_string())?;
-    if date_time.next().is_some() {
-        return Err("expected date format YYYY-MM-DD HH:MM".to_string());
-    }
-    let mut date_parts = date.split('-');
-    let year = date_parts
-        .next()
-        .and_then(|part| part.parse::<i32>().ok())
-        .ok_or_else(|| "invalid year".to_string())?;
-    let month = date_parts
-        .next()
-        .and_then(|part| part.parse::<u32>().ok())
-        .filter(|month| (1..=12).contains(month))
-        .ok_or_else(|| "month must be between 01 and 12".to_string())?;
-    let day = date_parts
-        .next()
-        .and_then(|part| part.parse::<u32>().ok())
-        .filter(|day| (1..=makepad_civil_time::days_in_month(year, month)).contains(day))
-        .ok_or_else(|| "day is invalid for the selected month".to_string())?;
-    if date_parts.next().is_some() {
-        return Err("expected date format YYYY-MM-DD".to_string());
-    }
-    let (hour, minute) = time
-        .split_once(':')
-        .ok_or_else(|| "expected time format HH:MM".to_string())?;
-    let hour = hour
-        .parse::<u32>()
-        .ok()
-        .filter(|hour| *hour < 24)
-        .ok_or_else(|| "hour must be between 00 and 23".to_string())?;
-    let minute = minute
-        .parse::<u32>()
-        .ok()
-        .filter(|minute| *minute < 60)
-        .ok_or_else(|| "minute must be between 00 and 59".to_string())?;
-
-    Ok(Some(LocalEvent {
-        timestamp: (year, month, day, hour, minute),
-        title: title.to_string(),
-    }))
-}
-
-fn upcoming_local_events(
-    contents: &str,
-    now: makepad_civil_time::LocalDateTime,
-) -> (Vec<LocalEvent>, Vec<String>) {
-    let now_key = (now.year, now.month, now.day, now.hour, now.minute);
-    let mut events = Vec::new();
-    let mut errors = Vec::new();
-    for (index, line) in contents.lines().enumerate() {
-        match parse_local_event(line) {
-            Ok(Some(event)) if event.timestamp >= now_key => events.push(event),
-            Ok(Some(_)) | Ok(None) => {}
-            Err(error) => errors.push(format!("line {}: {error}", index + 1)),
-        }
-    }
-    events.sort_by_key(|event| event.timestamp);
-    events.truncate(1);
-    (events, errors)
-}
-
-fn format_local_event(event: &LocalEvent) -> String {
-    let (year, month, day, hour, minute) = event.timestamp;
-    let weekday =
-        makepad_civil_time::weekday(makepad_civil_time::from_ymd(year, month, day)) as usize;
-    format!(
-        "{}, {} {} · {} · {}",
-        WEEKDAYS_SHORT[weekday],
-        MONTHS[(month - 1) as usize],
-        day,
-        format_clock_time(hour, minute),
-        event.title
-    )
-}
-
-fn upcoming_events_text(
-    now: makepad_civil_time::LocalDateTime,
-    store: Option<&DataStore>,
-) -> String {
-    let path = std::env::var_os("MOBILE_HOME_EVENTS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("events.txt"));
-    let mut contents = match std::fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            log!("mobile-home: could not read {}: {error}", path.display());
-            return "Unable to read local events file.".to_string();
-        }
-    };
-    if let Some(store) = store {
-        match store.list_events() {
-            Ok(files) => {
-                for file in files {
-                    match std::fs::read_to_string(&file.path) {
-                        Ok(ics) => {
-                            if let Some(event) = ical_event_as_legacy_text(&ics) {
-                                contents.push_str(&event);
-                                contents.push('\n');
-                            }
-                        }
-                        Err(error) => log!(
-                            "mobile-home: could not read {}: {error}",
-                            file.path.display()
-                        ),
-                    }
-                }
-            }
-            Err(error) => log!("mobile-home: could not list stored calendar events: {error}"),
-        }
-    }
-
-    let (events, errors) = upcoming_local_events(&contents, now);
-    for error in errors {
-        log!("mobile-home: invalid event {error}");
-    }
-
-    let upcoming = events.iter().map(format_local_event).collect::<Vec<_>>();
-
-    if upcoming.is_empty() {
-        "No upcoming local events.".to_string()
-    } else {
-        upcoming.join("\n")
-    }
-}
-
-fn ical_event_as_legacy_text(contents: &str) -> Option<String> {
-    let start = contents
-        .lines()
-        .find_map(|line| line.strip_prefix("DTSTART:"))?;
-    if !start.is_ascii() || start.len() < 13 || start.as_bytes().get(8) != Some(&b'T') {
-        return None;
-    }
-    let year = start[0..4].parse::<i32>().ok()?;
-    let month = start[4..6].parse::<u32>().ok()?;
-    let day = start[6..8].parse::<u32>().ok()?;
-    let hour = start[9..11].parse::<u32>().ok()?;
-    let minute = start[11..13].parse::<u32>().ok()?;
-    let title = contents
-        .lines()
-        .find_map(|line| line.strip_prefix("SUMMARY:"))
-        .map(unescape_ical)?;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} | {title}"
-    ))
-}
-
-fn unescape_ical(value: &str) -> String {
-    let mut result = String::with_capacity(value.len());
-    let mut escaped = false;
-    for character in value.chars() {
-        if escaped {
-            result.push(if character == 'n' { ' ' } else { character });
-            escaped = false;
-        } else if character == '\\' {
-            escaped = true;
-        } else {
-            result.push(character);
-        }
-    }
-    if escaped {
-        result.push('\\');
-    }
-    result
-}
-
-fn escape_ical(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace(';', "\\;")
-        .replace(',', "\\,")
-        .replace("\r\n", "\n")
-        .replace('\n', "\\n")
-}
 
 fn valid_zip(value: &str) -> bool {
     value.len() == 5 && value.bytes().all(|byte| byte.is_ascii_digit())
@@ -4757,27 +4660,6 @@ fn nws_request(cx: &mut Cx, id: LiveId, url: String) {
         "mobile-os-shell (weather widget)".to_string(),
     );
     cx.http_request(id, request);
-}
-
-fn valid_alarm_time(value: &str) -> bool {
-    let Some((hour, minute)) = value.split_once(':') else {
-        return false;
-    };
-    hour.len() == 2
-        && minute.len() == 2
-        && hour.parse::<u32>().is_ok_and(|hour| hour < 24)
-        && minute.parse::<u32>().is_ok_and(|minute| minute < 60)
-}
-
-fn format_timer(seconds: u64) -> String {
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    let seconds = seconds % 60;
-    if hours > 0 {
-        format!("Timer: {hours:02}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("Timer: {minutes:02}:{seconds:02}")
-    }
 }
 
 impl App {
@@ -4974,12 +4856,16 @@ fn settings_buttons() -> [SettingsButton; 22] {
 }
 
 /// The text fields of the shell, with what the keyboard should be like.
-fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 27] {
+fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 31] {
     [
-        (ids!(calendar_event_when_input), "number"),
-        (ids!(calendar_event_title_input), "text"),
-        (ids!(timer_seconds_input), "number"),
-        (ids!(clock_alarm_input), "number"),
+        (ids!(chronos_title), "text"),
+        (ids!(chronos_place), "names"),
+        (ids!(chronos_about), "text"),
+        (ids!(chronos_name), "text"),
+        (ids!(chronos_link), "url"),
+        (ids!(chronos_city), "search"),
+        (ids!(chronos_alarm_name), "text"),
+        (ids!(chronos_timer_name), "text"),
         (ids!(weather_input), "number"),
         (ids!(settings_ssid), "plain"),
         (ids!(settings_wifi_password), "password"),
@@ -5061,7 +4947,7 @@ impl App {
             && self.keys.ready()
             && !matches!(
                 self.current_screen,
-                AppScreen::Home | AppScreen::NativeReader | AppScreen::Courier | AppScreen::Beacon | AppScreen::Compass
+                AppScreen::Home | AppScreen::NativeReader | AppScreen::Courier | AppScreen::Beacon | AppScreen::Compass | AppScreen::Chronos
             );
         let height = if preserve_form {
             Size::Fixed(
@@ -5085,14 +4971,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        escape_ical, first_run_needed, format_timer,
+        first_run_needed,
         battery_percentage_setting, format_clock_time, format_home_clock, format_slate_weather,
-        home_slate_size,
-        ical_event_as_legacy_text, observation, parse_local_event, settings_buttons, shell_colors,
-        slate_icons, upcoming_local_events, valid_alarm_time, valid_zip, weather_answer,
-        weather_due, zip_place, AppUsage, LocalEvent, Value, Vec4, HOME_APPS, SETTINGS_APPS,
+        home_slate_size, observation, settings_buttons, shell_colors, slate_icons, valid_zip,
+        weather_answer, weather_due, zip_place, AppUsage, BTreeMap, Value, Vec4, HOME_APPS, SETTINGS_APPS,
     };
-    use makepad_civil_time::LocalDateTime;
     use makepad_widgets::image_cache::ImageBuffer;
     use serde_json::json;
 
@@ -5100,13 +4983,16 @@ mod tests {
     fn app_usage_orders_by_confirmed_launches_and_keeps_default_ties() {
         let mut usage = AppUsage::from_state(None).unwrap();
         assert_eq!(usage.ordered(), HOME_APPS.to_vec());
-        usage.record("calendar").unwrap();
+        usage.record("chronos").unwrap();
         usage.record("settings").unwrap();
         usage.record("settings").unwrap();
         let serialized = serde_json::to_string(&usage.0).unwrap();
         let restored = AppUsage::from_state(Some(&serialized)).unwrap();
         let ids: Vec<_> = restored.ordered().iter().map(|app| app.0).collect();
-        assert_eq!(&ids[..4], &["settings", "calendar", "courier", "browser"]);
+        assert_eq!(&ids[..4], &["settings", "chronos", "courier", "browser"]);
+        let old = AppUsage::from_state(Some("{\"calendar\":2,\"clock\":3,\"music\":4}")).unwrap();
+        assert_eq!(old.ordered()[0].0, "chronos");
+        assert_eq!(old.0, BTreeMap::from([("chronos".into(), 5), ("music".into(), 4)]));
     }
 
     #[test]
@@ -5234,74 +5120,5 @@ mod tests {
         actions.sort();
         actions.dedup();
         assert_eq!(actions.len(), count);
-    }
-
-    #[test]
-    fn local_event_parser_accepts_timestamped_titles_and_comments() {
-        assert_eq!(
-            parse_local_event("2026-10-26 09:30 | Dentist").unwrap(),
-            Some(LocalEvent {
-                timestamp: (2026, 10, 26, 9, 30),
-                title: "Dentist".to_string(),
-            })
-        );
-        assert_eq!(parse_local_event("# personal events").unwrap(), None);
-    }
-
-    #[test]
-    fn local_event_parser_rejects_invalid_dates_and_times() {
-        assert!(parse_local_event("2026-02-30 09:30 | Invalid date").is_err());
-        assert!(parse_local_event("2026-10-26 24:00 | Invalid time").is_err());
-    }
-
-    #[test]
-    fn upcoming_events_show_only_the_next_event() {
-        let now = LocalDateTime {
-            year: 2026,
-            month: 10,
-            day: 25,
-            hour: 10,
-            minute: 0,
-            ..LocalDateTime::default()
-        };
-        let (events, errors) = upcoming_local_events(
-            "2026-10-27 12:00 | Later\n2026-10-25 09:00 | Past\n2026-10-26 08:30 | First\n2026-10-26 13:00 | Second",
-            now,
-        );
-
-        assert!(errors.is_empty());
-        assert_eq!(
-            events
-                .into_iter()
-                .map(|event| event.title)
-                .collect::<Vec<_>>(),
-            ["First"]
-        );
-    }
-
-    #[test]
-    fn saved_ical_events_are_readable_by_the_home_widget() {
-        let contents = format!(
-            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261026T093000\r\nSUMMARY:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-            escape_ical("Dentist, follow-up")
-        );
-
-        assert_eq!(
-            ical_event_as_legacy_text(&contents).as_deref(),
-            Some("2026-10-26 09:30 | Dentist, follow-up")
-        );
-        assert_eq!(
-            ical_event_as_legacy_text("DTSTART:invalid\nSUMMARY:bad"),
-            None
-        );
-    }
-
-    #[test]
-    fn clock_validates_alarm_and_formats_timer_values() {
-        assert!(valid_alarm_time("07:30"));
-        assert!(!valid_alarm_time("24:00"));
-        assert!(!valid_alarm_time("7:30"));
-        assert_eq!(format_timer(65), "Timer: 01:05");
-        assert_eq!(format_timer(3661), "Timer: 01:01:01");
     }
 }

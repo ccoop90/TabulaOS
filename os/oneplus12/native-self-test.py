@@ -6,7 +6,7 @@ open and finish drawing and Home to come back, saves pictures, and checks the
 panel and the network. It ends the run by pressing the power button.
 
 native-session.sh starts it, as root, when Android arms a run with
-tabula.selftest=1, or with a list of apps such as tabula.selftest=files,clock.
+tabula.selftest=1, or with a list of apps such as tabula.selftest=files,notes.
 The results are in /var/log/tabula-self-test.log and /var/log/tabula-self-test/.
 """
 import fcntl
@@ -54,10 +54,10 @@ TILE_ROWS = (1334, 1560, 1790, 2016, 2246)
 GNOME_SETTINGS = (720, 514)
 
 # The order Home starts with; it then sorts by use. See HOME_APPS in main.rs.
-APPS = ["courier", "browser", "camera", "photos", "maps", "music", "calendar",
-        "clock", "weather", "files", "notes", "calculator", "settings", "almanac"]
+APPS = ["courier", "browser", "camera", "photos", "maps", "music", "chronos",
+        "weather", "files", "notes", "calculator", "settings", "almanac"]
 # Pages of the shell itself.
-BUILT_IN = {"courier", "music", "photos", "camera", "almanac", "browser", "maps"}
+BUILT_IN = {"courier", "music", "photos", "camera", "almanac", "browser", "maps", "chronos", "calculator"}
 
 
 def report(message):

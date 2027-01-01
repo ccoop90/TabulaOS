@@ -3,16 +3,17 @@
 TabulaOS is a native Linux phone OS. Its first device is the OnePlus 12. It has a
 Rust/Makepad home shell (`mobile-os-shell`) on X11 with Openbox, with its own apps for
 calls, texts, email and contacts (Courier), music (Zephyr), and photos, videos and the
-camera (Vision), offline knowledge (Almanac), the web (Beacon), and maps (Compass). It also has a keyboard of its own, GTK/GNOME apps embedded by a Python app
+camera (Vision), offline knowledge (Almanac), the web (Beacon), maps (Compass), and the calendar, clocks,
+alarms and timers (Chronos), and the calculator (Abacus). It also has a keyboard of its own, GTK/GNOME apps embedded by a Python app
 host, and the Remus messenger (GTK/Python client with a Rust transport). The plan is to
 replace the GTK apps with native ones, one at a time.
 
 ## Layout
 
 - `src/`: shell. `main.rs` contains the UI and navigation, `native_apps.rs` handles app surfaces and Home hiding, and `settings.rs` the Settings slate.
-- `src/courier/`, `src/zephyr/`, `src/vision/`, `src/almanac/`, `src/beacon/`, `src/compass/`: the shell's own apps. `src/service.rs` runs their Python helpers; Zephyr has none.
+- `src/courier/`, `src/zephyr/`, `src/vision/`, `src/almanac/`, `src/beacon/`, `src/compass/`, `src/chronos/`, `src/abacus/`: the shell's own apps. `src/service.rs` runs their Python helpers; Zephyr has none.
 - `src/keyboard/`: the on-screen keyboard. The shell starts itself a second time with `--keyboard FOLDER`; `mod.rs` holds both sides. `words.rs` corrects, `glide.rs` reads drawn words, `typist.rs` decides what is typed, `board.rs` follows the fingers, `paint.rs` and `window.rs` draw and type under X11. `english.zst` is made by `os/keyboard/make-words.py`.
-- `scripts/`: those helpers (`courier-service.py`, `vision-service.py`, `almanac-service.py`, `beacon-service.py`, `compass-service.py`), `hardware-settings.py`, `clock-service.py`, and `native-app-host.py`, which embeds GTK apps under the shell. Tests are `scripts/test-*.py`.
+- `scripts/`: those helpers (`courier-service.py`, `vision-service.py`, `almanac-service.py`, `beacon-service.py`, `compass-service.py`, `chronos-service.py`, `abacus-service.py`), `hardware-settings.py`, `clock-service.py`, which rings Chronos's alarms, and `native-app-host.py`, which embeds GTK apps under the shell. Tests are `scripts/test-*.py`.
 - `apps/remus-native/`: native Remus client. `crates/remus-*`: Remus Rust code.
 - `os/oneplus12/`: phone boot, init, display, installers, keyring prompt, and schemas. `audio/`: the speaker and the sound of calls. `modem/`: calls, texts and mobile data over LTE. `camera/`: the cameras, through Android's driver and camera service in a sealed corner.
 - `os/virtual-phone/`: session, Openbox, and build scripts.

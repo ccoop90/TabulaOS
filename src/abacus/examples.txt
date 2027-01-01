@@ -1,0 +1,151 @@
+# What is typed => what Abacus answers. k is 3, and f(x) is x^2+k.
+2+3*4 => 14
+1/3+1/6 => 1/2
+0.1+0.2 => 0.3
+√(8) => 2√(2)
+1/√(2) => √(2)/2
+2^100 => 1267650600228229401496703205376
+20! => 2432902008176640000
+5000! => 4.228577927E16325
+9^9^9 => 4.281247732E369693099
+(1+i)^2 => 2i
+√(-4) => 2i
+e^(i*π) => −1
+sin(π/6) => 1/2
+sin(30°) => 1/2
+atan(1) => π/4
+ln(e^2) => 2
+log(1000) => 3
+log(8,2) => 3
+f(2) => 7
+f(a+1) => (a+1)^2+3
+x+x => 2x
+(x^2-1)/(x-1) => x+1
+x^2|x=3 => 9
+√(x^2)|x>0 => x
+√(x^2) => abs(x)
+solve(x^2-5x+6=0,x) => x=2 or x=3
+solve(x^2=2,x) => x=−√(2) or x=√(2)
+solve(x^2+1=0,x) => false
+csolve(x^2+1=0,x) => x=−i or x=i
+solve(a*x+b=0,x) => x=−b/a
+solve({x+y=3,x-y=1},{x,y}) => x=2 and y=1
+solve(x+y=3 and x-y=1,{x,y}) => x=2 and y=1
+solve(x^2>4,x) => x<−2 or x>2
+solve(sin(x)=0,x) => x=2π·n or x=2π·n+π
+solve(x^2=4,x)|x>0 => x=2
+solve(e^x=5,x) => x=ln(5)
+nsolve(cos(x)=x,x) => x=0.7390851332
+zeros(x^3-x,x) => {−1, 0, 1}
+factor(x^3-x) => x·(x−1)·(x+1)
+factor(360) => 2^3·3^2·5
+factor(97) => 97
+factor(-12/35) => −2^2·3/(5·7)
+cfactor(x^2+4) => (x−2i)·(x+2i)
+expand((x+2)^3) => x^3+6x^2+12x+8
+comdenom(1/x+1/y) => (x+y)/(x·y)
+partfrac(1/(x^2-1)) => −1/(2·(x+1))+1/(2·(x−1))
+texpand(sin(a+b)) => sin(a)·cos(b)+sin(b)·cos(a)
+polyquo(x^3-1,x-1,x) => x^2+x+1
+polyrem(x^2+1,x-1,x) => 2
+diff(x^3*sin(x),x) => x^2·(x·cos(x)+3sin(x))
+diff(x^5,x,3) => 60x^2
+integrate(x^2,x) => x^3/3
+integrate(x*e^x,x) => (x−1)·e^x
+integrate(x^2,x,0,1) => 1/3
+integrate(e^(-x^2),x,-∞,∞) => √(π)
+nint(sin(x)/x,x,0,1) => 0.9460830704
+limit(sin(x)/x,x,0) => 1
+limit((1+1/n)^n,n,∞) => e
+limit(1/x,x,0) => ! It is not the same from both sides, so there is no limit.
+limit(1/x,x,0,1) => ∞
+sum(n^2,n,1,10) => 385
+sum(1/n^2,n,1,∞) => π^2/6
+sum({1,2,3}) => 6
+product(n,n,1,5) => 120
+taylor(sin(x),x,5) => x^5/120−x^3/6+x
+tangent(x^2,x,3) => y=6x−9
+arclen(x,x,0,3) => 3√(2)
+desolve(y'=y,x,y) => y=c1·e^x
+desolve(y'=y and y(0)=2,x,y) => y=2e^x
+desolve(y''+y=0 and y(0)=0 and y'(0)=1,x,y) => y=sin(x)
+laplace(sin(t),t,s) => 1/(s^2+1)
+ilaplace(1/(s+2),s,t) => e^(−2t)
+fmin(x^2-4x,x) => x=2
+fmax(x^2,x) => ! There is none: it goes on without end.
+[1,2;3,4]*[5;6] => [17; 39]
+[1,2;3,4]^-1 => [−2, 1; 3/2, −1/2]
+inv([1,2;2,4]) => ! This matrix has no inverse.
+det([1,2;3,4]) => −2
+rref([1,2,3;4,5,6]) => [1, 0, −1; 0, 1, 2]
+transpose([1,2;3,4]) => [1, 3; 2, 4]
+eigenvals([2,0;0,3]) => {2, 3}
+charpoly([1,2;3,4],x) => x^2−5x−2
+dot({1,2,3},{4,5,6}) => 32
+cross({1,0,0},{0,1,0}) => {0, 0, 1}
+norm({3,4}) => 5
+[1,2]+[1,2,3] => ! The lists are not equally long.
+{1,2,3}^2 => {1, 4, 9}
+2{1,2,3}+1 => {3, 5, 7}
+seq(n^2,n,1,5) => {1, 4, 9, 16, 25}
+sort({3,1,2}) => {1, 2, 3}
+mean({1,2,3,4}) => 5/2
+median({5,1,3}) => 3
+stdev({1,2,3,4}) => √(15)/3
+max({3,9,2}) => 9
+ncr(5,2) => 10
+npr(5,2) => 20
+gcd(12,18) => 6
+mod(-7,3) => 2
+round(2.345,2) => 2.35
+floor(-2.5) => −3
+isprime(97) => true
+divisors(12) => {1, 2, 3, 4, 6, 12}
+hex(255) => 0xFF
+exact(0.125) => 1/8
+approx(π) => 3.141592654
+binompdf(10,0.5,5) => 0.24609375
+binomcdf(10,0.5,5) => 0.623046875
+normcdf(-1,1) => 0.6826894921
+invnorm(0.975) => 1.959963985
+tcdf(-2,2,10) => 0.9266119652
+chi2cdf(0,3.84,1) => 0.9499564788
+poissoncdf(2,1) => 0.4060058497
+convert(5,mi,km) => 8.04672
+convert(100,km/h,mph) => 62.13711922
+convert(98.6,degf,degc) => 37
+convert(1,km,kg) => ! These units do not measure the same.
+tvmpmt(360,6,200000) => −1199.10105
+tvmn(6,200000,-1199.10105) => 360.0000003
+tvmrate(360,200000,-1199.10105) => 5.999999998
+1/0 => ! Divided by 0.
+ln(0) => ! There is no value.
+abs(-3) => 3
+abs(3+4i) => 5
+when(x>0,1,-1) => when(x>0, 1, −1)
+integrate(x^x,x) => integrate(x^x, x)
+solve(x^5-x-1=0,x) => x=1.167303978
+g(x):=3 => ! store is not a function.
+sin(1,2) => ! There are too many or too few parts in the brackets.
+2*[1,2;3,4] => [2, 4; 6, 8]
+identity(2) => [1, 0; 0, 1]
+conj(2+3i)+re(4i)+im(5i) => 7−3i
+solve({x^2+y^2=25,y=x+1},{x,y}) => x=−4 and y=−3 or x=3 and y=4
+solve(2x+1<7,x) => x<3
+solve(k*t=12,t) => t=4
+solve(x^2=x^2,x) => ! Every value is a solution.
+√(3+2√(2)) => 1+√(2)
+1E3+1 => 1001
+1/3.0 => 0.3333333333
+diff({x,x^2},x) => {1, 2x}
+convert(1,gal,l) => 3.785411784
+convert(9.81,m/s^2,ft/s^2) => 32.18503937
+2x=4 => 2x=4
+(2x=4)/2 => x=2
+integrate(1/x,x) => ln(x)
+sum(x^n/n!,n,0,∞) => e^x
+diff(y^2,y)|y=5 => 10
+sin(x)^2+cos(x)^2 => 1
+-3^2 => −9
+rank([1,2;2,4]) => 1
+eigenvecs([2,0;0,3]) => [1, 0; 0, 1]

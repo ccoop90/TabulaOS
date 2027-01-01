@@ -7,6 +7,7 @@ use makepad_widgets::{dvec2, Event};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
     Beacon,
+    Chronos,
     Compass,
     Courier,
     Settings,

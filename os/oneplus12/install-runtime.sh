@@ -21,15 +21,16 @@ gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gir1.2-gst-plugins-bad-1.0
 gstreamer1.0-x gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
 gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-libcamera gstreamer1.0-nice
 evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2
-gnome-online-accounts gnome-control-center gnome-calendar gnome-clocks gnome-weather
-gnome-calculator gnote thunar gir1.2-webkit2-4.1
+gir1.2-ecal-2.0 gir1.2-gweather-4.0 tzdata
+gnome-online-accounts gnome-control-center gnome-weather
+python3-sympy gnote thunar gir1.2-webkit2-4.1
 evince libreoffice libreoffice-gtk3 mousepad vlc xarchiver
 EOF
 }
 
 files() { # each with its mode and its place
     for name in native-app-host native-app-open volume-key-monitor \
-        hardware-settings clock-service courier-service vision-service almanac-service beacon-service beacon-filters compass-service; do
+        hardware-settings clock-service courier-service vision-service almanac-service beacon-service beacon-filters compass-service chronos-service abacus-service; do
         echo "0644 scripts/$name.py $RUNTIME/$name.py"
     done
     for name in Readability.js Readability-readerable.js; do

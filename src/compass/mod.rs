@@ -17,7 +17,6 @@ mod kinds;
 mod live;
 mod online;
 mod pbf;
-mod pinch;
 mod region;
 mod route;
 mod search;

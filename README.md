@@ -65,6 +65,13 @@ included in this source repository.
   service, `scripts/compass-service.py`, asks the servers (OpenFreeMap, Photon, Overpass,
   Valhalla at FOSSGIS, Transitous), fetches regions from Geofabrik, asks the modem for the
   position and speaks the directions with eSpeak NG. Live traffic by TomTom needs a key.
+- `src/chronos/`: Tabula Chronos, for the calendar, world clocks, alarms and timers, and the
+  calendar zone on Home. Its service, `scripts/chronos-service.py`, reads and changes the
+  calendars of Evolution Data Server. `scripts/clock-service.py` rings its alarms, timers and
+  reminders, whatever the shell does.
+- `src/abacus/`: Tabula Abacus, a pocket calculator that can be switched to a graphing calculator
+  with algebra. It works out curves, tables and statistics itself. Its service,
+  `scripts/abacus-service.py`, does the algebra with SymPy.
 - `src/keyboard/`: the on-screen keyboard, with corrections, next words, glide typing and
   emoji. `english.zst` is made by `os/keyboard/make-words.py` from the English word list of
   Android's LatinIME (Apache License 2.0), counts of neighbouring words in the sentences of
@@ -129,6 +136,12 @@ The Almanac tile opens the offline library; its slate shows the page read last.
 The Beacon tile opens the web browser, and so do links in other apps.
 The Compass tile opens the map, and so do links to places in other apps; its slate shows
 the next turn while a way is being followed.
+The calendar zone on Home is a part of Tabula Chronos: a tap on a day opens that day, one on
+the next event opens the event, and one on the alarm or timer at its top right opens these.
+The large clock opens the world clocks. Calendar files and `webcal:` links in other apps open
+Chronos too.
+The Abacus tile opens the calculator as it was left, as the pocket or the graphing one. Chronos and
+Abacus have slates on Home as well.
 
 ### Build and test
 
@@ -595,12 +608,13 @@ must be installed on the host; missing clients report an error when opened.
 On Ubuntu/Mint, install the Home clients with:
 
 ```sh
-sudo apt-get install thunar gnote gnome-calculator espeak-ng \
+sudo apt-get install thunar gnote python3-sympy espeak-ng \
   gir1.2-webkit2-4.1 evolution-data-server gnome-online-accounts \
   gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
+  gir1.2-ecal-2.0 gir1.2-gweather-4.0 \
   gir1.2-gst-plugins-base-1.0 gstreamer1.0-x gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
   gstreamer1.0-plugins-ugly gstreamer1.0-libav python3-xapian \
-  gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
+  gnome-control-center gnome-weather blueman
 ```
 
 `TABULA_CAMERA_SOURCE` pretends a camera, or several separated by `|`, on a machine

@@ -2174,11 +2174,11 @@ also runs without the port; its first parts are in `os/oneplus12/`:
 Home tiles launch open-source Linux clients in a contained X11 window.
 The legacy Email, CEF Browser, Music, Files, Camera/Photos, Phone/Messages,
 shared preview implementations, and built-in key-grid keyboard have been removed.
-The primary Calendar, Clock and Weather entry points launch GNOME
-clients, and Settings opens Tabula's own page, with a button for GNOME Settings.
-The old Tabula Calendar, Clock and Weather
-remain explicitly accessible on Home during the transition; they are not
-automatic fallbacks. Home, navigation and the power controls
+The primary Weather entry point launches a GNOME
+client, Calendar and Clock have become Tabula Chronos, and Settings opens Tabula's own page, with a button for GNOME Settings.
+The old Tabula Weather
+remains explicitly accessible on Home during the transition; it is not an
+automatic fallback. Home, navigation and the power controls
 remain shell features. There is no built-in keyboard fallback.
 
 ```sh
@@ -2186,28 +2186,29 @@ cargo test
 cargo run --bin mobile-os-shell
 ```
 
-Tapping the home calendar opens GNOME Calendar; tapping the time opens GNOME
-Clocks; tapping the weather widget opens GNOME Weather. The old Tabula
-calendar saves local `.ics` events and supplies Home's upcoming events;
-GNOME Calendar events are separate and do not yet populate that widget.
-Existing local files are not automatically imported. The old Tabula Clock has a
-timer and a daily alarm. `clock-service.py run` watches them: as a system service
+Home's calendar zone and its time open Tabula Chronos; tapping the weather widget opens GNOME
+Weather. `chronos-service.py` runs with the shell. It reads and changes the calendars of Evolution
+Data Server on a thread of its own, works out the reminders of the next eight days, and passes them
+on, with alarms and timers, to `clock-service.py`, which keeps all of them in `clock-service.json`.
+`clock-service.py run` watches them: as a system service
 where there is systemd, and as a part of the session on the OnePlus 12.
 `clock-service.py present` shows the alert above every app and repeats the sound until
 somebody answers or ten minutes have passed. An alert that was due while the device was
 off is only shown. Sound errors are reported. On the OnePlus 12 an alert also lights a
-dark screen, with a boot image from 2026-12-29 or later. Alarms were tested on a PC, not
-on the phone. Timers use wall-clock deadlines; clock changes
-can affect them, and a forward clock jump can skip a daily alarm.
+dark screen, with a boot image from 2026-12-29 or later. A timer's alert was
+tried on the phone with its screen on. Timers go by the time since the start of the phone and, after a restart, by the
+clock; a forward clock jump can skip an alarm.
+
+`ECalClient` needs care in three places. Its range call for all instances leaves out the days
+of a series that differ from it, so each series is asked for on its own. A day that is made to differ
+needs the time zone on its `RECURRENCE-ID`, or it is added beside the day that it should replace. And
+times of an event only name their zone, which has to be fetched from the calendar.
 "Updating the Linux userspace" below tells how an existing installation gets a
 newer shell with its helpers, services and settings.
 The Home/old Weather implementation defaults to US ZIP 97216, uses zippopotam.us and the US National Weather
 Service, and refreshes every 30 minutes. "Use my location" uses IP geolocation
 (ipwho.is) until a device location service is wired up. GNOME Weather's location
-and data are separate. GNOME Clocks does not manage existing Tabula alarms;
-use Old Clock to view, change or stop them. Its own alarms ring only while it runs:
-Back hides it, and the shell starts it behind Home if one of its alarms is on. When it
-rings while hidden, only its sound and a notification tell. All four replacement apps'
+and data are separate, and its
 handset integration remains unverified. GNOME Settings does not replace Tabula's own power and
 hardware controls. See `docs/ui-prototype.html` for a non-production interface
 mockup. The shell implements the reorganized Home, bottom navigation and a
@@ -2361,11 +2362,10 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 | COMPASS, also a slate on Home | `maps` | Tabula Compass (built into the shell); eSpeak NG (`espeak-ng`) speaks its directions |
 | FILES | `files` | Thunar (`thunar`) |
 | NOTES | `notes` | Gnote (`gnote`) |
-| CALCULATOR | `calculator` | GNOME Calculator (`gnome-calculator`) |
+| ABACUS | `calculator` | Tabula Abacus (built into the shell); SymPy (`python3-sympy`) does its algebra |
 | BEACON | `browser` | Tabula Beacon (built into the shell); WebKitGTK (`gir1.2-webkit2-4.1`) draws its pages |
 | SETTINGS, also a slate on Home | `settings` | Tabula's settings (built into the shell), with a button for GNOME Settings (`gnome-control-center`) |
-| CALENDAR | `calendar` | GNOME Calendar (`gnome-calendar`) |
-| CLOCK | `clock` | GNOME Clocks (`gnome-clocks`) |
+| CHRONOS, also the calendar zone on Home | `chronos` | Tabula Chronos (built into the shell): calendar, world clocks, alarms and timers |
 | WEATHER | `weather` | GNOME Weather (`gnome-weather`) |
 
 The tile Tabula Hardware / Power opens the same settings.
@@ -2394,9 +2394,13 @@ talks to the service itself over QRTR, with `qmi.py` of the modem's helpers. Wha
 - After that the engine came on and reported every second. Indoors it listed 38 satellites and heard three
   of them at 22 to 30 dB-Hz. A position needs four.
 
-X11's pointer follows only the first finger. For two-finger zoom, Compass opens a second connection to the
-X server while its map is shown and listens to XInput's raw touch events (`src/compass/pinch.rs`).
+X11's pointer follows only the first finger. For two-finger zoom, Compass and the graphs of Abacus
+open a second connection to the X server while they are shown and listen to XInput's raw touch events
+(`src/pinch.rs`).
 
+GNOME Calendar and GNOME Clocks are no longer installed either. Chronos uses the same calendars,
+and takes the alarms and cities of GNOME Clocks over while its settings are still there.
+Neither is GNOME Calculator; Abacus has taken its place. Its history is not taken over.
 GNOME Contacts is no longer installed. A phone that still has it also keeps
 `/usr/local/share/dbus-1/services/org.gnome.Contacts.service`, whose request is
 now refused, so nothing can open it outside the shell.

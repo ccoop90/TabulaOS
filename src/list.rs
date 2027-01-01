@@ -6,6 +6,9 @@ use makepad_widgets::*;
 /// A finger that strays further than this is scrolling.
 pub const TAP_DISTANCE: f64 = 12.0;
 
+/// How wide the right side of a row is for a fingertip.
+const SIDE: f64 = 84.0;
+
 /// Characters in one row of a long text, about a screenful.
 const PIECE: usize = 1500;
 
@@ -45,8 +48,13 @@ pub fn pointer(event: &Event) -> Option<Pointer> {
 }
 
 /// What a finger rests on, until it lets go or strays too far for a tap.
-#[derive(Default)]
 pub struct Press<T>(Option<(T, Vec2d)>);
+
+impl<T> Default for Press<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
 
 impl<T: Copy> Press<T> {
     pub fn on(&self) -> Option<T> {
@@ -191,8 +199,9 @@ pub struct SlateList {
     drawn: Vec<(usize, WidgetRef)>,
     #[rust]
     pressed: Press<usize>,
+    /// The row that was tapped, and whether on the short text at its right.
     #[rust]
-    tapped: Option<usize>,
+    tapped: Option<(usize, bool)>,
 }
 
 impl SlateList {
@@ -213,6 +222,11 @@ impl SlateList {
     }
 
     pub fn take_tap(&mut self) -> Option<usize> {
+        self.take_tap_at().map(|(row, _)| row)
+    }
+
+    /// The same for lists whose rows do something else when their right side is tapped.
+    pub fn take_tap_at(&mut self) -> Option<(usize, bool)> {
         self.tapped.take()
     }
 
@@ -220,12 +234,15 @@ impl SlateList {
         let before = self.pressed.on();
         let list = self.view.portal_list(cx, ids!(rows));
         let drawn = &self.drawn;
-        self.tapped = self.pressed.follow(pointer, |at| {
+        let tapped = self.pressed.follow(pointer, |at| {
             // A touch that stops a moving list is not meant for a row.
             let ready = !list.was_scrolling() && list.area().rect(cx).contains(at);
             let row = drawn.iter().find(|(_, row)| ready && row.area().rect(cx).contains(at))?;
             Some(row.0)
         });
+        let rect = list.area().rect(cx);
+        let side = matches!(pointer, Pointer::Up(at) if at.x > rect.pos.x + rect.size.x - SIDE);
+        self.tapped = tapped.map(|row| (row, side));
         if self.pressed.on() != before {
             self.view.redraw(cx);
         }

@@ -15,10 +15,7 @@ pub fn client_for_app(app_id: &str) -> Option<(&'static str, &'static str, &'sta
     match app_id {
         "files" => Some(("files", "Thunar", "thunar")),
         "notes" => Some(("notes", "Gnote", "gnote")),
-        "calculator" => Some(("calculator", "GNOME Calculator", "gnome-calculator")),
         "remus" => Some(("remus", "Remus", "tabula-remus")),
-        "calendar" => Some(("calendar", "GNOME Calendar", "gnome-calendar")),
-        "clock" => Some(("clock", "GNOME Clocks", "gnome-clocks")),
         "weather" => Some(("weather", "GNOME Weather", "gnome-weather")),
         "settings" => Some(("settings", "GNOME Settings", "gnome-control-center")),
         "bluetooth-settings" => {
@@ -80,14 +77,6 @@ fn app_host() -> Result<PathBuf, String> {
 fn same_app(one: &str, other: &str) -> bool {
     let program = |kind| client_for_app(kind).map(|(_, _, program)| program);
     one == other || program(one).is_some_and(|name| program(other) == Some(name))
-}
-
-const CLOCKS: &str = "clock";
-
-/// GNOME Clocks saves when an alarm rings next, if it is on. Old versions say that it is active.
-#[cfg(any(target_os = "linux", test))]
-fn alarm_is_on(alarms: &str) -> bool {
-    alarms.contains("'ring_time'") || alarms.contains("'active': <true>")
 }
 
 /// GNOME Settings runs only once. This turns the one that runs, or is still starting, to the
@@ -222,9 +211,6 @@ impl AppSession {
 pub struct NativeApps {
     sessions: std::collections::BTreeMap<&'static str, AppSession>,
     active: Option<&'static str>,
-    /// Tells whether an alarm in GNOME Clocks is on.
-    #[cfg(target_os = "linux")]
-    alarm_search: Option<Receiver<bool>>,
 }
 
 impl NativeApps {
@@ -281,33 +267,6 @@ impl NativeApps {
         session.spawn(kind, name, data_root, file)?;
         self.sessions.insert(kind, session);
         Ok(())
-    }
-
-    /// The alarms of GNOME Clocks ring only while it runs. If one is on, this starts it behind
-    /// Home, once. `bounds` is the place that it would have on screen.
-    #[cfg(target_os = "linux")]
-    pub fn keep_alarms(&mut self, data_root: &Path, bounds: Bounds) -> Result<(), String> {
-        if bounds.2 == 0 {
-            return Ok(());
-        }
-        let search = self.alarm_search.get_or_insert_with(|| {
-            let (sender, search) = mpsc::channel();
-            std::thread::spawn(move || {
-                let alarms = Command::new("gsettings").args(["get", "org.gnome.clocks", "alarms"]).output();
-                let _ = sender.send(alarms.is_ok_and(|alarms| {
-                    alarm_is_on(&String::from_utf8_lossy(&alarms.stdout))
-                }));
-            });
-            search
-        });
-        if search.try_recv() != Ok(true) || self.sessions.contains_key(CLOCKS) {
-            return Ok(());
-        }
-        self.start_client(CLOCKS, data_root)?;
-        let session = self.sessions.get_mut(CLOCKS).ok_or("The app has ended.")?;
-        // Hidden first, because it starts as soon as it has bounds.
-        session.set_backgrounded(true)?;
-        session.update_bounds(bounds)
     }
 
     /// The running app for this kind. If a link has started it inside another app, that is the
@@ -389,16 +348,6 @@ impl NativeApps {
         }
     }
 
-    /// Whether Back only hides this app. The alarms of GNOME Clocks ring only while it runs.
-    /// Another window on top of it is closed as usual.
-    pub fn stays(&mut self) -> bool {
-        self.active == Some(CLOCKS) && self.active_session().is_some_and(|session| {
-            let activity = session.geometry.as_ref()
-                .and_then(|path| std::fs::read_to_string(path.with_extension("activity")).ok());
-            activity.is_none_or(|activity| activity.ends_with("\nBack to Home"))
-        })
-    }
-
     /// Takes the app off the screen. It goes on running.
     pub fn hide(&mut self) -> Result<(), String> {
         let Some(session) = self.active.and_then(|kind| self.sessions.get_mut(kind)) else {
@@ -459,11 +408,6 @@ impl NativeApps {
         self.sessions.remove(finished.0);
         if foreground {
             self.active = None;
-        }
-        #[cfg(target_os = "linux")]
-        if finished.0 == CLOCKS && finished.1.is_ok() {
-            // It has a button to close it. An alarm that is on needs it all the same.
-            self.alarm_search = None;
         }
         Some((finished.0, foreground, finished.1))
     }
@@ -590,15 +534,12 @@ mod tests {
         for app in [
             "files",
             "notes",
-            "calculator",
-            "calendar",
-            "clock",
             "weather",
             "settings",
         ] {
             assert!(client_for_app(app).is_some(), "{app} needs a client");
         }
-        for native in ["phone", "connectivity", "music", "courier", "photos", "camera", "almanac", "browser", "maps"] {
+        for native in ["phone", "connectivity", "music", "courier", "photos", "camera", "almanac", "browser", "maps", "chronos", "calculator"] {
             assert_eq!(client_for_app(native), None);
         }
     }
@@ -618,8 +559,6 @@ mod tests {
     #[test]
     fn replacement_apps_map_to_their_gnome_clients() {
         for (id, name, executable) in [
-            ("calendar", "GNOME Calendar", "gnome-calendar"),
-            ("clock", "GNOME Clocks", "gnome-clocks"),
             ("weather", "GNOME Weather", "gnome-weather"),
             ("settings", "GNOME Settings", "gnome-control-center"),
         ] {
@@ -694,23 +633,23 @@ mod surface_tests {
     #[test]
     fn only_the_app_on_screen_is_in_the_foreground() {
         let directory = folder("foreground");
-        let (mut apps, ends) = running(&directory, &["notes", "calculator"]);
+        let (mut apps, ends) = running(&directory, &["notes", "weather"]);
         apps.show("notes").unwrap();
         assert_eq!(apps.foreground(), Some("notes"));
-        apps.show("calculator").unwrap();
+        apps.show("weather").unwrap();
         assert!(directory.join("notes.hidden").exists());
-        assert_eq!(apps.foreground(), Some("calculator"));
+        assert_eq!(apps.foreground(), Some("weather"));
         apps.request_close().unwrap();
-        assert!(directory.join("calculator.close").exists());
+        assert!(directory.join("weather.close").exists());
         assert!(!directory.join("notes.close").exists());
         // One ends behind the other, and the other one after it was sent Home.
         ends[0].send(Ok("Closed Gnote".into())).unwrap();
         assert!(matches!(apps.poll(), Some(("notes", false, Ok(_)))));
-        assert_eq!(apps.foreground(), Some("calculator"));
+        assert_eq!(apps.foreground(), Some("weather"));
         apps.hide().unwrap();
         assert_eq!(apps.foreground(), None);
-        ends[1].send(Ok("Closed GNOME Calculator".into())).unwrap();
-        assert!(matches!(apps.poll(), Some(("calculator", false, Ok(_)))));
+        ends[1].send(Ok("Closed GNOME Weather".into())).unwrap();
+        assert!(matches!(apps.poll(), Some(("weather", false, Ok(_)))));
         assert!(apps.show("notes").is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -735,7 +674,7 @@ mod surface_tests {
         apps.show("notes").unwrap();
         assert_eq!(apps.take_wanted(), None);
         let note = directory.join("notes.show");
-        for (kind, wanted) in [("files", Some("files")), ("calculator", None), ("notes", None)] {
+        for (kind, wanted) in [("files", Some("files")), ("weather", None), ("notes", None)] {
             std::fs::write(&note, kind).unwrap();
             assert_eq!(apps.take_wanted(), wanted, "{kind}");
             assert!(!note.exists());
@@ -765,81 +704,19 @@ mod surface_tests {
     #[cfg(target_os = "linux")]
     fn an_app_that_a_link_has_started_is_found_inside_the_other_one() {
         let directory = folder("inside");
-        let (apps, _ends) = running(&directory, &["calendar", "notes"]);
-        std::fs::write(directory.join("calendar.holds"), "online-accounts").unwrap();
-        std::fs::write(directory.join("notes.holds"), "calculator
+        let (apps, _ends) = running(&directory, &["remus", "notes"]);
+        std::fs::write(directory.join("remus.holds"), "online-accounts").unwrap();
+        std::fs::write(directory.join("notes.holds"), "media
 files").unwrap();
         let held = |host, name: &str| Some((host, Some(name.to_string())));
         assert_eq!(apps.running("files"), held("notes", "files"));
-        assert_eq!(apps.running("calculator"), held("notes", "calculator"));
-        assert_eq!(apps.running("settings"), held("calendar", "online-accounts"));
+        assert_eq!(apps.running("media"), held("notes", "media"));
+        assert_eq!(apps.running("settings"), held("remus", "online-accounts"));
         assert_eq!(apps.running("notes"), Some(("notes", None)));
         assert_eq!(apps.running("weather"), None);
         // It has been closed there.
         std::fs::write(directory.join("notes.holds"), "").unwrap();
         assert_eq!(apps.running("files"), None);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn back_hides_clocks_and_closes_what_lies_on_top_of_it() {
-        let directory = folder("clocks");
-        let (mut apps, _ends) = running(&directory, &["clock", "notes"]);
-        apps.show("notes").unwrap();
-        std::fs::write(directory.join("notes.activity"), "Gnote\nBack to Home").unwrap();
-        assert!(!apps.stays());
-        apps.show("clock").unwrap();
-        // It is still loading.
-        assert!(apps.stays());
-        for (activity, stays) in [
-            ("GNOME Clocks\nBack to Home", true),
-            ("Mobile browser\nBack to GNOME Clocks", false),
-        ] {
-            std::fs::write(directory.join("clock.activity"), activity).unwrap();
-            assert_eq!(apps.stays(), stays, "{activity}");
-        }
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn clocks_is_started_only_for_an_alarm_and_only_once() {
-        let directory = folder("alarms");
-        let found = |alarm| {
-            let (sender, search) = mpsc::channel();
-            sender.send(alarm).unwrap();
-            Some(search)
-        };
-        let place = (0, 0, 480, 960);
-        let (mut apps, ends) = running(&directory, &["clock"]);
-        apps.show("clock").unwrap();
-        apps.alarm_search = found(true);
-        apps.keep_alarms(&directory, place).unwrap();
-        assert!(!directory.join("clock.hidden").exists());
-        ends[0].send(Ok("Closed GNOME Clocks".into())).unwrap();
-        assert!(apps.poll().is_some());
-        // Home is not on screen yet.
-        apps.keep_alarms(&directory, (0, 0, 0, 0)).unwrap();
-        assert!(apps.alarm_search.is_none());
-        apps.alarm_search = found(false);
-        apps.keep_alarms(&directory, place).unwrap();
-        assert!(apps.sessions.is_empty());
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn clocks_comes_back_for_an_alarm_when_it_was_closed_but_not_when_it_failed() {
-        let directory = folder("closed");
-        for (end, again) in
-            [(Ok("Closed GNOME Clocks".into()), true), (Err("window lost".into()), false)]
-        {
-            let (mut apps, ends) = running(&directory, &["clock"]);
-            apps.alarm_search = Some(mpsc::channel().1);
-            ends[0].send(end).unwrap();
-            assert!(apps.poll().is_some());
-            assert_eq!(apps.alarm_search.is_none(), again);
-        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -857,23 +734,5 @@ files").unwrap();
         std::fs::create_dir(&runtime).unwrap();
         assert_eq!(note_folder(Some(runtime.clone()), &data), Ok(runtime));
         std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn an_alarm_counts_only_while_it_is_on() {
-        for on in [
-            "[{'name': <''>, 'hour': <7>, 'minute': <30>, 'ring_time': <'2026-12-30T07:30:00-05'>, 'days': <@ai []>}]",
-            "[{'name': <''>, 'active': <true>, 'hour': <7>, 'minute': <30>, 'days': <[0, 1]>}]",
-        ] {
-            assert!(alarm_is_on(on), "{on}");
-        }
-        for off in [
-            "[{'name': <''>, 'hour': <7>, 'minute': <30>, 'days': <@ai []>}]",
-            "[{'name': <''>, 'active': <false>, 'hour': <7>, 'minute': <30>, 'days': <[0, 1]>}]",
-            "@aa{sv} []",
-            "",
-        ] {
-            assert!(!alarm_is_on(off), "{off}");
-        }
     }
 }

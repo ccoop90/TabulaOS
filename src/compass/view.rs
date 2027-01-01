@@ -1,7 +1,7 @@
 //! The map on screen: a painted picture that slides under the finger until the next one is ready.
 
 use super::draw::{Job, Line, Painter, Picture, View, LEAST_ZOOM, MOST_ZOOM};
-use super::pinch::Listener;
+use crate::pinch::Listener;
 use super::region::{Bounds, Region, Spot};
 use super::tiles;
 use crate::list::{Pointer, TAP_DISTANCE};

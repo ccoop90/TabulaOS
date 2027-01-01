@@ -226,6 +226,7 @@ fn kind_of(path: &Path) -> Option<&'static str> {
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi"
         | "3gp" => "vision",
         "mp3" | "ogg" | "oga" | "opus" => "media",
+        "ics" => "calendar",
         "zip" | "tar" | "gz" | "tgz" => "archive",
         "doc" | "docx" | "odt" | "rtf" | "xls" | "xlsx" | "ods" | "ppt" | "pptx" | "odp" => "office",
         _ => return None,
@@ -1124,7 +1125,7 @@ mod tests {
     #[test]
     fn files_open_in_the_same_apps_as_from_elsewhere() {
         let opener = include_str!("../../scripts/native-app-open.py");
-        for (name, kind) in [("a.PDF", "pdf"), ("b.jpg", "vision"), ("c.zip", "archive"), ("d.odt", "office")] {
+        for (name, kind) in [("a.PDF", "pdf"), ("b.jpg", "vision"), ("c.zip", "archive"), ("e.ics", "calendar"), ("d.odt", "office")] {
             assert_eq!(kind_of(Path::new(name)), Some(kind));
             assert!(opener.contains(&format!("\"{kind}\": \".")), "{kind}");
         }

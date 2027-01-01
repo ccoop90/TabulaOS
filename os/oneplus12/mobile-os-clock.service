@@ -1,5 +1,5 @@
 [Unit]
-Description=Mobile OS clock scheduler
+Description=Tabula Chronos alarms, timers and reminders
 After=local-fs.target
 
 [Service]

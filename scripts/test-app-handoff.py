@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -70,19 +72,20 @@ class AppHandoffTests(unittest.TestCase):
         )
 
     def test_nested_handoffs_keep_the_callers_window_in_the_stack(self):
-        names = {10: "GNOME Calendar", 20: "Thunar"}
-        owners = {"calendar": 10, "files": 20, "event": 10}
-        self.assertEqual(host.navigation_activity(["calendar"], owners, names),
-                         "GNOME Calendar\nBack to Home")
-        self.assertEqual(host.navigation_activity(["calendar", "files"], owners, names),
-                         "Thunar\nBack to GNOME Calendar")
-        self.assertEqual(host.navigation_activity(["calendar", "files", "event"], owners, names),
-                         "GNOME Calendar\nBack to Thunar")
+        names = {10: "Gnote", 20: "Thunar"}
+        owners = {"notes": 10, "files": 20, "event": 10}
+        self.assertEqual(host.navigation_activity(["notes"], owners, names),
+                         "Gnote\nBack to Home")
+        self.assertEqual(host.navigation_activity(["notes", "files"], owners, names),
+                         "Thunar\nBack to Gnote")
+        self.assertEqual(host.navigation_activity(["notes", "files", "event"], owners, names),
+                         "Gnote\nBack to Thunar")
 
     def test_web_and_mail_uris_keep_query_and_callback_bytes(self):
         for uri, kind in (
             ("https://example.com/auth?state=a%2Bb&redirect_uri=http%3A%2F%2F127.0.0.1%3A3210", "browser"),
             ("mailto:test@example.com?subject=Hello%20there", "email"),
+            ("webcal://example.com/holidays.ics?lang=en", "calendar"),
             ("tel:+15550100", "calls"),
             ("sms:+15550100?body=Hello", "messages"),
             ("sms:?body=Meet%20me", "messages"),
@@ -167,7 +170,8 @@ class AppHandoffTests(unittest.TestCase):
             photo.write_bytes(b"x")
             request = host.app_open.request_for(photo.as_uri())
             self.assertEqual(request, {"kind": "vision", "file": str(photo)})
-            for suffix, kind in ((".mp4", "vision"), (".webm", "vision"), (".mp3", "media")):
+            for suffix, kind in ((".mp4", "vision"), (".webm", "vision"), (".mp3", "media"),
+                                 (".ics", "calendar")):
                 path = photo.with_suffix(suffix)
                 path.write_bytes(b"x")
                 self.assertEqual(host.app_open.request_for(str(path))["kind"], kind)
@@ -195,9 +199,14 @@ class AppHandoffTests(unittest.TestCase):
                               (folder / "mobileos-mimeapps.list").read_text(), re.M)
         self.assertEqual(sorted(types), sorted(defaults))
         kinds = host.app_open.FILE_KINDS
-        for extension in kinds:
+        # Without the types that somebody has added for themselves.
+        guess = "import sys; from gi.repository import Gio; " \
+                "print(*(Gio.content_type_guess('file' + name, None)[0] for name in sys.argv[1:]), sep='\\n')"
+        found = subprocess.run([sys.executable, "-c", guess, *kinds], capture_output=True, text=True, check=True,
+                               env={**os.environ, "XDG_DATA_HOME": "/nonexistent"}).stdout.split()
+        for extension, kind in zip(kinds, found, strict=True):
             with self.subTest(extension):
-                self.assertIn(host.Gio.content_type_guess("file" + extension, None)[0], types)
+                self.assertIn(kind, types)
         library = re.search(r"fn kind_of.*?_ => None", (ROOT / "src/vision/library.rs").read_text(), re.S)[0]
         self.assertEqual({"." + name for name in re.findall(r'"(\w+)"', library)},
                          {extension for extension, kind in kinds.items() if kind == "vision"})

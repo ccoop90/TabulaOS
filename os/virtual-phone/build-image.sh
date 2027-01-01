@@ -32,11 +32,19 @@ if ! grep -a -q '/usr/local/lib/mobile-os-shell/assets' "$binary"; then
     exit 1
 fi
 for app in Xorg xinit openbox dunst xdotool wmctrl paplay espeak-ng nmcli bluetoothctl mmcli blueman-manager thunar \
-    gnote gnome-calculator gnome-control-center gnome-calendar gnome-clocks gnome-weather; do
+    gnote gnome-control-center gnome-weather; do
     command -v "$app" >/dev/null || { echo "error: missing app/runtime $app" >&2; exit 1; }
 done
 /usr/bin/python3 -c 'import gi; gi.require_version("WebKit2", "4.1")' || {
     echo "error: Beacon requires WebKitGTK 4.1 with its Python bindings (gir1.2-webkit2-4.1)" >&2
+    exit 1
+}
+/usr/bin/python3 -c 'import gi; gi.require_version("ECal", "2.0"); gi.require_version("GWeather", "4.0")' || {
+    echo "error: Chronos requires gir1.2-ecal-2.0 and gir1.2-gweather-4.0" >&2
+    exit 1
+}
+/usr/bin/python3 -c 'import sympy' || {
+    echo "error: Abacus requires python3-sympy" >&2
     exit 1
 }
 [[ -x /usr/bin/paplay ]] || { echo "error: /usr/bin/paplay is missing (pulseaudio-utils)" >&2; exit 1; }

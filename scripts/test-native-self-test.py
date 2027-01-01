@@ -30,9 +30,9 @@ class SelfTestTests(unittest.TestCase):
             (self.notes / "surface-7-files.activity").write_text("Thunar\nBack to Home")
 
         self_test.open_app(Mock(tap=tap), "files", (0, 0))
-        self_test.open_app(Mock(), "clock", (0, 0))
+        self_test.open_app(Mock(), "notes", (0, 0))
         self.assertRegex(self.reports[0], "^files: window after")
-        self.assertRegex(self.reports[1], "^clock: DID NOT OPEN")
+        self.assertRegex(self.reports[1], "^notes: DID NOT OPEN")
 
     def test_the_notes_are_where_the_session_has_them(self):
         session = (PHONE / "native-session.sh").read_text()
@@ -40,16 +40,16 @@ class SelfTestTests(unittest.TestCase):
         self.assertIn('XDG_RUNTIME_DIR="$runtime"', session)
 
     def test_a_wrong_name_is_skipped_and_old_notes_are_removed(self):
-        old = self.notes / "surface-1-clock.activity"
-        old.write_text("GNOME Clocks\nBack to Home")
+        old = self.notes / "surface-1-notes.activity"
+        old.write_text("Gnote\nBack to Home")
         opened = []
         with patch.multiple(self_test, Gdk=DEFAULT, Finger=DEFAULT, shell_window=DEFAULT,
                             check_processor=DEFAULT, check_panel=DEFAULT, check_network=DEFAULT,
                             go_home=DEFAULT, open_all_apps=Mock(return_value=0.0),
                             open_app=lambda _finger, app, _tap: opened.append((app, old.exists()))), \
-                patch.dict(os.environ, TABULA_SELF_TEST="email,clock"):
+                patch.dict(os.environ, TABULA_SELF_TEST="email,notes"):
             self_test.run()
-        self.assertEqual(opened, [("clock", False)])
+        self.assertEqual(opened, [("notes", False)])
         self.assertTrue(any(line.startswith("email: SKIPPED") for line in self.reports))
 
 
