@@ -373,6 +373,24 @@ class MobileDataTests(unittest.IsolatedAsyncioTestCase):
         await self.switch(state="no service")
         self.assertTrue(self.said("could not follow the mobile network"))
 
+    async def test_a_modem_that_does_not_know_the_network_yet(self):
+        for news in True, False:
+            with self.subTest(news=news), mock.patch.object(
+                    mobile_data.MobileData, "ASK_AGAIN", 60 if news else 0.01):
+                self.modem.stop()
+                self.modem.answers[NAS, 0x24] = lambda fields: (74,)
+                self.modem.restart()
+                await self.switch(state="no service")
+                await self.settle(0.05)
+                self.assertEqual(len([line for line in self.log if "cannot tell" in line]), 1)
+                self.log.clear()
+                if news:
+                    self.network()
+                else:
+                    self.modem.answers[NAS, 0x24] = lambda fields: serving()
+                await self.until("connected")
+                await self.switch(on=False, state="off")
+
     async def test_a_modem_that_was_too_busy_to_tell_about_the_network(self):
         self.modem.stop()
 

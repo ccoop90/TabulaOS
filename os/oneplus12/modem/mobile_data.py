@@ -132,6 +132,7 @@ class MobileData:
     PATH = 16  # its number on the data path. Calls and texts have those below.
     SETTLE = 3  # seconds after the loss of Wi-Fi, because it can come back at once
     PATIENCE = 15  # seconds for the second kind of address, once the first one works
+    ASK_AGAIN = 10  # seconds after the modem could not tell about the network
     RETRIES = 5, 15, 60, 300
 
     def __init__(self, modem, say, tunnel=Tunnel):
@@ -251,14 +252,25 @@ class MobileData:
 
     async def watch_network(self):
         changed = asyncio.Event()
+        problem = None
         try:
             with contextlib.closing(
                     await self.modem.client(NAS, lambda message, fields: changed.set())) as client:
                 await client.ask(0x03, field(0x13, "B", 1))
                 while True:
                     changed.clear()
-                    self.look_at_network(await client.ask(SERVING_NETWORK))
-                    await changed.wait()
+                    before, problem, fields = problem, None, {}
+                    try:
+                        fields = await client.ask(SERVING_NETWORK)
+                    except Refused as error:
+                        # Right after its start, the modem does not know the network yet.
+                        problem = str(error)
+                        if problem != before:
+                            self.say(f"the modem cannot tell about the network yet: {problem}")
+                    self.look_at_network(fields)
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(self.ASK_AGAIN if problem else None):
+                            await changed.wait()
         except (Refused, ValueError) as error:
             self.say(f"could not follow the mobile network: {error}")
         finally:
