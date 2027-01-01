@@ -19,9 +19,7 @@
  * Xorg and the desktop draw on theirs. The panel switches to the desktop once
  * Home has been drawn, so nothing half-finished is ever visible.
  *
- * Touch: the panel reports BTN_TOOL_FINGER, which makes the evdev driver treat
- * it as a laptop touchpad. The kernel marks it as a direct device, so hide that
- * one key and let the driver configure a touchscreen.
+ * Touch: see touch-oneplus12.c, which is built into the same library.
  */
 #define _GNU_SOURCE
 #include "boot-animation.h"
@@ -30,7 +28,6 @@
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
 #include <fcntl.h>
-#include <linux/input.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -79,26 +76,6 @@ struct property *drmModeGetProperty(int fd, uint32_t id) {
     }
     release(property);
     return NULL;
-}
-
-int libevdev_has_event_code(const void *device, unsigned int type, unsigned int code) {
-    static int (*has_code)(const void *, unsigned int, unsigned int);
-    static int (*has_property)(const void *, unsigned int);
-    if (has_code == NULL) {
-        void *library = dlopen("libevdev.so.2", RTLD_LAZY);
-        if (library != NULL) {
-            has_property = dlsym(library, "libevdev_has_property");
-            has_code = dlsym(library, "libevdev_has_event_code");
-        }
-    }
-    if (has_code == NULL || has_property == NULL) {
-        return 0;
-    }
-    if (type == EV_KEY && code == BTN_TOOL_FINGER
-        && has_property(device, INPUT_PROP_DIRECT)) {
-        return 0;
-    }
-    return has_code(device, type, code);
 }
 
 static double now(void) {

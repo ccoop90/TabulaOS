@@ -23,8 +23,8 @@ trap 'rm -rf "$BUILD"' EXIT
 "$CC" -s -O2 -Wall -Wextra -o "$BUILD/wifi-address" "$SCRIPT_DIR/wifi-address.c"
 "$CC" -shared -fPIC -s -O2 -Wall -Wextra -Wa,-I"$SCRIPT_DIR" \
     -o "$BUILD/xorg-oneplus12.so" \
-    "$SCRIPT_DIR/xorg-oneplus12.c" "$SCRIPT_DIR/boot-animation.c" \
-    "$SCRIPT_DIR/display.c" -ldl -lpthread -lm
+    "$SCRIPT_DIR/xorg-oneplus12.c" "$SCRIPT_DIR/touch-oneplus12.c" \
+    "$SCRIPT_DIR/boot-animation.c" "$SCRIPT_DIR/display.c" -ldl -lpthread -lm
 for name in llvm-oneplus12 shm-oneplus12 wpa-oneplus12; do
     "$CC" -shared -fPIC -s -O2 -Wall -Wextra -o "$BUILD/$name.so" "$SCRIPT_DIR/$name.c" -ldl
 done
