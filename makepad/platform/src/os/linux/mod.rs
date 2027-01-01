@@ -46,6 +46,7 @@ pub(crate) mod va_dmabuf_modifier;
 pub mod libc_sys;
 pub mod module_loader;
 pub mod opengl;
+pub(crate) mod repaint;
 #[cfg(use_vulkan)]
 pub mod vulkan;
 #[cfg(use_vulkan)]

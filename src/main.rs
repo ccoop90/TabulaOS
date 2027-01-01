@@ -192,7 +192,31 @@ script_mod! {
         }
     }
 
-    let SlateTile = Button{
+    // The stock button can have gradients, four different corners and a spinner, and its shader works all of
+    // that out for every pixel. This one draws what the stock one draws for a plain rectangle with a line
+    // around it, pixel for pixel, with a fraction of the work. The phone has no graphics processor to do it.
+    let PlainButton = Button{
+        draw_bg +: {
+            pixel: fn() {
+                let at = self.pos * self.rect_size
+                let smooth = Sdf2d.viewport(at).aa
+                let half = self.rect_size * 0.5
+                let out = abs(at - half) - half + vec2(self.border_size, self.border_size)
+                // How far outside the line's middle: below zero within it.
+                let far = min(max(out.x, out.y), 0.0) + length(max(out, vec2(0.0, 0.0)))
+                let face = mix(mix(mix(mix(self.color, self.color_focus, self.focus),
+                    self.color_hover, self.hover), self.color_down, self.down), self.color_disabled, self.disabled)
+                let line = mix(mix(mix(mix(self.border_color, self.border_color_focus, self.focus),
+                    self.border_color_hover, self.hover), self.border_color_down, self.down),
+                    self.border_color_disabled, self.disabled)
+                let on_line = clamp((self.border_size - abs(far)) * smooth, 0.0, 1.0)
+                let below = vec4(face.rgb * face.a, face.a) * clamp(-far * smooth, 0.0, 1.0)
+                return vec4(line.rgb * line.a, line.a) * on_line + below * (1.0 - line.a * on_line)
+            }
+        }
+    }
+
+    let SlateTile = PlainButton{
         grab_key_focus: false
         reset_hover_on_click: true
         width: Fill
@@ -345,7 +369,9 @@ script_mod! {
         }
     }
 
-    let ClockLink = Button{
+    let ClockLink = PlainButton{
+        // With the keyboard's attention it would lie on a grey field with grey digits until something else is touched.
+        grab_key_focus: false
         width: Fill
         height: 96
         padding: 0
@@ -365,7 +391,7 @@ script_mod! {
         }
     }
 
-    let CalendarOpenButton = Button{
+    let CalendarOpenButton = PlainButton{
         reset_hover_on_click: true
         width: Fill
         height: 48
@@ -594,10 +620,10 @@ script_mod! {
         span: vec2(1.0, 1.0)
         empty: uniform(RemusPanel)
         line: uniform(SlateAmber)
-        pixel: fn() {
-            if self.shown < 0.5 {
-                return self.empty
-            }
+        // Where in the picture a point lies: worked out for the corners, not again for each of a million points.
+        at: varying(vec2f)
+        vertex: fn() {
+            self.vertex_pos = self.clip_and_transform_vertex(self.rect_pos, self.rect_size)
             let mut at = self.pos
             if self.mirror > 0.5 {
                 at = vec2(1.0 - at.x, at.y)
@@ -609,7 +635,13 @@ script_mod! {
             } else if self.turn > 0.5 {
                 at = vec2(at.y, 1.0 - at.x)
             }
-            let color = self.picture.sample_as_bgra(self.from + at * self.span)
+            self.at = self.from + at * self.span
+        }
+        pixel: fn() {
+            if self.shown < 0.5 {
+                return self.empty
+            }
+            let color = self.picture.sample_as_bgra(self.at)
             let edge = min(self.pos, vec2(1.0, 1.0) - self.pos) * self.rect_size
             if self.pressed > 0.5 && min(edge.x, edge.y) < 3.0 {
                 return self.line
@@ -651,7 +683,6 @@ script_mod! {
     mod.widgets.VisionStage = set_type_default() do mod.widgets.VisionStageBase{
         width: Fill
         height: Fill
-        draw_back +: {color: ShellBg}
         draw_play +: {
             surface: uniform(SlateAmber)
             ink: uniform(ShellBg)
@@ -785,7 +816,6 @@ script_mod! {
                         visible: false
                         width: Fill height: 28 flow: Right
                         padding: Inset{left: 12 right: 12}
-                        show_bg: true draw_bg.color: ShellToolbar
                         View{width: Fill height: Fill}
                         status_battery := Label{
                             width: Fit height: Fill align: Align{y: 0.5}
@@ -803,8 +833,6 @@ script_mod! {
                         flow: Down
                         spacing: 8
                         padding: 16
-                        show_bg: true
-                        draw_bg.color: ShellBg
 
                         // Zone A stays outside the independently scrolling app area.
                         header := View{
@@ -819,11 +847,17 @@ script_mod! {
                                 flow: Down
                                 spacing: 2
 
-                                time_label := ClockLink{
-                                    text: "9:41 AM"
-                                    draw_text +: {
-                                        color: ShellText
-                                        text_style: theme.font_regular{font_size: 64}
+                                // Glyphs of this size are worked out from their curves for every pixel. Without a
+                                // graphics processor that costs more than the tiles below together, so the clock
+                                // is kept as a picture and drawn anew only when it changes.
+                                CachedView{
+                                    width: Fill height: Fit
+                                    time_label := ClockLink{
+                                        text: "9:41 AM"
+                                        draw_text +: {
+                                            color: ShellText
+                                            text_style: theme.font_regular{font_size: 64}
+                                        }
                                     }
                                 }
                                 home_date := Label{
@@ -839,8 +873,6 @@ script_mod! {
                             flow: Down
                             spacing: 8
                             padding: 16
-                            show_bg: true
-                            draw_bg.color: ShellBg
                             visible: false
 
                             calendar_app_panel := View{
@@ -1481,201 +1513,207 @@ script_mod! {
                                 text_style: theme.font_bold{font_size: 11}
                             }
                         }
-                        apps_scroll := ScrollYView{
-                            width: Fill
-                            height: Fill
-                            flow: Down
-                            spacing: 8
-                            clip_y: true
-                            scroll_bars.scroll_bar_y.show_handle: false
-                            scroll_bars.scroll_bar_y.mouse_drag_children: true
-                            utility_status := Label{
+                        // The list is drawn in a batch of its own. A list that moves asks everything in its batch
+                        // to be drawn anew, and in the page's batch that would be the kept clock too.
+                        apps_frame := View{
+                            width: Fill height: Fill
+                            new_batch: true
+                            apps_scroll := ScrollYView{
                                 width: Fill
-                                height: Fit
-                                max_lines: 8
-                                text: ""
-                                draw_text +: {
-                                    color: ShellText
-                                    text_style: theme.font_regular{font_size: 10}
-                                }
-                            }
-                            first_run := View{
-                                visible: false
-                                width: Fill height: Fit flow: Down spacing: 8
-                                Label{width: Fill height: Fit text: "WELCOME TO TABULA"}
-                                Label{
-                                    width: Fill height: Fit max_lines: 20
-                                    text: "Before relying on this device, verify the date and time zone, secure account access, and connect to a trusted network in Settings. Phone hardware and emergency calls are not yet verified. No settings are changed automatically."
-                                }
-                                first_run_status := Label{width: Fill height: Fit max_lines: 8 text: ""}
-                                first_run_settings := PhoneActionButton{text: "Open Settings"}
-                                first_run_continue := PhoneActionButton{text: "I have read this"}
-                            }
-                            home_slates := View{
-                                width: Fill height: Fit flow: Down spacing: 8
-                                courier_slate := View{width: Fill height: 180 flow: Overlay
-                                    slate_courier := SlateCommunication{text: "COURIER\nCalls, texts,\nemail and contacts"}
-                                    IconPlace{courier_icon := SlateIcon{}}
-                                }
-                                slate_ambient := View{width: Fill height: 180 flow: Right spacing: 8
-                                    slate_weather := SlateTile{
-                                        text: "WEATHER\nLoading..."
-                                        draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
-                                    }
-                                    View{width: Fill height: Fill flow: Overlay
-                                        slate_audio := SlateTile{
-                                            text: "ZEPHYR\nMusic"
-                                            draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
-                                        }
-                                        IconPlace{
-                                            align: Align{x: 1.0 y: 1.0} padding: Inset{right: 10 bottom: 6}
-                                            zephyr_icon := SlateIcon{width: 116 height: 116}
-                                        }
+                                height: Fill
+                                flow: Down
+                                spacing: 8
+                                clip_y: true
+                                scroll_bars.scroll_bar_y.show_handle: false
+                                scroll_bars.scroll_bar_y.mouse_drag_children: true
+                                utility_status := Label{
+                                    width: Fill
+                                    height: Fit
+                                    max_lines: 8
+                                    text: ""
+                                    draw_text +: {
+                                        color: ShellText
+                                        text_style: theme.font_regular{font_size: 10}
                                     }
                                 }
-                                View{width: Fill height: 96 flow: Overlay
-                                    slate_remus := SlateCommunication{text: "REMUS"}
-                                    IconPlace{remus_icon := SlateIcon{width: 80 height: 80}}
-                                }
-                                View{
-                                    width: Fill height: 144 flow: Overlay
-                                    slate_settings := SlateTile{text: "SETTINGS"}
-                                    // Over the button, which still gets every tap.
-                                    View{
-                                        width: Fill height: Fill flow: Down spacing: 12
-                                        padding: Inset{left: 14 right: 14 top: 44 bottom: 0}
-                                        View{
-                                            width: Fill height: Fit flow: Right spacing: 8
-                                            radio_wifi := RadioState{name +: {text: "Wi-Fi"}}
-                                            radio_signal := RadioState{name +: {text: "Signal"}}
-                                            radio_data := RadioState{name +: {text: "Mobile data"}}
-                                            radio_roaming := RadioState{name +: {text: "Roaming"}}
-                                        }
-                                        View{
-                                            width: Fill height: Fit flow: Right spacing: 8
-                                            radio_bluetooth := RadioState{name +: {text: "Bluetooth"}}
-                                            radio_nfc := RadioState{name +: {text: "NFC"}}
-                                            radio_airplane := RadioState{name +: {text: "Airplane mode"}}
-                                            View{width: Fill height: 1}
-                                        }
-                                    }
-                                }
-                                vision_slate := View{width: Fill height: 180 flow: Overlay
-                                    slate_gallery := PassiveSlate{text: "VISION\nPhotos & videos"}
-                                    IconPlace{vision_icon := SlateIcon{}}
-                                }
-                                slate_all_apps := PassiveSlate{height: 56 text: "ALL APPS  →"}
-                            }
-                                power_settings := View{
+                                first_run := View{
                                     visible: false
                                     width: Fill height: Fit flow: Down spacing: 8
-                                    Label{width: Fill height: Fit text: "SETTINGS"}
-                                    battery_percentage_toggle := PhoneActionButton{text: "Battery percentage: Off"}
-                                    system_settings := PhoneActionButton{text: "GNOME Settings"}
-                                    settings_refresh := PhoneActionButton{text: "Refresh hardware status"}
-                                    settings_result := Label{width: Fill height: Fit max_lines: 80 text: "Actions require supported drivers and authorized system services."}
-                                    Label{width: Fill height: Fit text: "WI-FI"}
-                                    View{width: Fill height: 48 flow: Right spacing: 8
-                                        wifi_on := PhoneActionButton{text: "On"}
-                                        wifi_off := PhoneActionButton{text: "Off"}
-                                        wifi_scan := PhoneActionButton{text: "Scan"}
+                                    Label{width: Fill height: Fit text: "WELCOME TO TABULA"}
+                                    Label{
+                                        width: Fill height: Fit max_lines: 20
+                                        text: "Before relying on this device, verify the date and time zone, secure account access, and connect to a trusted network in Settings. Phone hardware and emergency calls are not yet verified. No settings are changed automatically."
                                     }
-                                    settings_ssid := AppTextInput{width: Fill empty_text: "Network name (SSID) from Scan"}
-                                    settings_wifi_password := AppTextInput{width: Fill is_password: true empty_text: "WPA password (blank for saved / open network)"}
-                                    View{width: Fill height: 48 flow: Right spacing: 8
-                                        wifi_connect := PhoneActionButton{text: "Connect"}
-                                        wifi_disconnect := PhoneActionButton{text: "Disconnect"}
-                                    }
-                                    wifi_answer := SettingsAnswer{}
-                                    Label{width: Fill height: Fit text: "BLUETOOTH"}
-                                    View{width: Fill height: 48 flow: Right spacing: 8
-                                        bluetooth_on := PhoneActionButton{text: "On"}
-                                        bluetooth_off := PhoneActionButton{text: "Off"}
-                                        bluetooth_scan := PhoneActionButton{text: "Scan"}
-                                    }
-                                    settings_bluetooth_address := AppTextInput{width: Fill empty_text: "Paired device address (AA:BB:CC:DD:EE:FF)"}
-                                    View{width: Fill height: 48 flow: Right spacing: 8
-                                        bluetooth_connect := PhoneActionButton{text: "Connect"}
-                                        bluetooth_disconnect := PhoneActionButton{text: "Disconnect"}
-                                    }
-                                    bluetooth_pairing := PhoneActionButton{text: "Pair devices (PIN confirmation)"}
-                                    bluetooth_answer := SettingsAnswer{}
-                                    Label{width: Fill height: Fit text: "EMAIL ACCOUNTS"}
-                                    email_accounts := PhoneActionButton{text: "Online accounts (browser sign-in)"}
-                                    accounts_answer := SettingsAnswer{}
-                                    Label{width: Fill height: Fit text: "CELLULAR / SIM"}
-                                    View{width: Fill height: 48 flow: Right spacing: 8
-                                        cellular_on := PhoneActionButton{text: "Radio on"}
-                                        cellular_off := PhoneActionButton{text: "Radio off"}
-                                    }
-                                    cellular_answer := SettingsAnswer{}
-                                    Label{width: Fill height: Fit text: "MOBILE DATA"}
-                                    Label{width: Fill height: Fit max_lines: 4 text: "Used only without Wi-Fi, and never while roaming. Your carrier may charge for it."}
-                                    View{width: Fill height: 48 flow: Right spacing: 8
-                                        data_on := PhoneActionButton{text: "On"}
-                                        data_off := PhoneActionButton{text: "Off"}
-                                    }
-                                    data_answer := SettingsAnswer{}
-                                    settings_apn := AppTextInput{width: Fill empty_text: "Carrier APN (only if On does not work)"}
-                                    Label{width: Fill height: Fit text: "DISPLAY / AUDIO"}
-                                    settings_brightness := AppTextInput{width: Fill empty_text: "Brightness percent (1-100)"}
-                                    brightness_apply := PhoneActionButton{text: "Set brightness"}
-                                    settings_volume := AppTextInput{width: Fill empty_text: "Speaker volume percent (0-100)"}
-                                    volume_apply := PhoneActionButton{text: "Set volume"}
-                                    View{width: Fill height: 48 flow: Right spacing: 8
-                                        speaker_mute := PhoneActionButton{text: "Toggle speaker mute"}
-                                        mic_mute := PhoneActionButton{text: "Toggle mic mute"}
-                                    }
-                                    display_answer := SettingsAnswer{}
-                                    Label{width: Fill height: Fit text: "DEVICE POWER"}
-                                    View{width: Fill height: 84 flow: Right spacing: 8
-                                        restart_device := UtilityTile{text: "Restart"}
-                                        shutdown_device := UtilityTile{text: "Shut down"}
-                                    }
-                                    power_status := Label{width: Fill height: Fit text: "Choose an action. Unsaved work may be lost."}
-                                    View{width: Fill height: 84 flow: Right spacing: 8
-                                        confirm_power := UtilityTile{text: "Confirm"}
-                                        cancel_power := UtilityTile{text: "Cancel"}
-                                    }
-                                    Label{width: Fill height: Fit text: "HARDWARE STATUS"}
-                                    hardware_status := Label{width: Fill height: Fit max_lines: 100 text: "Hardware status has not been read."}
+                                    first_run_status := Label{width: Fill height: Fit max_lines: 8 text: ""}
+                                    first_run_settings := PhoneActionButton{text: "Open Settings"}
+                                    first_run_continue := PhoneActionButton{text: "I have read this"}
                                 }
-                            app_tiles := View{visible: false width: Fill height: Fit flow: Down spacing: 8
-                            View{width: Fill height: 68 flow: Right spacing: 12
-                                courier_button := UtilityTile{text: "COURIER"}
-                                browser_button := UtilityTile{text: "BROWSER"}
-                                camera_button := UtilityTile{text: "CAMERA"}
-                            }
-                            View{width: Fill height: 68 flow: Right spacing: 12
-                                photos_button := UtilityTile{text: "VISION"}
-                                maps_button := UtilityTile{text: "MAPS"}
-                                music_button := UtilityTile{text: "ZEPHYR"}
-                            }
-                            View{width: Fill height: 68 flow: Right spacing: 12
-                                calendar_button := UtilityTile{text: "CALENDAR"}
-                                clock_button := UtilityTile{text: "CLOCK"}
-                                weather_button := UtilityTile{text: "WEATHER"}
-                            }
-                            View{width: Fill height: 68 flow: Right spacing: 12
-                                files_button := UtilityTile{text: "FILES"}
-                                notes_button := UtilityTile{text: "NOTES"}
-                                calculator_button := UtilityTile{text: "CALCULATOR"}
-                            }
-                            View{width: Fill height: 68 flow: Right spacing: 12
-                                settings_button := UtilityTile{text: "SETTINGS"}
-                                View{width: Fill height: Fill}
-                                View{width: Fill height: Fill}
-                            }
-                            Label{
-                                width: Fill height: Fit max_lines: 8
-                                text: "Previous Tabula data and alarms are separate from GNOME apps. Home calendar and weather still use Tabula data."
-                            }
-                            View{width: Fill height: 68 flow: Right spacing: 12
-                                legacy_calendar := UtilityTile{text: "OLD CALENDAR"}
-                                legacy_clock := UtilityTile{text: "OLD CLOCK"}
-                                legacy_weather := UtilityTile{text: "OLD WEATHER"}
-                            }
-                            legacy_settings := UtilityTile{text: "TABULA HARDWARE / POWER"}
+                                home_slates := View{
+                                    width: Fill height: Fit flow: Down spacing: 8
+                                    courier_slate := View{width: Fill height: 180 flow: Overlay
+                                        slate_courier := SlateCommunication{text: "COURIER\nCalls, texts,\nemail and contacts"}
+                                        IconPlace{courier_icon := SlateIcon{}}
+                                    }
+                                    slate_ambient := View{width: Fill height: 180 flow: Right spacing: 8
+                                        slate_weather := SlateTile{
+                                            text: "WEATHER\nLoading..."
+                                            draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
+                                        }
+                                        View{width: Fill height: Fill flow: Overlay
+                                            slate_audio := SlateTile{
+                                                text: "ZEPHYR\nMusic"
+                                                draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
+                                            }
+                                            IconPlace{
+                                                align: Align{x: 1.0 y: 1.0} padding: Inset{right: 10 bottom: 6}
+                                                zephyr_icon := SlateIcon{width: 116 height: 116}
+                                            }
+                                        }
+                                    }
+                                    View{width: Fill height: 96 flow: Overlay
+                                        slate_remus := SlateCommunication{text: "REMUS"}
+                                        IconPlace{remus_icon := SlateIcon{width: 80 height: 80}}
+                                    }
+                                    View{
+                                        width: Fill height: 144 flow: Overlay
+                                        slate_settings := SlateTile{text: "SETTINGS"}
+                                        // Over the button, which still gets every tap.
+                                        View{
+                                            width: Fill height: Fill flow: Down spacing: 12
+                                            padding: Inset{left: 14 right: 14 top: 44 bottom: 0}
+                                            View{
+                                                width: Fill height: Fit flow: Right spacing: 8
+                                                radio_wifi := RadioState{name +: {text: "Wi-Fi"}}
+                                                radio_signal := RadioState{name +: {text: "Signal"}}
+                                                radio_data := RadioState{name +: {text: "Mobile data"}}
+                                                radio_roaming := RadioState{name +: {text: "Roaming"}}
+                                            }
+                                            View{
+                                                width: Fill height: Fit flow: Right spacing: 8
+                                                radio_bluetooth := RadioState{name +: {text: "Bluetooth"}}
+                                                radio_nfc := RadioState{name +: {text: "NFC"}}
+                                                radio_airplane := RadioState{name +: {text: "Airplane mode"}}
+                                                View{width: Fill height: 1}
+                                            }
+                                        }
+                                    }
+                                    vision_slate := View{width: Fill height: 180 flow: Overlay
+                                        slate_gallery := PassiveSlate{text: "VISION\nPhotos & videos"}
+                                        IconPlace{vision_icon := SlateIcon{}}
+                                    }
+                                    slate_all_apps := PassiveSlate{height: 56 text: "ALL APPS  →"}
+                                }
+                                    power_settings := View{
+                                        visible: false
+                                        width: Fill height: Fit flow: Down spacing: 8
+                                        Label{width: Fill height: Fit text: "SETTINGS"}
+                                        battery_percentage_toggle := PhoneActionButton{text: "Battery percentage: Off"}
+                                        system_settings := PhoneActionButton{text: "GNOME Settings"}
+                                        settings_refresh := PhoneActionButton{text: "Refresh hardware status"}
+                                        settings_result := Label{width: Fill height: Fit max_lines: 80 text: "Actions require supported drivers and authorized system services."}
+                                        Label{width: Fill height: Fit text: "WI-FI"}
+                                        View{width: Fill height: 48 flow: Right spacing: 8
+                                            wifi_on := PhoneActionButton{text: "On"}
+                                            wifi_off := PhoneActionButton{text: "Off"}
+                                            wifi_scan := PhoneActionButton{text: "Scan"}
+                                        }
+                                        settings_ssid := AppTextInput{width: Fill empty_text: "Network name (SSID) from Scan"}
+                                        settings_wifi_password := AppTextInput{width: Fill is_password: true empty_text: "WPA password (blank for saved / open network)"}
+                                        View{width: Fill height: 48 flow: Right spacing: 8
+                                            wifi_connect := PhoneActionButton{text: "Connect"}
+                                            wifi_disconnect := PhoneActionButton{text: "Disconnect"}
+                                        }
+                                        wifi_answer := SettingsAnswer{}
+                                        Label{width: Fill height: Fit text: "BLUETOOTH"}
+                                        View{width: Fill height: 48 flow: Right spacing: 8
+                                            bluetooth_on := PhoneActionButton{text: "On"}
+                                            bluetooth_off := PhoneActionButton{text: "Off"}
+                                            bluetooth_scan := PhoneActionButton{text: "Scan"}
+                                        }
+                                        settings_bluetooth_address := AppTextInput{width: Fill empty_text: "Paired device address (AA:BB:CC:DD:EE:FF)"}
+                                        View{width: Fill height: 48 flow: Right spacing: 8
+                                            bluetooth_connect := PhoneActionButton{text: "Connect"}
+                                            bluetooth_disconnect := PhoneActionButton{text: "Disconnect"}
+                                        }
+                                        bluetooth_pairing := PhoneActionButton{text: "Pair devices (PIN confirmation)"}
+                                        bluetooth_answer := SettingsAnswer{}
+                                        Label{width: Fill height: Fit text: "EMAIL ACCOUNTS"}
+                                        email_accounts := PhoneActionButton{text: "Online accounts (browser sign-in)"}
+                                        accounts_answer := SettingsAnswer{}
+                                        Label{width: Fill height: Fit text: "CELLULAR / SIM"}
+                                        View{width: Fill height: 48 flow: Right spacing: 8
+                                            cellular_on := PhoneActionButton{text: "Radio on"}
+                                            cellular_off := PhoneActionButton{text: "Radio off"}
+                                        }
+                                        cellular_answer := SettingsAnswer{}
+                                        Label{width: Fill height: Fit text: "MOBILE DATA"}
+                                        Label{width: Fill height: Fit max_lines: 4 text: "Used only without Wi-Fi, and never while roaming. Your carrier may charge for it."}
+                                        View{width: Fill height: 48 flow: Right spacing: 8
+                                            data_on := PhoneActionButton{text: "On"}
+                                            data_off := PhoneActionButton{text: "Off"}
+                                        }
+                                        data_answer := SettingsAnswer{}
+                                        settings_apn := AppTextInput{width: Fill empty_text: "Carrier APN (only if On does not work)"}
+                                        Label{width: Fill height: Fit text: "DISPLAY / AUDIO"}
+                                        settings_brightness := AppTextInput{width: Fill empty_text: "Brightness percent (1-100)"}
+                                        brightness_apply := PhoneActionButton{text: "Set brightness"}
+                                        settings_volume := AppTextInput{width: Fill empty_text: "Speaker volume percent (0-100)"}
+                                        volume_apply := PhoneActionButton{text: "Set volume"}
+                                        View{width: Fill height: 48 flow: Right spacing: 8
+                                            speaker_mute := PhoneActionButton{text: "Toggle speaker mute"}
+                                            mic_mute := PhoneActionButton{text: "Toggle mic mute"}
+                                        }
+                                        display_answer := SettingsAnswer{}
+                                        Label{width: Fill height: Fit text: "DEVICE POWER"}
+                                        View{width: Fill height: 84 flow: Right spacing: 8
+                                            restart_device := UtilityTile{text: "Restart"}
+                                            shutdown_device := UtilityTile{text: "Shut down"}
+                                        }
+                                        power_status := Label{width: Fill height: Fit text: "Choose an action. Unsaved work may be lost."}
+                                        View{width: Fill height: 84 flow: Right spacing: 8
+                                            confirm_power := UtilityTile{text: "Confirm"}
+                                            cancel_power := UtilityTile{text: "Cancel"}
+                                        }
+                                        Label{width: Fill height: Fit text: "HARDWARE STATUS"}
+                                        hardware_status := Label{width: Fill height: Fit max_lines: 100 text: "Hardware status has not been read."}
+                                    }
+                                app_tiles := View{visible: false width: Fill height: Fit flow: Down spacing: 8
+                                View{width: Fill height: 68 flow: Right spacing: 12
+                                    courier_button := UtilityTile{text: "COURIER"}
+                                    browser_button := UtilityTile{text: "BROWSER"}
+                                    camera_button := UtilityTile{text: "CAMERA"}
+                                }
+                                View{width: Fill height: 68 flow: Right spacing: 12
+                                    photos_button := UtilityTile{text: "VISION"}
+                                    maps_button := UtilityTile{text: "MAPS"}
+                                    music_button := UtilityTile{text: "ZEPHYR"}
+                                }
+                                View{width: Fill height: 68 flow: Right spacing: 12
+                                    calendar_button := UtilityTile{text: "CALENDAR"}
+                                    clock_button := UtilityTile{text: "CLOCK"}
+                                    weather_button := UtilityTile{text: "WEATHER"}
+                                }
+                                View{width: Fill height: 68 flow: Right spacing: 12
+                                    files_button := UtilityTile{text: "FILES"}
+                                    notes_button := UtilityTile{text: "NOTES"}
+                                    calculator_button := UtilityTile{text: "CALCULATOR"}
+                                }
+                                View{width: Fill height: 68 flow: Right spacing: 12
+                                    settings_button := UtilityTile{text: "SETTINGS"}
+                                    View{width: Fill height: Fill}
+                                    View{width: Fill height: Fill}
+                                }
+                                Label{
+                                    width: Fill height: Fit max_lines: 8
+                                    text: "Previous Tabula data and alarms are separate from GNOME apps. Home calendar and weather still use Tabula data."
+                                }
+                                View{width: Fill height: 68 flow: Right spacing: 12
+                                    legacy_calendar := UtilityTile{text: "OLD CALENDAR"}
+                                    legacy_clock := UtilityTile{text: "OLD CLOCK"}
+                                    legacy_weather := UtilityTile{text: "OLD WEATHER"}
+                                }
+                                legacy_settings := UtilityTile{text: "TABULA HARDWARE / POWER"}
+                                }
                             }
                         }
 
@@ -1691,8 +1729,6 @@ script_mod! {
                         native_app_surface := View{
                             width: Fill
                             height: Fill
-                            show_bg: true
-                            draw_bg +: {color: ShellBg}
                         }
                         native_app_status := Label{visible: false width: Fill height: Fit max_lines: 4 text: ""}
                     }
@@ -1704,14 +1740,10 @@ script_mod! {
                         padding: Inset{left: 4 right: 4 top: 6 bottom: 4}
                         spacing: 2
                         visible: false
-                        show_bg: true
-                        draw_bg.color: ShellToolbar
 
                     }
                     keyboard_toolbar := View{
                         width: Fill height: 48 flow: Right spacing: 4
-                        show_bg: true
-                        draw_bg.color: ShellToolbar
                         keyboard_back := PhoneActionButton{grab_key_focus: false width: 56 text: "Back" draw_text +: {text_style: theme.font_regular{font_size: 11}}}
                         navigation_title := Label{width: Fill height: Fill align: Align{x: 0.5 y: 0.5} text: "Home" draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 11}}}
                         keyboard_home := PhoneActionButton{grab_key_focus: false width: 56 text: "Home" draw_text +: {text_style: theme.font_regular{font_size: 11}}}
@@ -1873,6 +1905,19 @@ fn home_slate_size(width: f64) -> f64 {
     ((width - 40.0) / 2.0).max(0.0)
 }
 
+/// Where a part of the page is, in the pixels of the window.
+fn pixels(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId]) -> onboard::Bounds {
+    let area = ui.widget(cx, id).area();
+    let rect = area.rect(cx);
+    let dpi = cx.get_dpi_factor_of(&area);
+    (
+        (rect.pos.x * dpi).round() as i32,
+        (rect.pos.y * dpi).round() as i32,
+        (rect.size.x * dpi).round().max(0.0) as u32,
+        (rect.size.y * dpi).round().max(0.0) as u32,
+    )
+}
+
 /// Home says this until a service answers.
 const WEATHER_OFFLINE: &str = "Weather\nOffline";
 const WEATHER_REQUESTS: [LiveId; 5] = [
@@ -1978,7 +2023,7 @@ impl App {
             .widget(cx, ids!(calendar_panel))
             .set_visible(cx, true);
         self.ui.widget(cx, ids!(utility_title)).set_visible(cx, true);
-        self.ui.widget(cx, ids!(apps_scroll)).set_visible(cx, true);
+        self.ui.widget(cx, ids!(apps_frame)).set_visible(cx, true);
         self.ui
             .widget(cx, ids!(app_workspace))
             .set_visible(cx, false);
@@ -2048,7 +2093,7 @@ impl App {
             .widget(cx, ids!(calendar_panel))
             .set_visible(cx, false);
         self.ui.widget(cx, ids!(utility_title)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(apps_scroll)).set_visible(cx, false);
+        self.ui.widget(cx, ids!(apps_frame)).set_visible(cx, false);
         self.ui
             .widget(cx, ids!(app_workspace))
             .set_visible(cx, !screen.is_own_app());
@@ -2307,17 +2352,8 @@ impl App {
         }
     }
 
-    /// Where a part of the page is, in the pixels of the screen.
     fn pixels(&self, cx: &mut Cx, id: &[LiveId]) -> onboard::Bounds {
-        let area = self.ui.widget(cx, id).area();
-        let rect = area.rect(cx);
-        let dpi = cx.get_dpi_factor_of(&area);
-        (
-            (rect.pos.x * dpi).round() as i32,
-            (rect.pos.y * dpi).round() as i32,
-            (rect.size.x * dpi).round().max(0.0) as u32,
-            (rect.size.y * dpi).round().max(0.0) as u32,
-        )
+        pixels(&self.ui, cx, id)
     }
 
     fn update_native_surface(&mut self, cx: &mut Cx) {

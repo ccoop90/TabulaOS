@@ -25,6 +25,7 @@ pub const EGL_SURFACE_TYPE: u32 = 12339;
 pub const EGL_NONE: u32 = 0x3038;
 pub const EGL_RENDERABLE_TYPE: u32 = 12352;
 pub const EGL_HEIGHT: u32 = 12374;
+pub const EGL_BUFFER_AGE_EXT: u32 = 0x313D;
 pub const EGL_WIDTH: u32 = 12375;
 pub const EGL_CONTEXT_MAJOR_VERSION: u32 = 0x3098;
 pub const EGL_CONTEXT_MINOR_VERSION_KHR: u32 = 0x30FB;

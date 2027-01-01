@@ -104,9 +104,12 @@ pub struct VisionStage {
     walk: Walk,
     #[live]
     layout: Layout,
+    /// Where the stage lies. Nothing is painted behind the pictures: the page has the stage's colour already,
+    /// and a field of the size of the screen under every photo and every picture of the camera is drawn for
+    /// nothing, at the cost of a quarter of the frame on a phone that draws without a graphics processor.
     #[redraw]
-    #[live]
-    draw_back: DrawColor,
+    #[rust]
+    area: Area,
     #[live]
     draw_picture: DrawPicture,
     #[live]
@@ -176,7 +179,7 @@ impl VisionStage {
         self.slide_to = None;
         self.tap_timer = Timer::empty();
         self.since = Some(Instant::now());
-        self.draw_back.redraw(cx);
+        self.area.redraw(cx);
     }
 
     pub fn set_neighbours(&mut self, neighbours: (bool, bool)) {
@@ -188,7 +191,7 @@ impl VisionStage {
         self.put(cx, (place + 1) as usize, Some(picture));
         // Those beside the stage are only seen while they slide.
         if place == 0 || self.slide != 0.0 {
-            self.draw_back.redraw(cx);
+            self.area.redraw(cx);
         }
     }
 
@@ -205,21 +208,21 @@ impl VisionStage {
     pub fn set_playing(&mut self, cx: &mut Cx, playing: Option<Playing>) {
         if self.playing != playing {
             self.playing = playing;
-            self.draw_back.redraw(cx);
+            self.area.redraw(cx);
         }
     }
 
     pub fn set_playable(&mut self, cx: &mut Cx, playable: bool) {
         if self.playable != playable {
             self.playable = playable;
-            self.draw_back.redraw(cx);
+            self.area.redraw(cx);
         }
     }
 
     pub fn turn_right(&mut self, cx: &mut Cx) {
         self.turn = (self.turn + 1) % 4;
         self.look = Look::default();
-        self.draw_back.redraw(cx);
+        self.area.redraw(cx);
     }
 
     pub fn movie(&self) -> VideoRef {
@@ -227,7 +230,7 @@ impl VisionStage {
     }
 
     fn rect(&self, cx: &Cx) -> Rect {
-        self.draw_back.area().rect(cx)
+        self.area.rect(cx)
     }
 
     /// The size on the stage of what is shown, before zooming.
@@ -249,7 +252,7 @@ impl VisionStage {
                 // the picture that comes and not for the one that goes.
                 if let Some(target) = self.slide_to.take() {
                     self.slide = 0.0;
-                    self.draw_back.redraw(cx);
+                    self.area.redraw(cx);
                     action = self.arrive(cx, target);
                 }
                 if !rect.contains(at) {
@@ -296,7 +299,7 @@ impl VisionStage {
                     }
                     Finger::Up | Finger::Resting { .. } => return action,
                 }
-                self.draw_back.redraw(cx);
+                self.area.redraw(cx);
             }
             Pointer::Up(at) => {
                 match std::mem::take(&mut self.finger) {
@@ -305,7 +308,7 @@ impl VisionStage {
                         self.look = look
                             .zoomed(zoom, at - middle)
                             .kept_on(rect.size, self.size(rect.size));
-                        self.draw_back.redraw(cx);
+                        self.area.redraw(cx);
                     }
                     Finger::Resting { .. } => {
                         self.last_tap = Some((Instant::now(), at));
@@ -364,10 +367,10 @@ impl VisionStage {
             return Some(StageAction::Tap);
         }
         if self.animation_timer.is_event(event).is_some() {
-            self.draw_back.redraw(cx);
+            self.area.redraw(cx);
         }
         if self.next_frame.is_event(event).is_some() {
-            self.draw_back.redraw(cx);
+            self.area.redraw(cx);
             if let Some(target) = self.slide_to {
                 self.slide += (target - self.slide) * 0.35;
                 if (target - self.slide).abs() < 1.0 {
@@ -416,7 +419,7 @@ fn frame_at(delays: &[f64], count: usize, elapsed: f64) -> (usize, f64) {
 
 impl Widget for VisionStage {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.draw_back.begin(cx, walk, self.layout);
+        cx.begin_turtle(walk, self.layout);
         let stage = cx.turtle().rect();
         let mut next: Option<f64> = None;
         for place in [0, 2, 1] {
@@ -458,7 +461,7 @@ impl Widget for VisionStage {
             let pos = stage.pos + (stage.size - size) * 0.5;
             self.draw_play.draw_abs(cx, Rect { pos, size });
         }
-        self.draw_back.end(cx);
+        cx.end_turtle_with_area(&mut self.area);
         if let Some(left) = next {
             cx.stop_timer(self.animation_timer);
             self.animation_timer = cx.start_timeout(left.max(MIN_FRAME_TIME));

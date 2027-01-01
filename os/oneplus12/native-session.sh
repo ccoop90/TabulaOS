@@ -109,6 +109,6 @@ exec setpriv --reuid=mobile --regid=mobile --init-groups \
     MOBILE_OS_RENDERER=software \
     MOBILE_OS_DUNST_CONFIG="$runtime/dunstrc" \
     MOBILE_OS_APP_LOG_DIR=/var/log/tabula-apps \
-    LD_PRELOAD="$library/llvm-oneplus12.so" \
+    LD_PRELOAD="$library/llvm-oneplus12.so:$library/shm-oneplus12.so" \
     MOBILE_OS_NATIVE_APP_HOST="$library/runtime/native-app-host.py" \
     "$library/mobile-os-session.sh"

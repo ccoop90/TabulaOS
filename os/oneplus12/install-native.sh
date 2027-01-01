@@ -25,7 +25,7 @@ trap 'rm -rf "$BUILD"' EXIT
     -o "$BUILD/xorg-oneplus12.so" \
     "$SCRIPT_DIR/xorg-oneplus12.c" "$SCRIPT_DIR/boot-animation.c" \
     "$SCRIPT_DIR/display.c" -ldl -lpthread -lm
-for name in llvm-oneplus12 wpa-oneplus12; do
+for name in llvm-oneplus12 shm-oneplus12 wpa-oneplus12; do
     "$CC" -shared -fPIC -s -O2 -Wall -Wextra -o "$BUILD/$name.so" "$SCRIPT_DIR/$name.c" -ldl
 done
 
@@ -44,7 +44,7 @@ esac
 mkdir -p "$ROOT/etc/udev/rules.d"
 ln -sf /dev/null "$ROOT/etc/udev/rules.d/80-net-setup-link.rules"
 put 0755 "$BUILD/wifi-address" "$LIBRARY/wifi-address"
-for name in xorg-oneplus12 llvm-oneplus12 wpa-oneplus12; do
+for name in xorg-oneplus12 llvm-oneplus12 shm-oneplus12 wpa-oneplus12; do
     put 0644 "$BUILD/$name.so" "$LIBRARY/$name.so"
 done
 for name in autostart native-session native-xserver native-hardware; do

@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::ffi::{c_void, CString};
 
+use super::repaint::Part;
 use crate::{
+    draw_list::DrawListId,
     egl_sys::{self, LibEgl},
     gl_sys::{self, LibGl},
     Cx, DrawPassClearColor, DrawPassClearDepth, DrawPassId,
@@ -68,6 +70,18 @@ fn egl_error_name(error: egl_sys::EGLint) -> &'static str {
 }
 
 impl OpenglCx {
+    /// How many pictures ago the buffer that is painted next was shown. 0: nobody knows.
+    fn buffer_age(&self, egl_surface: egl_sys::EGLSurface) -> i32 {
+        let mut age = 0;
+        if let Some(query_surface) = self.libegl.eglQuerySurface {
+            let attribute = egl_sys::EGL_BUFFER_AGE_EXT as _;
+            if unsafe { query_surface(self.egl_display, egl_surface, attribute, &mut age) } == 0 {
+                return 0;
+            }
+        }
+        age
+    }
+
     pub unsafe fn from_egl_platform_display<T>(
         egl_platform: egl_sys::EGLenum,
         egl_platform_display: *mut T,
@@ -345,6 +359,29 @@ impl OpenglCx {
 }
 
 impl Cx {
+    /// Paints these parts of a window: what lies elsewhere stays as it is.
+    fn paint_parts(
+        &mut self,
+        draw_pass_id: DrawPassId,
+        draw_list_id: DrawListId,
+        parts: &[Part],
+        window: [i32; 2],
+    ) {
+        Cx::set_default_depth_and_blend_mode(self.os.gl());
+        let zbias_step = self.passes[draw_pass_id].zbias_step;
+        for part in parts {
+            let gl = self.os.gl();
+            part.limit_painting(gl, window);
+            if !self.passes[draw_pass_id].dont_clear {
+                unsafe { (gl.glClear)(gl_sys::COLOR_BUFFER_BIT | gl_sys::DEPTH_BUFFER_BIT) };
+            }
+            self.passes[draw_pass_id].os.part = Some(*part);
+            self.render_view(draw_pass_id, draw_list_id, &mut 0.0, zbias_step);
+        }
+        self.passes[draw_pass_id].os.part = None;
+        unsafe { (self.os.gl().glDisable)(gl_sys::SCISSOR_TEST) };
+    }
+
     /// Renders the pass and swaps it to the window surface. Returns whether the buffer
     /// swap succeeded; the Wayland backend uses this to know a commit carrying its
     /// frame-callback request was actually submitted.
@@ -374,6 +411,11 @@ impl Cx {
         let bound = std::time::Instant::now();
 
         self.setup_render_pass(draw_pass_id, false);
+        // Only what has changed is painted, if the buffer still holds the last picture.
+        let size = [pix_width.floor() as i32, pix_height.floor() as i32];
+        let holds_last_picture = |cx: &Cx| cx.os.opengl_cx.as_ref().unwrap().buffer_age(egl_surface) == 1;
+        let there = holds_last_picture(self);
+        let parts = self.parts_to_paint(draw_pass_id, egl_surface as usize, size, there);
         let setup_done = std::time::Instant::now();
 
         self.passes[draw_pass_id].paint_dirty = false;
@@ -391,24 +433,17 @@ impl Cx {
             DrawPassClearDepth::ClearWith(depth) => depth,
         };
 
-        if !self.passes[draw_pass_id].dont_clear {
-            unsafe {
-                let gl = self.os.gl();
-                (gl.glBindFramebuffer)(gl_sys::FRAMEBUFFER, 0);
-                (gl.glClearDepthf)(clear_depth as f32);
-                (gl.glClearColor)(clear_color.x, clear_color.y, clear_color.z, clear_color.w);
-                (gl.glClear)(gl_sys::COLOR_BUFFER_BIT | gl_sys::DEPTH_BUFFER_BIT);
-            }
-        }
-        {
+        unsafe {
             let gl = self.os.gl();
-            Cx::set_default_depth_and_blend_mode(gl);
+            (gl.glBindFramebuffer)(gl_sys::FRAMEBUFFER, 0);
+            (gl.glClearDepthf)(clear_depth as f32);
+            (gl.glClearColor)(clear_color.x, clear_color.y, clear_color.z, clear_color.w);
         }
-
-        let mut zbias = 0.0;
-        let zbias_step = self.passes[draw_pass_id].zbias_step;
-
-        self.render_view(draw_pass_id, draw_list_id, &mut zbias, zbias_step);
+        self.paint_parts(draw_pass_id, draw_list_id, &parts, size);
+        // The window may have got a new, empty buffer with the first command.
+        if there && !holds_last_picture(self) {
+            self.paint_parts(draw_pass_id, draw_list_id, &[Part::whole(size)], size);
+        }
 
         if crate::makepad_error_log::trace_enabled("gl.readback") {
             let mut pixel = [0u8; 4];

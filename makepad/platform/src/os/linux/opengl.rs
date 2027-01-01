@@ -1,5 +1,5 @@
 use {
-    self::super::gl_sys,
+    self::super::{gl_sys, repaint},
     crate::{
         cx::{Cx, OsType},
         draw_list::DrawListId,
@@ -592,6 +592,7 @@ impl Cx {
                     .and_then(GlShaderState::as_ready)
                 else {
                     crate::trace!("gl.repaint", "shader not ready");
+                    self.passes[draw_pass_id].os.last_picture.forget();
                     self.demo_time_repaint = true;
                     self.passes[draw_pass_id].repaint_next = true;
                     continue;
@@ -603,7 +604,14 @@ impl Cx {
                 // It must not be drawn this frame: the VAO would bind a
                 // missing buffer, or read past the old one.
                 let mut upload_refused = false;
+                let elsewhere = self.passes[draw_pass_id]
+                    .os
+                    .part
+                    .is_some_and(|part| !draw_item.os.shown.reaches(&part));
                 'instance_upload: {
+                    if elsewhere {
+                        break 'instance_upload;
+                    }
                     if (draw_call.instance_dirty
                         || draw_item.os.inst_vb.gl_buffer.is_none()
                         || draw_item.retained_gpu_evicted)
@@ -664,6 +672,7 @@ impl Cx {
                                 )
                             else {
                                 crate::trace!("gl.repaint", "retained upload pending");
+                                self.passes[draw_pass_id].os.last_picture.forget();
                                 draw_item.instance_upload_pending = true;
                                 self.demo_time_repaint = true;
                                 self.passes[draw_pass_id].repaint_next = true;
@@ -705,7 +714,7 @@ impl Cx {
                     draw_call.uniforms_dirty = true;
                 }
                 *zbias += zbias_step;
-                if upload_refused {
+                if upload_refused || elsewhere {
                     continue;
                 }
 
@@ -1308,9 +1317,9 @@ impl Cx {
                     clear_flags |= gl_sys::COLOR_BUFFER_BIT;
                 }
             }
-            self.textures[color_texture.texture.texture_id()]
-                .os
-                .rendered_top_left = rows_top_left;
+            let texture_os = &mut self.textures[color_texture.texture.texture_id()].os;
+            texture_os.rendered_top_left = rows_top_left;
+            texture_os.content = repaint::new_content();
             if let Some(gl_texture) = self.textures[color_texture.texture.texture_id()]
                 .os
                 .gl_texture
@@ -1352,6 +1361,7 @@ impl Cx {
                     clear_flags |= gl_sys::DEPTH_BUFFER_BIT;
                 }
             }
+            self.textures[depth_texture.texture_id()].os.content = repaint::new_content();
             let depth = &self.textures[depth_texture.texture_id()];
             if depth.format.is_sampled_depth() {
                 unsafe {
@@ -1559,6 +1569,7 @@ pub struct CxOsDrawShader {
     pub gl_shader: [Option<GlShaderState>; NUM_SHADER_VARIANTS],
     pub in_vertex: String,
     pub in_pixel: String,
+    pub keeps_to_rectangles: bool,
     pub vertex: [String; NUM_SHADER_VARIANTS],
     pub pixel: [String; NUM_SHADER_VARIANTS],
     //pub const_table_uniforms: OpenglBuffer,
@@ -2479,6 +2490,7 @@ impl CxOsDrawShader {
         CxOsDrawShader {
             in_vertex: in_vertex.to_string(),
             in_pixel: in_pixel.to_string(),
+            keeps_to_rectangles: false,
             vertex: [String::new(), String::new()],
             pixel: [String::new(), String::new()],
             gl_shader: [None, None],
@@ -2669,6 +2681,7 @@ impl CxOsDrawShader {
         CxOsDrawShader {
             in_vertex: in_vertex.to_string(),
             in_pixel: in_pixel.to_string(),
+            keeps_to_rectangles: repaint::keeps_to_rectangles(&vertex_window),
             vertex: [vertex_window, vertex_xr],
             pixel: [pixel_window, pixel_xr],
             gl_shader: [None, None],
@@ -2783,6 +2796,7 @@ pub struct CxOsDrawCall {
     pub user_uniforms: OpenglBuffer,
     pub inst_vb: OpenglBuffer,
     pub vao: Option<CxOsDrawCallVao>,
+    pub shown: repaint::Shown,
     #[cfg(test)]
     pub uniforms_recording_gen: Option<u64>,
     #[cfg(test)]
@@ -2829,6 +2843,8 @@ pub struct CxOsTexture {
     /// row-swap it. False for custom-camera (XR/3D) targets, which keep
     /// classic GL bottom-up storage.
     pub rendered_top_left: bool,
+    /// Another number for every new content. See `repaint`.
+    pub content: u64,
     /// True when Makepad owns the GL texture object and must delete it.
     pub gl_texture_owned: bool,
     pub gl_renderbuffer: Option<u32>,
@@ -2857,6 +2873,7 @@ impl Default for CxOsTexture {
             allocation_target: gl_sys::TEXTURE_2D,
             gl_texture: None,
             rendered_top_left: false,
+            content: 0,
             gl_texture_owned: true,
             gl_renderbuffer: None,
             gl_cap_width: 0,
@@ -2929,6 +2946,7 @@ impl CxTexture {
             needs_realloc = true;
         }
 
+        self.os.content = repaint::new_content();
         self.os.allocation_target = if matches!(self.format, TextureFormat::VecCubeBGRAu8_32 { .. })
         {
             gl_sys::TEXTURE_CUBE_MAP
@@ -3739,6 +3757,9 @@ pub struct CxOsPass {
     /// inverted (see `setup_render_pass`), which also reverses triangle
     /// winding: its draws cull with a clockwise front face.
     pub projection_inverted: bool,
+    pub last_picture: repaint::LastPicture,
+    /// The part of a window that is being painted. Draw calls elsewhere are left out.
+    pub part: Option<repaint::Part>,
 }
 
 impl CxOsPass {

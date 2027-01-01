@@ -35,7 +35,7 @@ impl ShaderOutput {
     pub fn glsl_create_vertex_shader(&self, vm: &ScriptVm, shared_defs: &str, out: &mut String) {
         let geometry_fields = self.glsl_collect_geometry_fields(vm);
         let instance_fields = self.glsl_collect_instance_fields(vm);
-        let varying_fields = self.glsl_collect_varying_pack_fields(vm);
+        let (varying_fields, instance_slots) = self.glsl_collect_varying_pack_fields(vm);
 
         let varying_slots = varying_fields
             .last()
@@ -56,14 +56,14 @@ vec4 _mp_unpack4u8(float x){ uint u = floatBitsToUint(x); return vec4(float(u & 
         self.glsl_write_texture_uniforms(out, /*include_video_external*/ false);
         self.glsl_write_vertex_globals(vm, out);
         self.glsl_write_vertex_input_attrs(vm, &geometry_fields, &instance_fields, out);
-        self.glsl_write_varying_interface(varying_slots, true, out);
+        self.glsl_write_varying_interface(varying_slots, instance_slots, true, out);
         let vertex_entry = self.backend.map_function_name("io_vertex");
         self.glsl_write_functions_for_entries(out, &[vertex_entry.as_str()]);
         self.glsl_write_vertex_main(vm, &geometry_fields, &instance_fields, &varying_fields, out);
     }
 
     pub fn glsl_create_fragment_shader(&self, vm: &ScriptVm, shared_defs: &str, out: &mut String) {
-        let varying_fields = self.glsl_collect_varying_pack_fields(vm);
+        let (varying_fields, instance_slots) = self.glsl_collect_varying_pack_fields(vm);
         let varying_slots = varying_fields
             .last()
             .map(|field| field.offset + field.slots)
@@ -80,7 +80,7 @@ vec4 _mp_unpack4u8(float x){ uint u = floatBitsToUint(x); return vec4(float(u & 
         self.glsl_write_uniform_blocks(vm, out);
         self.glsl_write_texture_uniforms(out, /*include_video_external*/ true);
         self.glsl_write_fragment_globals(vm, out);
-        self.glsl_write_varying_interface(varying_slots, false, out);
+        self.glsl_write_varying_interface(varying_slots, instance_slots, false, out);
         self.glsl_write_fragment_outputs(vm, out);
         let fragment_entry = self.backend.map_function_name("io_fragment");
         self.glsl_write_functions_for_entries(out, &[fragment_entry.as_str()]);
@@ -363,12 +363,19 @@ vec4 _mp_unpack4u8(float x){ uint u = floatBitsToUint(x); return vec4(float(u & 
     fn glsl_write_varying_interface(
         &self,
         varying_slots: usize,
+        instance_slots: usize,
         is_vertex: bool,
         out: &mut String,
     ) {
         let qualifier = if is_vertex { "out" } else { "in" };
+        // An instance's values are the same at every corner of its quad, and no shader can assign to them,
+        // so they need no interpolation. Declared flat, a rasterizer in software no longer works each of
+        // them out again for every pixel, which took about a tenth of the time of a frame. A vec4 that
+        // also carries a varying stays interpolated.
+        let flat_vec4s = instance_slots / 4;
         for idx in 0..Self::glsl_num_packed_vec4s(varying_slots) {
-            writeln!(out, "{} vec4 packed_varying_{};", qualifier, idx).ok();
+            let flat = if idx < flat_vec4s { "flat " } else { "" };
+            writeln!(out, "{}{} vec4 packed_varying_{};", flat, qualifier, idx).ok();
         }
     }
 
@@ -615,7 +622,9 @@ vec4 _mp_unpack4u8(float x){ uint u = floatBitsToUint(x); return vec4(float(u & 
         out
     }
 
-    fn glsl_collect_varying_pack_fields(&self, vm: &ScriptVm) -> Vec<GlslPackedField> {
+    /// The values that pass from the vertex to the fragment shader, and how many of their slots hold
+    /// instance values. Those come first.
+    fn glsl_collect_varying_pack_fields(&self, vm: &ScriptVm) -> (Vec<GlslPackedField>, usize) {
         let mut out = Vec::new();
         let mut offset = 0;
         for io in &self.io {
@@ -628,12 +637,13 @@ vec4 _mp_unpack4u8(float x){ uint u = floatBitsToUint(x); return vec4(float(u & 
                 self.glsl_push_field(vm, io, "rustinst_", false, &mut offset, &mut out);
             }
         }
+        let instance_slots = offset;
         for io in &self.io {
             if let ShaderIoKind::Varying = io.kind {
                 self.glsl_push_field(vm, io, "var_", false, &mut offset, &mut out);
             }
         }
-        out
+        (out, instance_slots)
     }
 
     fn glsl_push_field(
