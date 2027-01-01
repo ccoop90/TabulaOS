@@ -21,6 +21,9 @@ RADIO_SERVICES = {
 BACKLIGHTS = Path("/sys/class/backlight")
 # The program that has the modem, os/oneplus12/modem/mobile_data.py, listens here.
 MOBILE_DATA = "/run/tabula-data"
+# So do the services of os/oneplus12/sensors and os/oneplus12/nfc.
+SENSORS = "/run/tabula-sensors/link"
+NFC = "/run/tabula-nfc/link"
 MOBILE_DATA_PAUSE = 5000  # milliseconds until the next attempt to reach it
 # Home's word for each state, and a sentence for Settings.
 DATA_STATES = {
@@ -79,6 +82,41 @@ def mobile_data(on, apn="", patience=20):
     if news["state"] == "failed":
         raise RuntimeError(summary + news["problem"])
     return summary + (f" Its APN is {apn}." if on and apn else "")
+
+
+def ask_device(place, words):
+    """Sends words to one of the phone's own services and returns the first line of its answer, or ""."""
+    with socket.socket(socket.AF_UNIX) as link:
+        link.settimeout(3)
+        try:
+            link.connect(place)
+            link.sendall(words.encode() + b"\n")
+            with link.makefile("r") as lines:
+                return lines.readline().strip()
+        except OSError:
+            return ""
+
+
+def automatic_brightness(on=None):
+    """Whether the brightness follows the light, or None on a phone that cannot do that."""
+    answer = ask_device(SENSORS, "automatic" if on is None else f"automatic {'on' if on else 'off'}")
+    return answer == "automatic on" if answer else None
+
+
+def nfc(on=None):
+    """Whether the phone looks for NFC tags, or None if it cannot."""
+    try:
+        answer = ask_device(NFC, "state")
+        if on is not None and answer:
+            with socket.socket(socket.AF_UNIX) as link, link.makefile("r") as lines:
+                link.settimeout(3)
+                link.connect(NFC)
+                lines.readline()
+                link.sendall(b"on\n" if on else b"off\n")
+                answer = lines.readline()
+        return bool(json.loads(answer)["on"]) if answer else None
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def display_session():
@@ -142,7 +180,7 @@ def signal_text(modem):
     return " ".join(filter(None, (name, quality and f"{quality}%"))) or "Connected", True
 
 
-def radio_status(objects, nfc=False, mobile=None):
+def radio_status(objects, nfc=None, mobile=None):
     """For Home's Settings slate: a word or two for each radio, and whether it is on."""
     def every(interface):
         return [objects[path][interface] for path in sorted(objects) if interface in objects[path]]
@@ -184,7 +222,7 @@ def radio_status(objects, nfc=False, mobile=None):
         ("data", DATA_STATES[state][0], state in ("connected", "wifi")),
         ("roaming", "Yes" if roaming else "No", roaming),
         ("bluetooth", bluetooth_text, bluetooth_on),
-        ("nfc", "Available" if nfc else "Unavailable", nfc),
+        ("nfc", {None: "Unavailable", True: "On"}.get(nfc, "Off"), bool(nfc)),
         ("airplane", "On" if airplane else "Off", airplane),
     )}
 
@@ -196,7 +234,7 @@ def watch_radios():
     from gi.repository import Gio, GLib
 
     objects = {}  # by service
-    mobile = {}
+    mobile, tags = {}, {}
     waiting = set()
     shown = None
 
@@ -205,7 +243,7 @@ def watch_radios():
         if len(objects) < len(RADIO_SERVICES):
             return  # At the start, one that has not answered yet would seem to be missing.
         status = radio_status({path: one for found in objects.values() for path, one in found.items()},
-                              any(Path("/sys/class/nfc").glob("*")), mobile)
+                              tags.get("on"), mobile)
         if status != shown:
             shown = status
             print(json.dumps(status), flush=True)
@@ -239,39 +277,78 @@ def watch_radios():
         if any(interface in values[1] for interface in RADIO_SERVICES[service][1]):
             changed(service)
 
-    def follow_mobile_data():
+    def follow(place, state):
+        """Keeps the state that a service of the phone tells over its socket, a line of JSON for each change."""
         link = socket.socket(socket.AF_UNIX)
         link.setblocking(False)
         try:
-            link.connect(MOBILE_DATA)
-        except OSError:  # The modem starts later than Home, and other phones have none.
-            return lose_mobile_data(link)
+            link.connect(place)
+        except OSError:  # The modem and NFC start later than Home, and other phones have none.
+            return lose(link, place, state)
         GLib.io_add_watch(link.fileno(), GLib.PRIORITY_DEFAULT,
-                          GLib.IOCondition.IN | GLib.IOCondition.HUP, hear, link, bytearray())
+                          GLib.IOCondition.IN | GLib.IOCondition.HUP, hear, link, bytearray(), place, state)
         return False
 
-    def lose_mobile_data(link):
+    def lose(link, place, state):
         link.close()
-        mobile.clear()
+        state.clear()
         report()
-        GLib.timeout_add(MOBILE_DATA_PAUSE, follow_mobile_data)
+        GLib.timeout_add(MOBILE_DATA_PAUSE, follow, place, state)
         return False
 
-    def hear(_fileno, _condition, link, unread):
-        news = link.recv(65536)
+    def hear(_fileno, _condition, link, unread, place, state):
+        try:
+            news = link.recv(65536)
+        except OSError:
+            news = b""
         if not news:
-            return lose_mobile_data(link)
+            return lose(link, place, state)
         unread += news
         *lines, unread[:] = unread.split(b"\n")
-        if lines:
-            mobile.update(json.loads(lines[-1]))
-            report()
+        for line in map(json.loads, lines):
+            if "tag" in line:
+                show_tag(line["tag"])
+            else:
+                state.update(line)
+        report()
         return True
+
+    session = None
+    links = {}  # by the number of the notification that offers them
+
+    def show_tag(tag):
+        """Tells what a tag says. A link is opened only if the user taps the notification."""
+        nonlocal session
+        kind, content = tag["kind"], tag["content"]
+        title = {"link": "NFC tag with a link", "text": "NFC tag"}.get(kind, "NFC tag without anything to show")
+        actions = ["default", "Open"] if kind == "link" else []
+        try:
+            if session is None:
+                session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                session.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications",
+                                         "ActionInvoked", None, None, Gio.DBusSignalFlags.NONE,
+                                         lambda *news: open_link(news[5][0]))
+            number, = session.call_sync(
+                "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                "Notify", GLib.Variant("(susssasa{sv}i)", ("Tabula", 0, "", title, GLib.markup_escape_text(content[:300]),
+                                                           actions, {}, 15_000)), None, 0, 3000, None).unpack()
+        except GLib.Error as error:
+            print(f"Hardware settings: cannot show a tag: {error.message}", file=sys.stderr)
+            return
+        if actions:
+            links[number] = content
+
+    def open_link(number):
+        link = links.pop(number, None)
+        if link:
+            subprocess.Popen([sys.executable, str(Path(__file__).with_name("native-app-open.py")), link],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
 
     loop = GLib.MainLoop()
     GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT,
                       GLib.IOCondition.IN | GLib.IOCondition.HUP, lambda *_: loop.quit())
-    follow_mobile_data()
+    follow(MOBILE_DATA, mobile)
+    follow(NFC, tags)
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
     except GLib.Error as error:

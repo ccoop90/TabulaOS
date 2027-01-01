@@ -390,6 +390,27 @@ class ServiceTest(unittest.TestCase):
         self.wait("region")
         self.assertTrue(self.builder.exists())
 
+    def test_the_sensors_tell_where_the_phone_points(self):
+        told, wanted = queue.Queue(), threading.Event()
+        with socket.socket(socket.AF_UNIX) as service:
+            service.bind(str(self.folder / "sensors"))
+            service.listen()
+            service.settimeout(3)
+            compass.Facing(told.put, wanted, str(self.folder / "sensors"))
+            time.sleep(.2)
+            wanted.set()
+            link, _ = service.accept()
+            with link:
+                self.assertEqual(link.recv(100), b"heading\n")
+                for news in (b"heading 359.0\nhead", b"ing 1.0\n", b"heading 20.0\n"):
+                    link.sendall(news)
+                    time.sleep(.15)
+                self.assertEqual([told.get(timeout=1)["heading"] for _ in range(2)], [359, 20])
+                self.assertTrue(told.empty())
+                wanted.clear()
+                link.settimeout(3)
+                self.assertEqual(link.recv(100), b"")
+
     def test_positions_are_told_and_never_kept(self):
         receiver = self.folder / "receiver"
         os.mkfifo(receiver)

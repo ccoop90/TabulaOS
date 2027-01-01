@@ -1,0 +1,6 @@
+# Opens drives that are plugged into the phone, and nothing else: see usb-drive.
+SUBSYSTEM!="block", GOTO="tabula_drives_end"
+ENV{ID_BUS}!="usb", GOTO="tabula_drives_end"
+ACTION=="add", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/local/lib/mobile-os-shell/usb-drive add %k"
+ACTION=="remove", RUN+="/usr/local/lib/mobile-os-shell/usb-drive remove %k"
+LABEL="tabula_drives_end"

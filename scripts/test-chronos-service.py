@@ -80,6 +80,33 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(chronos.Calendars.reminder(event, at(24, 9)), "Event · Thu Dec 31")
 
 
+class ZoneTests(unittest.TestCase):
+    def test_another_zone_is_told_at_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "chronos").mkdir()
+            (root / "chronos/clocks.json").write_text('[{"name": "Tokyo", "where": "Japan", "zone": "Asia/Tokyo"}]')
+            script = ("import importlib.util, io, json, sys\n"
+                      "spec = importlib.util.spec_from_file_location('chronos', sys.argv[1])\n"
+                      "chronos = importlib.util.module_from_spec(spec); spec.loader.exec_module(chronos)\n"
+                      "class Still:\n"
+                      "    def __init__(self, *_): self.reloads = 0\n"
+                      "    def start(self): pass\n"
+                      "    def begin(self): pass\n"
+                      "    def reload(self): self.reloads += 1\n"
+                      "    def do(self, work, *more): work(*more)\n"
+                      "chronos.Calendars = Still\n"
+                      "one = chronos.Chronos(None, io.StringIO())\n"
+                      "before = one.zone, one.calendars.reloads\n"
+                      "(one.root / 'time-zone').write_text('Asia/Kolkata')\n"
+                      "one.tick(); one.tick()\n"
+                      "told = [line for line in one.output.getvalue().splitlines() if json.loads(line)['event'] == 'clocks']\n"
+                      "print(json.dumps([*before, one.zone, one.calendars.reloads, len(told)]))\n")
+            done = subprocess.run([sys.executable, "-c", script, str(SERVICE)], capture_output=True, text=True, check=False,
+                                  env={**os.environ, "MOBILE_OS_DATA_DIR": folder, "HOME": folder, "TZ": "Europe/Berlin", "GSETTINGS_BACKEND": "memory"})
+            self.assertEqual(json.loads(done.stdout or "0"), ["Europe/Berlin", 0, "Asia/Kolkata", 1, 2], done.stderr)
+
+
 class ServiceTestCase(unittest.TestCase):
     """The service as the shell starts it, with a bus, a home and a clock of its own."""
 

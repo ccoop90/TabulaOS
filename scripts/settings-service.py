@@ -6,11 +6,14 @@ parts of it: what they are now and whenever they change. Passwords come in a req
 keeps them, and are never printed, logged or given to a program as an argument.
 """
 import base64
+import ctypes
+import hashlib
 import imaplib
 import importlib.util
 import json
 import os
 import re
+import secrets
 import smtplib
 import ssl
 import subprocess
@@ -50,7 +53,7 @@ NETWORK_SECONDS = 20
 SUPPLY = Path("/sys/class/power_supply")
 # Which parts each page has, with the seconds until they are read again.
 PAGES = {
-    "main": {"wifi": 4, "bluetooth": 4, "mobile": 4, "sound": 4, "display": 4, "battery": 10, "accounts": 10, "storage": 60},
+    "main": {"wifi": 4, "bluetooth": 4, "mobile": 4, "sound": 4, "display": 4, "nfc": 4, "battery": 10, "accounts": 10, "storage": 60},
     "wifi": {"wifi": 2},
     "bluetooth": {"bluetooth": 2},
     "mobile": {"mobile": 2},
@@ -63,6 +66,17 @@ PAGES = {
 }
 SCAN_EVERY = 12
 GOA_SWITCHES = {"Mail": "Email", "Calendar": "Calendar", "Contacts": "Contacts"}
+# Providers that are signed in to on a page of their own: who the user is there, and what the
+# permission for each part of an account is called.
+SIGN_IN_PAGES = {"google": {
+    "name": "Google", "who": "https://www.googleapis.com/oauth2/v2/userinfo?fields=email", "identity": "email",
+    "parts": {"Mail": "https://mail.google.com/", "Calendar": "https://www.googleapis.com/auth/calendar",
+              "Contacts": "https://www.googleapis.com/auth/carddav"}}}
+# GNOME Online Accounts would ask for the user's files too, which no app here looks at.
+UNUSED_PERMISSIONS = re.compile(r"/auth/drive|docs\.googleusercontent|spreadsheets|/auth/tasks")
+SIGN_IN_MINUTES = 30
+# Whose account can be kept with a password.
+PASSWORDS = {"imap_smtp": ("imap-password", "smtp-password"), "owncloud": ("password",), "webdav": ("password",)}
 AGENT_XML = """<node><interface name="org.bluez.Agent1">
 <method name="Release"/><method name="Cancel"/>
 <method name="RequestPinCode"><arg direction="in" type="o"/><arg direction="out" type="s"/></method>
@@ -95,6 +109,7 @@ def explain(error):
             "org.bluez.Error.AuthenticationTimeout": "The other device did not answer in time.",
             "org.bluez.Error.ConnectionAttemptFailed": "The device cannot be reached. Is it on and near?",
             "org.bluez.Error.NotReady": "Bluetooth is not ready yet.",
+            GOA + ".Error.NotAuthorized": "The provider refuses this sign-in.",
         }
         if name in known:
             return known[name]
@@ -328,6 +343,21 @@ class Wifi:
 
 # Bluetooth
 
+def keep_bluetooth(on):
+    """Remembers the switch for the next start of the phone (os/oneplus12/bluetooth/start-bluetooth.sh)."""
+    mark = data_folder() / "bluetooth-on"
+    if on:
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+    else:
+        mark.unlink(missing_ok=True)
+
+
+def read_nfc():
+    on = hardware.nfc()
+    return {"there": on is not None, "on": bool(on)}
+
+
 class Bluetooth:
     def __init__(self, bus, ask):
         self.bus = bus
@@ -367,6 +397,7 @@ class Bluetooth:
 
     def switch(self, on):
         path, _ = self.adapter(self.objects())
+        keep_bluetooth(on)
         self.bus.set(BLUEZ, path, ADAPTER, "Powered", GLib.Variant("b", on))
 
     def look(self, on):
@@ -500,7 +531,8 @@ def read_display():
     for device in sorted(hardware.BACKLIGHTS.glob("*")):
         try:
             most = int((device / "max_brightness").read_text())
-            return {"there": True, "level": max(1, round(int((device / "brightness").read_text()) * 100 / most))}
+            level = max(1, round(int((device / "brightness").read_text()) * 100 / most))
+            return {"there": True, "level": level, "automatic": hardware.automatic_brightness()}
         except (OSError, ValueError, ZeroDivisionError):
             continue
     return {"there": False, "level": 0}
@@ -686,9 +718,111 @@ def sign_in(server, kind, password):
         raise Problem(f"{host} cannot be reached on port {port}.") from None
 
 
+def goa_library(request):
+    """What only the library of GNOME Online Accounts knows. Runs in a process of its own, which
+    gets the request on its input: the library brings a whole toolkit for windows with it."""
+    goa, glib = ctypes.CDLL("libgoa-backend-1.0.so.2"), ctypes.CDLL("libglib-2.0.so.0")
+    text, pointer = ctypes.c_char_p, ctypes.c_void_p
+    goa.goa_provider_get_for_provider_type.restype = pointer
+    provider = pointer(goa.goa_provider_get_for_provider_type(text(request["provider"].encode())))
+    if not provider:
+        raise Problem("This phone does not know this provider.")
+    if "secrets" not in request:
+        def ask(what):
+            function = getattr(goa, "goa_oauth2_provider_get_" + what)
+            function.restype = text
+            return (function(provider) or b"").decode()
+        return {what: ask(what) for what in ("authorization_uri", "token_uri", "redirect_uri", "client_id", "client_secret", "scope")}
+    # The keyring holds them as the text of a variant. What has the type in it is read back exactly.
+    glib.g_variant_parse.restype = pointer
+    kept = pointer(glib.g_variant_parse(None, text(request["secrets"].encode()), None, None, None))
+    if not kept or not goa.goa_utils_store_credentials_for_id_sync(provider, text(request["id"].encode()), kept, None, None):
+        raise Problem("The keyring did not take this.")
+    return {}
+
+
+def ask_library(**request):
+    done = subprocess.run([sys.executable, __file__, "online-accounts"], input=json.dumps(request), capture_output=True,
+                          text=True, timeout=120, check=False)
+    try:
+        answer = json.loads(done.stdout.splitlines()[-1])
+    except (IndexError, ValueError):
+        log(f"the library of the online accounts: {(done.stderr.strip().splitlines() or ['no answer'])[-1]}")
+        raise Problem("This phone cannot sign in there right now.") from None
+    if "problem" in answer:
+        raise Problem(answer["problem"])
+    return answer
+
+
+def sealed(values):
+    """Passwords and the like as GNOME Online Accounts takes them."""
+    return GLib.Variant("a{sv}", {name: GLib.Variant("x" if isinstance(value, int) else "s", value) for name, value in values.items()})
+
+
+def ask_provider(host, url, fields=None, token=""):
+    """Asks for something in JSON. What is sent is secret, and so never part of what goes wrong."""
+    headers = {"User-Agent": "Tabula", "Accept": "application/json"} | ({"Authorization": f"Bearer {token}"} if token else {})
+    data = urllib.parse.urlencode(fields).encode() if fields else None
+    try:
+        with urllib.request.build_opener(Stay).open(urllib.request.Request(url, data, headers), timeout=NETWORK_SECONDS) as answer:
+            found = json.loads(answer.read(200_000))
+            if not isinstance(found, dict):
+                raise ValueError
+            return found
+    except urllib.error.HTTPError as error:
+        raise Problem(f"{host} did not accept the sign-in ({error.code}). Begin again.") from None
+    except (OSError, ValueError):
+        raise Problem(f"{host} cannot be reached, or gives no clear answer.") from None
+
+
+def dav_parts(answer):
+    """Whether an answer of a server tells of calendars and of address books."""
+    offers = {one.strip().lower() for line in answer.headers.get_all("DAV") or [] for one in line.split(",")}
+    return {part for part, sign in (("CalDavUri", "calendar-access"), ("CardDavUri", "addressbook")) if sign in offers}
+
+
+def ask_dav(url, token):
+    """Returns the answer and where it came from. A server may send on to another one of its own."""
+    opener = urllib.request.build_opener(Stay)
+    for _ in range(5):
+        request = urllib.request.Request(url, method="OPTIONS", headers={"Authorization": f"Basic {token}", "User-Agent": "Tabula"})
+        try:
+            with opener.open(request, timeout=NETWORK_SECONDS) as answer:
+                return answer, url
+        except urllib.error.HTTPError as error:
+            onwards = error.headers.get("Location") if error.code in (301, 302, 303, 307, 308) else None
+            if not onwards:
+                return error, url
+            old, url = urllib.parse.urlsplit(url), urllib.parse.urljoin(url, onwards)
+            new = urllib.parse.urlsplit(url)
+            # The password goes with it.
+            if new.scheme != old.scheme or (new.hostname or "").split(".")[-2:] != (old.hostname or "").split(".")[-2:]:
+                raise Problem(f"The server sends on to {new.hostname}. If that is right, type its address instead.") from None
+        except urllib.error.URLError as error:
+            raise error.reason if isinstance(error.reason, OSError) else error from None
+    raise Problem("The server sends on without an end.")
+
+
+def https_server(text):
+    server = text.strip().rstrip("/")
+    server = server if "://" in server else "https://" + server
+    parts = urllib.parse.urlsplit(server)
+    if parts.scheme != "https" or not parts.hostname or parts.username:
+        raise Problem("Type the address of the server, such as cloud.example.org. It has to offer https.")
+    return server, parts
+
+
+def name_and_token(user, password):
+    user = user.strip()
+    if not user or not password or ":" in user:
+        raise Problem("Type your name and the password too.")
+    return user, base64.b64encode(f"{user}:{password}".encode()).decode()
+
+
 class Accounts:
     def __init__(self, bus):
         self.bus = bus
+        self.signing = None  # What is needed when the provider's page sends the user back.
 
     def read(self):
         found = []
@@ -698,37 +832,106 @@ class Accounts:
             if account:
                 uses = [{"name": name, "label": label, "on": not account.get(name + "Disabled", True)}
                         for name, label in GOA_SWITCHES.items() if GOA + "." + name in one or account.get(name + "Disabled") is True]
-                found.append({"id": account["Id"], "path": path, "provider": account.get("ProviderName", ""),
+                kind = account.get("ProviderType", "")
+                found.append({"id": account["Id"], "path": path, "type": kind, "provider": account.get("ProviderName", ""),
                               "name": account.get("PresentationIdentity", ""), "uses": uses,
+                              "again": "page" if kind in SIGN_IN_PAGES else "password" if kind in PASSWORDS else "",
                               "attention": bool(account.get("AttentionNeeded"))})
         return found
 
-    def path(self, identifier):
+    def account(self, identifier):
         for account in self.read():
             if account["id"] == identifier:
-                return account["path"]
+                return account
         raise Problem("This account is not there any more.")
 
     def use(self, identifier, name, on):
         if name not in GOA_SWITCHES:
             raise Problem("There is no such switch.")
-        self.bus.set(GOA, self.path(identifier), GOA + ".Account", name + "Disabled", GLib.Variant("b", not on))
+        self.bus.set(GOA, self.account(identifier)["path"], GOA + ".Account", name + "Disabled", GLib.Variant("b", not on))
 
     def remove(self, identifier):
-        self.bus.call(GOA, self.path(identifier), GOA + ".Account", "Remove")
+        self.bus.call(GOA, self.account(identifier)["path"], GOA + ".Account", "Remove")
 
     def add(self, provider, identity, shown, secrets, details):
-        if any(account["name"] == shown for account in self.read()):
+        if any((account["type"], account["name"]) == (provider, shown) for account in self.read()):
             raise Problem("This account is set up already.")
-        secrets = {name: GLib.Variant("s", value) for name, value in secrets.items()}
-        self.bus.call(GOA, GOA_MANAGER, GOA + ".Manager", "AddAccount",
-                      GLib.Variant("(sssa{sv}a{ss})", (provider, identity, shown, secrets, details)), seconds=120)
+        self.bus.call(GOA, GOA_MANAGER, GOA + ".Manager", "AddAccount", GLib.Variant.new_tuple(
+            *(GLib.Variant("s", text) for text in (provider, identity, shown)), sealed(secrets), GLib.Variant("a{ss}", details)), seconds=120)
+
+    def renew(self, account, secrets):
+        """Puts a new sign-in in the place of the old one, and has it tried."""
+        ask_library(provider=account["type"], id=account["id"], secrets=sealed(secrets).print_(True))
+        self.bus.call(GOA, account["path"], GOA + ".Account", "EnsureCredentials", seconds=120)
+
+    def type_password(self, identifier, password):
+        account = self.account(identifier)
+        if account["type"] not in PASSWORDS or not password:
+            raise Problem("Type the password.")
+        self.renew(account, {name: password for name in PASSWORDS[account["type"]]})
+
+    # Signing in on a page of the provider
+
+    def begin(self, provider, identifier=""):
+        """What the browser has to open, and what the address looks like that leads back here."""
+        page = SIGN_IN_PAGES.get(provider)
+        if not page:
+            raise Problem("There is no such provider.")
+        account = self.account(identifier) if identifier else None
+        facts = ask_library(provider=provider)
+        proof, state = secrets.token_urlsafe(48), secrets.token_urlsafe(24)
+        scope = " ".join(one for one in facts["scope"].split() if not UNUSED_PERMISSIONS.search(one))
+        fields = {"response_type": "code", "redirect_uri": facts["redirect_uri"], "client_id": facts["client_id"], "scope": scope,
+                  "code_challenge_method": "S256", "state": state,
+                  "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(proof.encode()).digest()).decode().rstrip("=")}
+        if account:
+            fields["login_hint"] = account["name"]
+        self.signing = {"provider": provider, "account": account, "facts": facts, "proof": proof, "state": state, "since": time.monotonic()}
+        return {"uri": f"{facts['authorization_uri']}?{urllib.parse.urlencode(fields)}", "back": facts["redirect_uri"], "state": state}
+
+    def finish(self, uri):
+        """The provider has sent the user back. Turns the code in the address into an account."""
+        signing, self.signing = self.signing, None
+        if not signing or time.monotonic() - signing["since"] > SIGN_IN_MINUTES * 60:
+            raise Problem("This sign-in took too long. Begin again.")
+        page, facts, account = SIGN_IN_PAGES[signing["provider"]], signing["facts"], signing["account"]
+        told = {name: values[0] for name, values in urllib.parse.parse_qs(urllib.parse.urlsplit(uri).query).items()}
+        if not uri.startswith(facts["redirect_uri"]) or not secrets.compare_digest(told.get("state", ""), signing["state"]):
+            raise Problem("This answer does not belong to the sign-in. Begin again.")
+        if "code" not in told:
+            raise Problem("The sign-in was given up." if told.get("error") == "access_denied" else f"{page['name']} did not allow the sign-in.")
+        fields = {"client_id": facts["client_id"], "grant_type": "authorization_code", "redirect_uri": facts["redirect_uri"],
+                  "code": told["code"], "code_verifier": signing["proof"]}
+        if facts["client_secret"]:
+            fields["client_secret"] = facts["client_secret"]
+        tokens = ask_provider(page["name"], facts["token_uri"], fields)
+        if not tokens.get("access_token") or not tokens.get("refresh_token"):
+            raise Problem(f"{page['name']} gave no lasting permission. Begin again.")
+        granted = str(tokens.get("scope") or facts["scope"]).split()
+        parts = {part for part, permission in page["parts"].items() if permission in granted}
+        if not parts:
+            raise Problem(f"{page['name']} was told to share nothing. Begin again, and allow email, calendar or contacts.")
+        identity = ask_provider(page["name"], page["who"], token=tokens["access_token"]).get(page["identity"])
+        if not isinstance(identity, str) or not identity:
+            raise Problem(f"{page['name']} did not tell whose account this is.")
+        kept = {"authorization_code": told["code"], "access_token": tokens["access_token"], "refresh_token": tokens["refresh_token"],
+                "access_token_expires_at": int((time.time() + int(tokens.get("expires_in") or 0)) * 1_000_000)}
+        if account:
+            if identity.lower() != account["name"].lower():
+                raise Problem(f"This was the account {identity}, but {account['name']} has to be signed in again.")
+            self.renew(account, kept)
+        else:
+            self.add(signing["provider"], identity, identity, kept, {"FilesEnabled": "false"} | {
+                part + "Enabled": "true" if part in parts else "false" for part in page["parts"]})
+
+    # Signing in with a password
 
     def add_email(self, address, password, name="", imap="", smtp=""):
         """Returns False if nobody knows the servers, so that they have to be typed."""
         address, _, domain = split_address(address)
         if domain in ("gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com") and not imap:
-            raise Problem("Google and Microsoft want to be signed in to on a page of their own. Go back and choose them there.")
+            raise Problem("Google is signed in to on its own page. Go back and choose it there." if domain.startswith("g") else
+                          "Microsoft does not take a password from other apps any more.")
         if not password:
             raise Problem("Type the password too.")
         if imap or smtp:
@@ -754,15 +957,8 @@ class Accounts:
         return True
 
     def add_nextcloud(self, server, user, password):
-        server = server.strip().rstrip("/")
-        server = server if "://" in server else "https://" + server
-        parts = urllib.parse.urlsplit(server)
-        if parts.scheme != "https" or not parts.hostname or parts.username:
-            raise Problem("Type the address of the server, such as cloud.example.org. It has to offer https.")
-        user = user.strip()
-        if not user or not password or ":" in user:
-            raise Problem("Type your name and the password too.")
-        token = base64.b64encode(f"{user}:{password}".encode()).decode()
+        server, parts = https_server(server)
+        user, token = name_and_token(user, password)
         request = urllib.request.Request(f"{server}/remote.php/webdav/", method="PROPFIND",
                                          headers={"Authorization": f"Basic {token}", "Depth": "0", "User-Agent": "Tabula"})
         try:
@@ -777,6 +973,31 @@ class Accounts:
         self.add("owncloud", user, f"{user}@{parts.netloc}", {"password": password},
                  {"Uri": server + "/", "CalendarEnabled": "true", "ContactsEnabled": "true", "FilesEnabled": "true",
                   "AcceptSslErrors": "false"})
+
+    def add_dav(self, server, user, password):
+        """Any server with calendars or address books: the address itself, or where such servers say that they have them."""
+        server, parts = https_server(server)
+        user, token = name_and_token(user, password)
+        found, refused, reached = {}, False, False
+        for place in ("/", "/.well-known/caldav", "/.well-known/carddav"):
+            try:
+                answer, url = ask_dav(server + "/" if place == "/" else urllib.parse.urljoin(server, place), token)
+            except ssl.SSLCertVerificationError:
+                raise Problem(f"{parts.hostname} cannot prove that it is the right server. Nothing was sent.") from None
+            except OSError:
+                continue
+            reached = True
+            refused |= answer.status in (401, 403)
+            if answer.status < 300:
+                for part in dav_parts(answer):
+                    found.setdefault(part, url)
+        if not found:
+            raise Problem(f"{parts.hostname} cannot be reached." if not reached else "The server refuses the name or the password." if refused
+                          else "No calendars and no contacts were found there. The provider's help pages name the address for CalDAV.")
+        self.add("webdav", user, user if "@" in user else f"{user}@{parts.netloc}", {"password": password}, {
+            "Uri": "", "FilesEnabled": "false", "AcceptSslErrors": "false",
+            "CalDavUri": found.get("CalDavUri", ""), "CalendarEnabled": "true" if "CalDavUri" in found else "false",
+            "CardDavUri": found.get("CardDavUri", ""), "ContactsEnabled": "true" if "CardDavUri" in found else "false"})
 
 
 class Stay(urllib.request.HTTPRedirectHandler):
@@ -809,7 +1030,8 @@ def find_zones(words):
 
 
 def keep_zone(zone):
-    """The next start uses it: os/virtual-phone/mobile-os-session.sh."""
+    """The shell uses it at once, clock-service.py from its next look on, and the next start of the phone
+    from its beginning: os/virtual-phone/mobile-os-session.sh."""
     if zone not in zoneinfo.available_timezones():
         raise Problem("There is no such time zone.")
     folder = data_folder()
@@ -852,7 +1074,7 @@ class Settings:
         self.bluetooth = Bluetooth(system, lambda question: self.emit(event="ask", ask=question))
         self.accounts = Accounts(session)
         self.readers = {"wifi": self.wifi.read, "bluetooth": self.bluetooth.read, "mobile": lambda: read_mobile(system),
-                        "sound": read_sound, "display": read_display, "battery": read_battery, "storage": read_storage,
+                        "sound": read_sound, "display": read_display, "nfc": read_nfc, "battery": read_battery, "storage": read_storage,
                         "folders": read_folders, "about": read_about, "accounts": self.accounts.read}
 
     def emit(self, **event):
@@ -927,6 +1149,12 @@ class Settings:
             self.bluetooth.disconnect(request["id"])
         elif do == "bluetooth-forget":
             self.bluetooth.forget(request["id"])
+        elif do == "automatic-brightness":
+            if hardware.automatic_brightness(bool(value)) is None:
+                raise Problem("The light sensor does not answer right now.")
+        elif do == "nfc":
+            if hardware.nfc(bool(value)) is None:
+                raise Problem("The NFC chip does not answer right now.")
         elif do == "radio":
             hardware.run("nmcli", "radio", "wwan", "on" if value else "off")
         elif do == "data":
@@ -940,6 +1168,14 @@ class Settings:
                 raise Problem("The servers of this provider are not known. Type them: the provider's help pages name them.")
         elif do == "account-nextcloud":
             self.accounts.add_nextcloud(request["server"], request["user"], request["password"])
+        elif do == "account-dav":
+            self.accounts.add_dav(request["server"], request["user"], request["password"])
+        elif do == "account-password":
+            self.accounts.type_password(request["id"], request["password"])
+        elif do == "account-page":
+            self.emit(event="visit", **self.accounts.begin(request["provider"], request.get("id", "")))
+        elif do == "account-back":
+            self.accounts.finish(request["uri"])
         elif do == "account-use":
             self.accounts.use(request["id"], request["name"], bool(value))
         elif do == "account-remove":
@@ -1024,5 +1260,14 @@ class NoBus:
         return {}
 
 
+def online_accounts():
+    """The other end of ask_library."""
+    try:
+        answer = goa_library(json.load(sys.stdin))
+    except (Problem, OSError, AttributeError) as error:
+        answer = {"problem": str(error) if isinstance(error, Problem) else "This phone does not have the online accounts installed."}
+    print(json.dumps(answer))
+
+
 if __name__ == "__main__":
-    Settings().run()
+    online_accounts() if sys.argv[1:] == ["online-accounts"] else Settings().run()

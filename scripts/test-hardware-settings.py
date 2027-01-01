@@ -168,7 +168,12 @@ def lte(state=8, quality=65, technology=LTE, **others):
 
 
 class RadioStatusTests(unittest.TestCase):
-    def texts(self, nfc=False, mobile=None, **state):
+    def test_nfc(self):
+        for state, text in ((None, "Unavailable"), (False, "Off"), (True, "On")):
+            self.assertEqual(self.texts(nfc=state)["nfc"], text)
+            self.assertEqual("nfc" in self.bright, state is True)
+
+    def texts(self, nfc=None, mobile=None, **state):
         objects = {path: one for found in phone(**state).values() for path, one in found.items()}
         status = hardware.radio_status(objects, nfc, mobile)
         self.bright = {name for name, one in status.items() if one["on"]}
@@ -184,7 +189,7 @@ class RadioStatusTests(unittest.TestCase):
         self.assertEqual(
             self.texts(modem=lte(11, 88, LTE | NR), network=5, bluetooth=True, headset=True, nfc=True), {
                 "wifi": "Connected", "signal": "5G 88%", "data": "On", "roaming": "Yes",
-                "bluetooth": "Connected", "nfc": "Available", "airplane": "Off"})
+                "bluetooth": "Connected", "nfc": "On", "airplane": "Off"})
         self.assertEqual(self.bright, {"wifi", "signal", "data", "roaming", "bluetooth", "nfc"})
 
     def test_wifi(self):
@@ -239,6 +244,59 @@ class RadioStatusTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("dbus-daemon"), "needs dbus-daemon")
+class DeviceTests(unittest.TestCase):
+    """The phone's own services for the sensors and NFC, each with a stand-in that answers on its socket."""
+
+    def serve(self, name, answer):
+        import threading
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(f"{folder}/link")
+        server.listen()
+        self.heard = []
+
+        def run():
+            while True:
+                try:
+                    link, _ = server.accept()
+                except OSError:
+                    return
+                with link:
+                    answer(link)
+        threading.Thread(target=run, daemon=True).start()
+        self.enterContext(patch.object(hardware, name, f"{folder}/link"))
+
+    def test_automatic_brightness(self):
+        on = [False]
+
+        def answer(link):
+            words = link.recv(100).split()
+            if words[1:]:
+                on[0] = words[1] == b"on"
+            link.sendall(b"automatic on\n" if on[0] else b"automatic off\n")
+        with patch.object(hardware, "SENSORS", "/nonexistent"):
+            self.assertIsNone(hardware.automatic_brightness())
+        self.serve("SENSORS", answer)
+        self.assertEqual([hardware.automatic_brightness(one) for one in (None, True, None, False)], [False, True, True, False])
+
+    def test_nfc(self):
+        on = [False]
+
+        def answer(link):
+            def tell():
+                link.sendall(json.dumps({"on": on[0]}).encode() + b"\n")
+            tell()
+            for words in link.makefile("rb"):
+                if words in (b"on\n", b"off\n"):
+                    on[0] = words == b"on\n"
+                    tell()
+        with patch.object(hardware, "NFC", "/nonexistent"):
+            self.assertIsNone(hardware.nfc())
+        self.serve("NFC", answer)
+        self.assertEqual([hardware.nfc(one) for one in (None, True, None, False)], [False, True, True, False])
+
+
 class WatchTests(unittest.TestCase):
     """Runs the watch as the shell does, on a bus with services that only list what they have."""
 

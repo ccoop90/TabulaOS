@@ -2,10 +2,8 @@ pub use makepad_widgets;
 use makepad_widgets::*;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 mod abacus;
 use abacus::Abacus;
@@ -21,14 +19,13 @@ mod door;
 mod folders;
 mod folio;
 use folio::Folio;
+mod graphics;
 mod keyboard;
 use keyboard::{InputState, Keyboard, Target};
 mod list;
-mod native_apps;
 mod navigation;
 mod pinch;
 mod power;
-use native_apps::NativeApps;
 mod battery;
 mod chronos;
 use chronos::{Chronos, Entry};
@@ -77,6 +74,7 @@ fn main() {
         }
         return;
     }
+    graphics::choose();
     program::app_main();
 }
 
@@ -1266,6 +1264,18 @@ script_mod! {
         draw_text +: {text_style: theme.font_regular{font_size: 22}}
     }
 
+    mod.widgets.CitadelPaperBase = #(citadel::paper::CitadelPaper::register_widget(vm))
+    mod.widgets.CitadelPaper = set_type_default() do mod.widgets.CitadelPaperBase{
+        width: Fill
+        height: Fill
+    }
+    mod.widgets.CitadelTableBase = #(citadel::sheet::CitadelTable::register_widget(vm))
+    mod.widgets.CitadelTable = set_type_default() do mod.widgets.CitadelTableBase{
+        width: Fill
+        height: Fill
+        draw_text +: {text_style: theme.font_regular{font_size: 12}}
+    }
+
     mod.widgets.SlateListBase = #(list::SlateList::register_widget(vm))
     mod.widgets.SlateList = set_type_default() do mod.widgets.SlateListBase{
         width: Fill
@@ -1290,6 +1300,10 @@ script_mod! {
             LinesRow := SlateLines{
                 padding: Inset{left: 12 right: 12}
                 row_title +: {padding: theme.mspace_1{top: 0 bottom: 2}}
+            }
+            PassageRow := SlateLines{
+                padding: Inset{left: 12 right: 12 top: 7 bottom: 7}
+                row_title +: {draw_text +: {text_style: theme.font_regular{font_size: 13 line_spacing: 1.3}}}
             }
         }
     }
@@ -1539,7 +1553,7 @@ script_mod! {
                                     width: Fill height: Fit
                                     draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
                                 }
-                                courier_accounts := SlatePrimary{visible: false text: "OPEN ONLINE ACCOUNTS"}
+                                courier_accounts := SlatePrimary{visible: false text: "ADD AN ACCOUNT"}
                             }
                             courier_files_box := View{
                                 visible: false
@@ -1863,6 +1877,152 @@ script_mod! {
                                 }
                                 citadel_text := SlateControl{visible: false height: 48 text: "OPEN AS TEXT"}
                             }
+                            citadel_reader := View{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 4
+                                citadel_finding := View{
+                                    visible: false
+                                    width: Fill height: 48 flow: Right spacing: 4 align: Align{y: 0.5}
+                                    citadel_find := CourierInput{
+                                        width: Fill empty_text: "Find in this document"
+                                        autocorrect: Disabled
+                                        return_key_type: Search
+                                    }
+                                    citadel_found := Label{
+                                        width: Fit height: Fit text: "" padding: Inset{left: 6 right: 6}
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                    }
+                                    citadel_find_last := SlateControl{width: 48 height: Fill text: "∧" draw_text +: {text_style: theme.font_bold{font_size: 14}}}
+                                    citadel_find_next := SlateControl{width: 48 height: Fill text: "∨" draw_text +: {text_style: theme.font_bold{font_size: 14}}}
+                                }
+                                citadel_cell := View{
+                                    visible: false
+                                    width: Fill height: 48 flow: Right spacing: 4 align: Align{y: 0.5}
+                                    citadel_cell_name := Label{
+                                        width: Fit height: Fit text: "" padding: Inset{left: 8 right: 8}
+                                        draw_text +: {color: SlateAmber text_style: theme.font_bold{font_size: 12}}
+                                    }
+                                    citadel_cell_hint := Label{
+                                        width: Fit height: Fit text: "Tap a cell to change it" padding: Inset{left: 8}
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 12}}
+                                    }
+                                    citadel_value_row := View{
+                                        visible: false
+                                        width: Fill height: Fit
+                                        citadel_value := CourierInput{
+                                            width: Fill empty_text: "Empty"
+                                            autocorrect: Disabled
+                                            return_key_type: Done
+                                        }
+                                    }
+                                }
+                                citadel_status := View{
+                                    visible: false
+                                    width: Fill height: Fill padding: 12
+                                    citadel_status_text := Label{
+                                        width: Fill height: Fit
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 13}}
+                                    }
+                                }
+                                citadel_secrets := View{
+                                    visible: false
+                                    width: Fill height: Fill flow: Down spacing: 8 padding: Inset{top: 12}
+                                    Label{
+                                        width: Fill height: Fit padding: Inset{left: 4 right: 4}
+                                        text: "This document has a password."
+                                        draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+                                    }
+                                    citadel_secret := CourierInput{
+                                        width: Fill empty_text: "Password"
+                                        autocorrect: Disabled
+                                        return_key_type: Done
+                                        is_password: true
+                                    }
+                                    citadel_secret_enter := SlatePrimary{text: "OPEN"}
+                                }
+                                citadel_papers := View{
+                                    visible: false
+                                    width: Fill height: Fill
+                                    citadel_paper := mod.widgets.CitadelPaper{}
+                                }
+                                citadel_sheets := View{
+                                    visible: false
+                                    width: Fill height: Fill
+                                    citadel_table := mod.widgets.CitadelTable{}
+                                }
+                                citadel_lines := mod.widgets.SlateList{visible: false}
+                                citadel_source := FolioEditor{
+                                    visible: false
+                                    citadel_code := CourierInput{
+                                        width: Fill height: Fill
+                                        is_multiline: true
+                                        empty_text: "This file is empty"
+                                        autocorrect: Disabled
+                                        draw_text +: {text_style: theme.font_code{font_size: 11 line_spacing: 1.35}}
+                                        draw_bg +: {pixel: fn() {return self.shell_bg}}
+                                    }
+                                }
+                                citadel_prose := FolioEditor{
+                                    visible: false
+                                    citadel_body := CourierInput{
+                                        width: Fill height: Fill
+                                        is_multiline: true
+                                        empty_text: "An empty line"
+                                        draw_text +: {text_style: theme.font_regular{font_size: 13 line_spacing: 1.35}}
+                                        draw_bg +: {pixel: fn() {return self.shell_bg}}
+                                    }
+                                }
+                                citadel_parts := View{
+                                    visible: false
+                                    width: Fill height: 48 flow: Right spacing: 4 align: Align{y: 0.5}
+                                    citadel_part_last := SlateControl{width: 64 height: Fill text: "←" draw_text +: {text_style: theme.font_bold{font_size: 14}}}
+                                    View{
+                                        width: Fill height: Fill align: Align{x: 0.5 y: 0.5}
+                                        citadel_part := Label{
+                                            width: Fit height: Fit text: ""
+                                            draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 12}}
+                                        }
+                                    }
+                                    citadel_part_next := SlateControl{width: 64 height: Fill text: "→" draw_text +: {text_style: theme.font_bold{font_size: 14}}}
+                                }
+                                citadel_shape := View{
+                                    visible: false
+                                    width: Fill height: 44 flow: Right spacing: 4
+                                    citadel_row_add := SlateControl{height: Fill text: "+ ROW"}
+                                    citadel_row_remove := SlateControl{height: Fill text: "− ROW"}
+                                    citadel_column_add := SlateControl{height: Fill text: "+ COLUMN"}
+                                    citadel_column_remove := SlateControl{height: Fill text: "− COLUMN"}
+                                }
+                                citadel_line_actions := View{
+                                    visible: false
+                                    width: Fill height: 48 flow: Right spacing: 4
+                                    citadel_line_remove := SlateControl{height: Fill text: "REMOVE"}
+                                    citadel_line_add := SlateControl{height: Fill text: "ADD BELOW"}
+                                    citadel_line_done := SlatePrimary{height: Fill text: "DONE"}
+                                }
+                                citadel_ways := View{
+                                    visible: false
+                                    width: Fill height: 48 flow: Right spacing: 4
+                                    citadel_sheet := SlateControl{height: Fill text: ""}
+                                    citadel_find_open := SlateControl{height: Fill text: "FIND"}
+                                    citadel_way := SlateControl{height: Fill text: ""}
+                                    citadel_save := SlatePrimary{height: Fill text: "SAVE"}
+                                }
+                                citadel_question := View{
+                                    visible: false
+                                    width: Fill height: Fit flow: Down spacing: 8 padding: Inset{top: 8}
+                                    citadel_question_text := Label{
+                                        width: Fill height: Fit padding: Inset{left: 12 right: 12} max_lines: 8
+                                        draw_text +: {color: SlateAmber text_style: theme.font_regular{font_size: 12}}
+                                    }
+                                    View{
+                                        width: Fill height: 48 flow: Right spacing: 4
+                                        citadel_stay := SlateControl{height: Fill text: "STAY"}
+                                        citadel_second := SlateControl{height: Fill text: ""}
+                                        citadel_first := SlatePrimary{height: Fill text: ""}
+                                    }
+                                }
+                            }
                             citadel_unpack := SlatePrimary{visible: false text: "UNPACK"}
                             citadel_undo := SlateControl{visible: false height: 48 text: "BRING IT BACK"}
                             citadel_carry := View{
@@ -1974,6 +2134,7 @@ script_mod! {
                                     draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 12}}
                                 }
                                 remus_copy := SlatePrimary{text: "COPY MY CODE"}
+                                remus_reachable := SlateControl{height: 48 text: "REACHABLE IN THE BACKGROUND: ON" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
                                 remus_servers := SlateControl{height: 48 text: "SERVERS"}
                                 remus_about := Label{
                                     width: Fill height: Fit
@@ -2434,7 +2595,7 @@ script_mod! {
                                     chronos_subscribe := SlateControl{height: Fill text: "FOLLOW A LINK"}
                                 }
                                 View{width: Fill height: 48 flow: Right spacing: 4
-                                    chronos_accounts := SlateControl{height: Fill text: "ONLINE ACCOUNTS"}
+                                    chronos_accounts := SlateControl{height: Fill text: "ACCOUNTS"}
                                     chronos_synchronize := SlateControl{height: Fill text: "SYNCHRONIZE NOW"}
                                 }
                                 chronos_week := SlateControl{height: 48}
@@ -3236,20 +3397,6 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
 
                     }
                     }
-                    native_reader_panel := View{
-                        width: Fill
-                        height: Fill
-                        flow: Down
-                        spacing: 0
-                        padding: 0
-                        visible: false
-                        native_app_surface := View{
-                            width: Fill
-                            height: Fill
-                        }
-                        native_app_status := Label{visible: false width: Fill height: Fit max_lines: 4 text: ""}
-                    }
-
                     keyboard_panel := View{
                         // The keyboard has a window of its own here, and tells how high.
                         width: Fill
@@ -3308,10 +3455,8 @@ pub struct App {
     #[rust]
     abacus: Abacus,
     #[rust]
-    native_apps: NativeApps,
     /// The app on screen was asked to close then, and may refuse.
     #[rust]
-    close_asked: Option<Instant>,
     #[rust]
     zephyr: Zephyr,
     #[rust]
@@ -3348,8 +3493,6 @@ pub struct App {
     /// The apps in the order that their tiles have on screen.
     #[rust]
     tiles: Vec<(&'static str, &'static str, &'static str)>,
-    #[rust]
-    pending_app_usage: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3369,7 +3512,6 @@ enum AppScreen {
     Courier,
     Settings,
     Remus,
-    NativeReader,
 }
 
 impl AppScreen {
@@ -3396,9 +3538,6 @@ fn own_panels() -> [(&'static [LiveId], AppScreen); 13] {
         (ids!(zephyr_panel), AppScreen::Zephyr),
     ]
 }
-
-/// How long a contained app may take to close until it seems to have refused.
-const CLOSE_NOTICE: Duration = Duration::from_secs(5);
 
 /// Makepad would also compute a second picture of each letter, which its shader does not use.
 /// It takes a helper thread long, and most of the room that the letters have.
@@ -3505,15 +3644,7 @@ impl App {
         self.keyboard_layout(cx);
     }
 
-    /// A contained app would cover any other page.
-    fn hide_native_app(&mut self) {
-        if let Err(error) = self.native_apps.hide() {
-            log!("mobile-os-shell: {error}");
-        }
-    }
-
     fn show_home(&mut self, cx: &mut Cx) {
-        self.hide_native_app();
         self.put_keyboard_away(cx);
         self.origins.clear();
         self.refresh_app_tiles(cx);
@@ -3522,9 +3653,6 @@ impl App {
         self.ui.button(cx, ids!(slate_all_apps)).set_text(cx, "ALL APPS  →");
         self.apps_reveal = None;
         self.current_screen = AppScreen::Home;
-        self.ui
-            .widget(cx, ids!(native_reader_panel))
-            .set_visible(cx, false);
         self.ui
             .widget(cx, ids!(shell_content_scroll))
             .set_visible(cx, true);
@@ -3588,16 +3716,12 @@ impl App {
     }
 
     fn show_workspace(&mut self, cx: &mut Cx, screen: AppScreen) {
-        if screen != AppScreen::NativeReader {
-            self.hide_native_app();
-        }
-        // Another contained app is another page too.
-        if screen != self.current_screen || screen == AppScreen::NativeReader {
+        if screen != self.current_screen {
             self.put_keyboard_away(cx);
         }
         self.ui
             .widget(cx, ids!(shell_content_scroll))
-            .set_visible(cx, screen != AppScreen::NativeReader);
+            .set_visible(cx, true);
         self.current_screen = screen;
         self.ui.widget(cx, ids!(header)).set_visible(cx, false);
         self.ui
@@ -3610,9 +3734,6 @@ impl App {
         let fixed = screen.is_own_app();
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: #(fixed)});
         self.refresh_navigation_clock(cx);
-        self.ui
-            .widget(cx, ids!(native_reader_panel))
-            .set_visible(cx, screen == AppScreen::NativeReader);
     }
 
     /// Of Tabula's own apps, only the one on screen has its page there.
@@ -3834,6 +3955,26 @@ impl App {
                         self.open_citadel(cx);
                     }
                 },
+                citadel::Wish::Sound { path, named } => {
+                    let place = self.place();
+                    match self.zephyr.play_file(cx, &path, &named) {
+                        Ok(()) => {
+                            self.open_zephyr(cx);
+                            self.origins.opened_from(place);
+                            self.refresh_zephyr_slate(cx);
+                        }
+                        Err(error) if path == named => {
+                            log!("mobile-os-shell: {error}");
+                            if self.current_screen != AppScreen::Citadel {
+                                self.origins.opened_from(place);
+                                self.open_citadel(cx);
+                            }
+                            self.citadel.prepare_sound(&path);
+                        }
+                        Err(error) => self.citadel.say(error),
+                    }
+                }
+                citadel::Wish::Back => self.go_back(cx),
                 citadel::Wish::Email(paths) => {
                     self.open_courier(cx, Some(Tab::Email));
                     for path in paths {
@@ -3908,6 +4049,15 @@ impl App {
                 beacon::Wish::Back => {
                     if self.current_screen == AppScreen::Beacon {
                         self.navigate_back(cx);
+                    }
+                }
+                beacon::Wish::SignedIn { page, address } => {
+                    if self.settings.signed_in(&address) {
+                        self.beacon.close(page);
+                        if self.current_screen == AppScreen::Beacon {
+                            self.origins.take();
+                            self.open_settings(cx);
+                        }
                     }
                 }
                 beacon::Wish::OpenFile { path, kind } => {
@@ -3999,7 +4149,10 @@ impl App {
         if self.current_screen == AppScreen::Courier && self.courier.back(cx, &self.ui) {
             return;
         }
-        if self.current_screen == AppScreen::Zephyr && self.zephyr.back(cx, &self.ui) {
+        if self.current_screen == AppScreen::Zephyr {
+            if !self.zephyr.back(cx, &self.ui) {
+                self.go_back(cx);
+            }
             return;
         }
         if self.current_screen == AppScreen::Almanac && self.almanac.back(cx, &self.ui) {
@@ -4056,9 +4209,7 @@ impl App {
             }
             return;
         }
-        if self.current_screen == AppScreen::NativeReader {
-            self.close_native_app(cx);
-        } else if self.current_screen != AppScreen::Home {
+        if self.current_screen != AppScreen::Home {
             self.show_home(cx);
         }
     }
@@ -4072,7 +4223,6 @@ impl App {
             AppScreen::Chronos => Some(Origin::Chronos),
             AppScreen::Citadel => Some(Origin::Citadel),
             AppScreen::Folio => Some(Origin::Folio),
-            AppScreen::NativeReader => self.native_apps.foreground().map(Origin::App),
             AppScreen::Settings => Some(Origin::Settings),
             _ => None,
         }
@@ -4092,29 +4242,12 @@ impl App {
                 },
                 Origin::Folio => return self.show_folio(cx, |folio, cx, ui| folio.open(cx, ui)),
                 Origin::Settings => return self.open_settings(cx),
-                Origin::App(kind) => match self.native_apps.show(kind) {
-                    Ok(()) => return self.show_native_app(cx),
-                    Err(error) => log!("mobile-os-shell: {error}"),
-                },
             }
         }
         self.show_home(cx);
     }
 
-    fn show_native_app(&mut self, cx: &mut Cx) {
-        self.show_workspace(cx, AppScreen::NativeReader);
-        self.ui.redraw(cx);
-    }
-
     fn navigate_home(&mut self, cx: &mut Cx) {
-        if self.current_screen == AppScreen::NativeReader {
-            if let Err(error) = self.native_apps.hide() {
-                log!("mobile-os-shell: {error}");
-                self.show_app_status(cx, &error);
-                return;
-            }
-            self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
-        }
         if self.current_screen != AppScreen::Home {
             self.show_home(cx);
         } else {
@@ -4125,72 +4258,11 @@ impl App {
         }
     }
 
-    /// Says something below the app on screen.
-    fn show_app_status(&mut self, cx: &mut Cx, status: &str) {
-        self.close_asked = None;
-        self.ui.label(cx, ids!(native_app_status)).set_text(cx, status);
-        self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, true);
-    }
-
-    /// Back in a contained app.
-    fn close_native_app(&mut self, cx: &mut Cx) {
-        match self.native_apps.request_close() {
-            Ok(()) => {
-                self.show_app_status(cx, "Close the app or resolve its save prompt to return.");
-                self.close_asked = self.native_apps.has_opened().then(Instant::now);
-            }
-            Err(error) => {
-                log!("mobile-os-shell: {error}");
-                self.show_app_status(cx, &error);
-            }
-        }
-    }
-
     fn pixels(&self, cx: &mut Cx, id: &[LiveId]) -> keyboard::Bounds {
         pixels(&self.ui, cx, id)
     }
 
-    fn update_native_surface(&mut self, cx: &mut Cx) {
-        if self.current_screen != AppScreen::NativeReader {
-            return;
-        }
-        let bounds = self.pixels(cx, ids!(native_app_surface));
-        if let Err(error) = self.native_apps.update_bounds(bounds) {
-            log!("mobile-os-shell: {error}");
-            self.show_app_status(cx, &error);
-        }
-    }
-
-    /// Opens the contained open-source client for a home app. Errors when the
-    /// client cannot run in the current session; there are no built-in fallbacks.
-    fn open_client_app(
-        &mut self,
-        cx: &mut Cx,
-        app_id: &str,
-        origin: Option<Origin>,
-    ) -> Result<String, String> {
-        #[cfg(target_os = "linux")]
-        {
-            let root = self.store()?.root().to_path_buf();
-            let name = self.native_apps.launch_client(app_id, root)?;
-            self.pending_app_usage = HOME_APPS
-                .iter()
-                .find(|(id, _, _)| *id == app_id)
-                .map(|(id, _, _)| (*id, name));
-            self.origins.opened_from(origin);
-            self.show_opening(cx, name);
-            Ok(format!("Opening {name}…"))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (cx, origin);
-            Err(format!(
-                "Open-source client for {app_id} requires the Linux X11 session."
-            ))
-        }
-    }
-
-    /// Opens a file in Vision, in Folio or in the contained app for its kind. The caller tells `origins`
+    /// Opens a file in the app for its kind. The caller tells `origins`
     /// where it came from.
     fn open_file(&mut self, cx: &mut Cx, kind: &str, path: PathBuf) -> Result<(), String> {
         if kind == "vision" {
@@ -4201,101 +4273,22 @@ impl App {
             self.open_chronos(cx, Entry::Stay);
             return Ok(());
         }
-        if kind == "files" || kind == "archive" {
+        if kind == "media" {
+            self.citadel.play(path);
+            self.grant_citadel_wishes(cx);
+            return Ok(());
+        }
+        // A text that is no note of Folio's stays what it is.
+        if kind != "folio" || !self.folio.holds(&path) {
+            let handed = self.current_screen != AppScreen::Citadel;
             self.show_workspace(cx, AppScreen::Citadel);
             self.citadel.open(cx, &self.ui);
-            self.citadel.open_file(cx, &self.ui, &path);
+            self.citadel.open_file(cx, &self.ui, &path, kind, handed);
             return Ok(());
         }
-        if kind == "folio" {
-            self.folio.open_file(cx, &self.ui, &path)?;
-            self.show_folio(cx, |_, _, _| {});
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let root = self.store()?.root().to_path_buf();
-            let name = self.native_apps.open_file(kind, path, root)?;
-            self.show_opening(cx, name);
-            Ok(())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (cx, path);
-            Err(format!("Opening {kind} files requires the Linux X11 session."))
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn show_opening(&mut self, cx: &mut Cx, name: &str) {
-        self.show_native_app(cx);
-        self.show_app_status(cx, &format!("Opening {name}… Tap Home to leave it loading."));
-    }
-
-    fn poll_native_apps(&mut self, cx: &mut Cx) {
-        if self.close_asked.is_some_and(|asked| asked.elapsed() > CLOSE_NOTICE) {
-            self.close_asked = None;
-            self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, false);
-        }
-        match self.native_apps.activity() {
-            Ok(Some(title)) => {
-                if self.current_screen == AppScreen::NativeReader {
-                    self.close_asked = None;
-                    self.ui.widget(cx, ids!(native_app_status)).set_visible(cx, false);
-                    // Home still says that the app is opening.
-                    self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
-                }
-                if self.pending_app_usage.is_some_and(|(_, name)| name == title) {
-                    if let Some((id, _)) = self.pending_app_usage.take() {
-                        if let Err(error) = self.record_app_usage(id) {
-                            log!("mobile-os-shell: {error}");
-                            self.show_app_status(cx, &error);
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                log!("mobile-os-shell: {error}");
-                self.show_app_status(cx, &error);
-            }
-            Ok(None) => {}
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(kind) = self.native_apps.take_wanted() {
-            let place = self.place();
-            match self.native_apps.show(kind) {
-                Ok(()) => {
-                    self.origins.opened_from(place);
-                    self.show_native_app(cx);
-                }
-                Err(error) => log!("mobile-os-shell: {error}"),
-            }
-        }
-        if let Some((kind, foreground, result)) = self.native_apps.poll() {
-            self.origins.app_ended(kind);
-            if !foreground || self.current_screen != AppScreen::NativeReader {
-                if let Err(error) = result {
-                    log!("mobile-os-shell: background app failed: {error}");
-                    self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
-                }
-                return;
-            }
-            self.pending_app_usage = None;
-            let failed = result.is_err();
-            let status = result.unwrap_or_else(|error| format!("Could not run app: {error}"));
-            if failed {
-                log!("mobile-os-shell: {status}");
-            }
-            self.go_back(cx);
-            match self.current_screen {
-                AppScreen::Courier if failed => {
-                    self.courier.say(status);
-                    self.open_courier(cx, None);
-                }
-                AppScreen::Courier | AppScreen::NativeReader => {}
-                _ => self.ui.label(cx, ids!(utility_status)).set_text(cx, &status),
-            }
-        }
+        self.folio.open_file(cx, &self.ui, &path)?;
+        self.show_folio(cx, |_, _, _| {});
+        Ok(())
     }
 
     fn update_font_sizes(&mut self, cx: &mut Cx) {
@@ -4377,7 +4370,7 @@ impl App {
                 log!("mobile-os-shell: {error}");
             }
             self.origins.clear();
-            self.citadel.start();
+            self.citadel.start(cx, &self.ui);
             self.open_citadel(cx);
             return;
         }
@@ -4458,20 +4451,7 @@ impl App {
         }
         if app_id == "courier" {
             self.open_courier(cx, Some(Tab::Inbox));
-            return;
         }
-        let status = match self.open_client_app(cx, app_id, None) {
-            Ok(status) => status,
-            Err(error) => {
-                self.ui
-                    .widget(cx, ids!(apps_scroll))
-                    .set_scroll_pos(cx, Vec2d::default());
-                format!("{name} unavailable: {error}")
-            }
-        };
-        self.ui
-            .label(cx, ids!(utility_status))
-            .set_text(cx, &status);
     }
 
     fn open_settings(&mut self, cx: &mut Cx) {
@@ -4508,10 +4488,24 @@ impl App {
                         cx.quit();
                     }
                 }),
-                settings::Wish::OnlineAccounts => self.open_client_app(cx, "online-accounts", Some(Origin::Settings)).map(drop),
+                settings::Wish::Zone(zone) => {
+                    settings::use_zone(&zone);
+                    self.courier.use_zone(&zone);
+                    self.vision.use_zone(&zone);
+                    self.remus.use_zone(&zone);
+                    self.beacon.use_zone(&zone);
+                    self.update_clock(cx);
+                    Ok(())
+                }
+                settings::Wish::Visit(address) => {
+                    self.origins.opened_from(Some(Origin::Settings));
+                    self.beacon.visit(&address);
+                    self.open_beacon(cx);
+                    Ok(())
+                }
                 settings::Wish::Files => {
                     self.origins.opened_from(Some(Origin::Settings));
-                    self.citadel.start();
+                    self.citadel.start(cx, &self.ui);
                     self.open_citadel(cx);
                     Ok(())
                 }
@@ -4594,6 +4588,7 @@ impl App {
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
+        graphics::chosen();
         set_base_theme(cx, BaseTheme::Dark);
         draw_plain_letters(cx);
         for (id, data) in slate_icons() {
@@ -4859,13 +4854,6 @@ impl AppMain for App {
             }
             return;
         }
-        if let Event::WindowCloseRequested(request) = event {
-            if self.current_screen == AppScreen::NativeReader {
-                request.accept_close.set(false);
-                self.close_native_app(cx);
-                return;
-            }
-        }
         if matches!(event, Event::WindowGeomChange(_)) {
             self.update_font_sizes(cx);
         }
@@ -4879,6 +4867,7 @@ impl AppMain for App {
         let swiped_back = gesture == Some(NavigationGesture::Back)
             && !self.zephyr.scrubbing()
             && !self.settings.sliding()
+            && !(self.current_screen == AppScreen::Citadel && self.citadel.holding(cx, &self.ui))
             && !(self.current_screen == AppScreen::Vision && self.vision.holding(cx, &self.ui));
         let mut lifted = None;
         if swiped_back {
@@ -4897,7 +4886,6 @@ impl AppMain for App {
                 self.battery_ticks = 0;
                 self.update_battery_bar(cx);
             }
-            self.poll_native_apps(cx);
             self.settings.poll(cx, &self.ui);
             if let Err(error) = self.settings.watch_radios() {
                 log!("mobile-os-shell: {error}");
@@ -4931,7 +4919,6 @@ impl AppMain for App {
         }
         self.match_event(cx, event);
         if matches!(event, Event::Signal) {
-            self.poll_native_apps(cx);
             self.settings.poll(cx, &self.ui);
             self.refresh_settings_slate(cx);
             self.poll_zephyr(cx);
@@ -4973,7 +4960,7 @@ impl AppMain for App {
                 self.bring_keyboard(cx, field);
             }
         } else if self.citadel.is_open() {
-            self.citadel.leave();
+            self.citadel.leave(cx, &self.ui);
         }
         if self.current_screen == AppScreen::Settings {
             self.settings.handle_event(cx, &self.ui, event);
@@ -5031,7 +5018,6 @@ impl AppMain for App {
             // A call, another app or Home has taken the screen.
             self.vision.leave(cx, &self.ui);
         }
-        self.update_native_surface(cx);
         self.update_keys(cx);
         if matches!(
             event,
@@ -5047,9 +5033,10 @@ impl AppMain for App {
                     .map(|touch| touch.abs),
                 _ => None,
             };
-            if self.current_screen != AppScreen::NativeReader && point.is_some() {
-                // Folio's text can be scrolled, and only a tap calls the keyboard.
-                for (id, _) in shell_text_inputs().into_iter().filter(|(id, _)| *id != ids!(folio_text)) {
+            if point.is_some() {
+                // These texts can be scrolled, and only a tap calls the keyboard.
+                let scrolled: [&[LiveId]; 3] = [ids!(folio_text), ids!(citadel_code), ids!(citadel_body)];
+                for (id, _) in shell_text_inputs().into_iter().filter(|(id, _)| !scrolled.contains(id)) {
                     let widget = self.ui.widget(cx, id);
                     if point.is_some_and(|point| widget.point_hits_area(cx, point)) {
                         self.ui.text_input(cx, id).take_key_focus(cx);
@@ -5160,27 +5147,7 @@ impl App {
 
     fn update_keyboard_focus(&mut self, cx: &mut Cx) {
         let mut target = None;
-        if self.current_screen == AppScreen::NativeReader {
-            if let Some(path) = self.native_apps.input_path() {
-                match fs::read_to_string(path) {
-                    Ok(state) => match keyboard::NativeInputFocus::parse(&state) {
-                        Ok(focus) => {
-                            target = focus.editable.then(|| Target {
-                                name: format!("native-{}", focus.serial),
-                                kind: if focus.kind == "private" { "text" } else { focus.kind },
-                                empty: focus.empty,
-                                learn: focus.kind == "text",
-                            });
-                        }
-                        Err(error) => log!("mobile-os-shell: keyboard: {error}"),
-                    },
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        log!("mobile-os-shell: cannot read native keyboard focus: {error}")
-                    }
-                }
-            }
-        } else if let Some(field) = self.beacon.field().filter(|_| self.current_screen == AppScreen::Beacon) {
+        if let Some(field) = self.beacon.field().filter(|_| self.current_screen == AppScreen::Beacon) {
             target = Some(field);
         } else {
             for (id, kind) in shell_text_inputs() {
@@ -5266,7 +5233,7 @@ impl App {
 }
 
 /// The text fields of the shell, with what the keyboard should be like.
-fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 41] {
+fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 46] {
     [
         (ids!(chronos_title), "text"),
         (ids!(chronos_place), "names"),
@@ -5278,6 +5245,11 @@ fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 41] {
         (ids!(chronos_timer_name), "text"),
         (ids!(citadel_words), "search"),
         (ids!(citadel_name), "plain"),
+        (ids!(citadel_find), "search"),
+        (ids!(citadel_value), "plain"),
+        (ids!(citadel_secret), "password"),
+        (ids!(citadel_code), "plain"),
+        (ids!(citadel_body), "text"),
         (ids!(cumulo_words), "search"),
         (ids!(remus_name), "names"),
         (ids!(remus_code), "plain"),
@@ -5367,7 +5339,7 @@ impl App {
             && self.keys.ready()
             && !matches!(
                 self.current_screen,
-                AppScreen::Home | AppScreen::NativeReader | AppScreen::Courier | AppScreen::Beacon | AppScreen::Compass | AppScreen::Chronos | AppScreen::Citadel | AppScreen::Cumulo | AppScreen::Folio | AppScreen::Settings | AppScreen::Remus
+                AppScreen::Home | AppScreen::Courier | AppScreen::Beacon | AppScreen::Compass | AppScreen::Chronos | AppScreen::Citadel | AppScreen::Cumulo | AppScreen::Folio | AppScreen::Settings | AppScreen::Remus
             );
         let height = if preserve_form {
             Size::Fixed(

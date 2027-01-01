@@ -1,9 +1,14 @@
 //! Tabula Citadel: the files of the phone.
 //!
 //! Everything that takes time happens next to the shell: lists and searches in `files.rs`, copies and the trash
-//! in `work.rs`, and archives in `scripts/citadel-service.py`.
+//! in `work.rs`, and archives in `scripts/citadel-service.py`. `reader.rs` shows and changes what is in one file.
 
 mod files;
+pub mod paper;
+mod reader;
+pub mod sheet;
+mod table;
+mod text;
 mod work;
 
 use crate::door;
@@ -14,6 +19,7 @@ use crate::storage::DataStore;
 use crate::trash;
 use files::{about, kind_of, name_of, space, when, Entry, Order};
 use makepad_widgets::*;
+use reader::Reader;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +36,8 @@ const SURE_FOR: Duration = Duration::from_secs(4);
 const REGRET: Duration = Duration::from_secs(12);
 /// The words are looked for when nothing was typed for this long.
 const PAUSE: Duration = Duration::from_millis(400);
+/// Where Tabula opens USB drives: os/oneplus12/drives.
+const DRIVES: &str = "/media";
 /// A text of this many lines is as long as the page for it can show.
 const MOST_INSIDE: usize = 200;
 
@@ -40,12 +48,16 @@ enum Page {
     Trash,
     Details(Vec<PathBuf>),
     Archive(PathBuf),
+    /// A text, a table or a document, which `reader` has. It is always the last one.
+    Document(PathBuf),
 }
 
 /// A page, and the row that was first when another one came over it.
 struct Step {
     page: Page,
     first: usize,
+    /// Another app has opened it, and Back leads there.
+    handed: bool,
 }
 
 /// What is being typed.
@@ -61,20 +73,28 @@ enum Typing {
 pub enum Wish {
     Open { path: PathBuf, kind: &'static str },
     Email(Vec<PathBuf>),
+    /// To play a file, or what was made of it so that it can be played.
+    Sound { path: PathBuf, named: PathBuf },
+    /// Back to the app that Citadel was opened from.
+    Back,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
     Folder(PathBuf),
-    Archive(PathBuf),
+    File { path: PathBuf, kind: &'static str },
 }
 
 fn read_request(request: &Value) -> Result<Request, &'static str> {
     let path = PathBuf::from(request["file"].as_str().ok_or("There is no file to show.")?);
     match request["kind"].as_str() {
-        Some("archive") => Ok(Request::Archive(path)),
+        Some("files") | None if path.is_file() => Err("This folder is not there."),
+        Some(kind) if path.is_file() => {
+            let kind = ["archive", "pdf", "text", "office", "media"].into_iter().find(|known| *known == kind);
+            Ok(Request::File { path, kind: kind.ok_or("Citadel does not open this kind of file.")? })
+        }
         _ if path.is_dir() => Ok(Request::Folder(path)),
-        _ => Err("This folder is not there."),
+        _ => Err("This is not there."),
     }
 }
 
@@ -88,10 +108,15 @@ struct Spot {
     title: String,
     detail: String,
     page: Page,
+    /// Citadel can let go of this drive, so that it can be pulled out.
+    drive: bool,
 }
 
 pub struct Citadel {
     service: Service,
+    reader: Reader,
+    /// The document that the helper does something for.
+    reading: Option<PathBuf>,
     /// What the helper is doing, for people.
     packing: Option<&'static str>,
     open: bool,
@@ -135,12 +160,14 @@ impl Default for Citadel {
     fn default() -> Self {
         Self {
             service: Service::default(),
+            reader: Reader::default(),
+            reading: None,
             packing: None,
             open: false,
             wanted: false,
             door: None,
             wishes: Vec::new(),
-            steps: vec![Step { page: Page::Places, first: 0 }],
+            steps: vec![Step { page: Page::Places, first: 0, handed: false }],
             spots: Vec::new(),
             entries: Vec::new(),
             serial: 0,
@@ -171,6 +198,17 @@ impl Default for Citadel {
 
 fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+}
+
+/// Where something made of a file goes: beside it, or to Downloads if that lies in the trash or cannot be written.
+fn beside(path: &Path) -> PathBuf {
+    let folder = path.parent().filter(|folder| !trash::is_trash(folder) && folder.starts_with(home())).map(Path::to_path_buf);
+    folder.or_else(|| user_folder("DOWNLOAD", "Downloads").ok()).unwrap_or_else(home)
+}
+
+/// The drives that are open.
+fn mounted() -> Vec<PathBuf> {
+    files::drives(&std::fs::read_to_string("/proc/self/mounts").unwrap_or_default())
 }
 
 fn things(number: usize) -> String {
@@ -220,7 +258,12 @@ impl Citadel {
     }
 
     pub fn take_wants_keyboard(&mut self) -> Option<&'static [LiveId]> {
-        self.wants_keyboard.take()
+        self.wants_keyboard.take().or_else(|| self.reader.take_wants_keyboard())
+    }
+
+    /// Whether a finger moves something sideways, so that this is not a swipe back.
+    pub fn holding(&self, cx: &mut Cx, ui: &WidgetRef) -> bool {
+        self.is_document() && self.reader.holding(cx, ui)
     }
 
     pub fn say(&mut self, note: String) {
@@ -237,20 +280,25 @@ impl Citadel {
 
     pub fn open(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         self.open = true;
+        self.reader.come_back();
         self.refresh();
         self.show(cx, ui, Place::Keep);
     }
 
-    /// From Home it begins at the beginning.
-    pub fn start(&mut self) {
-        if self.steps.len() > 1 {
+    /// From Home it begins at the beginning, but for a document that is not saved yet.
+    pub fn start(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        if self.steps.len() > 1 && !self.has_changes() {
+            self.close_reader(cx, ui);
             self.leave_page();
             self.steps.truncate(1);
         }
     }
 
-    pub fn leave(&mut self) {
+    pub fn leave(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         self.open = false;
+        if self.is_document() {
+            self.reader.leave(cx, ui);
+        }
         self.sure = None;
         self.stop.store(true, Ordering::Relaxed);
         self.loading = false;
@@ -265,6 +313,76 @@ impl Citadel {
         match self.page() {
             Page::Folder(folder) => Some(folder),
             _ => None,
+        }
+    }
+
+    fn is_document(&self) -> bool {
+        matches!(self.page(), Page::Document(_))
+    }
+
+    fn has_changes(&self) -> bool {
+        self.is_document() && self.reader.has_changes()
+    }
+
+    fn close_reader(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        if self.is_document() {
+            self.reader.close(cx, ui);
+        }
+    }
+
+    /// Shows a text, a table or a document.
+    fn read(&mut self, cx: &mut Cx, ui: &WidgetRef, path: PathBuf, handed: bool) {
+        if self.has_changes() {
+            if self.reader.path() != path {
+                self.reader.note = format!("Save or leave “{}” first.", shorten(&name_of(self.reader.path()), 40));
+                self.show(cx, ui, Place::Keep);
+            }
+            return;
+        }
+        if self.is_document() {
+            self.steps.pop();
+        }
+        self.go(cx, ui, Page::Document(path.clone()));
+        if let Some(step) = self.steps.last_mut() {
+            step.handed = handed;
+        }
+        self.reader.open(cx, ui, &path);
+        self.ask_for_reader();
+        self.show(cx, ui, Place::Keep);
+    }
+
+    /// Goes back from a document to where it was opened.
+    fn close_document(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        cx.set_key_focus(Area::Empty);
+        self.reader.close(cx, ui);
+        self.leave_page();
+        if self.steps.pop().is_some_and(|step| step.handed) {
+            self.wishes.push(Wish::Back);
+        }
+        self.refresh();
+        self.show(cx, ui, Place::Keep);
+    }
+
+    /// Hands on what the reader wants from the helper, once that has nothing else to do.
+    fn ask_for_reader(&mut self) {
+        if self.packing.is_some() || !self.is_document() {
+            return;
+        }
+        if let Some((what, request)) = self.reader.take_ask() {
+            self.reading = Some(self.reader.path().to_path_buf());
+            self.ask(what, request);
+            if self.packing.is_none() {
+                self.reading = None;
+                self.reader.stopped();
+            }
+        }
+    }
+
+    /// Asks for a form of a sound that Zephyr can play.
+    pub fn prepare_sound(&mut self, path: &Path) {
+        if !self.is_busy() {
+            let folder = std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home().join(".cache"), PathBuf::from).join("tabula-citadel");
+            self.ask("Preparing the sound…", json!({"do": "sound", "file": path, "to": folder}));
         }
     }
 
@@ -293,7 +411,7 @@ impl Citadel {
             step.first = first;
         }
         self.leave_page();
-        self.steps.push(Step { page, first: 0 });
+        self.steps.push(Step { page, first: 0, handed: false });
         self.refresh();
         self.show(cx, ui, Place::Top);
     }
@@ -302,6 +420,14 @@ impl Citadel {
     pub fn back(&mut self, cx: &mut Cx, ui: &WidgetRef) -> bool {
         cx.set_key_focus(Area::Empty);
         self.sure = None;
+        if self.is_document() {
+            if self.reader.back(cx, ui) {
+                self.show(cx, ui, Place::Keep);
+            } else {
+                self.close_document(cx, ui);
+            }
+            return true;
+        }
         if !self.chosen.is_empty() && self.typing.as_ref().is_none_or(|typing| *typing == Typing::Search) {
             self.chosen.clear();
             self.stale = true;
@@ -376,6 +502,10 @@ impl Citadel {
                 let (files, bytes) = files::sum(&what, &stop);
                 tell(Found::Sum { serial, files, bytes });
             }),
+            Page::Document(_) => {
+                self.loading = false;
+                return;
+            }
             Page::Archive(path) => {
                 if self.inside.is_none() && self.packing.is_none() {
                     self.ask("Looking into the archive…", json!({"do": "look", "file": path}));
@@ -392,18 +522,18 @@ impl Citadel {
 
     fn places(&self) -> Vec<Spot> {
         let inside = |folder: &Path| std::fs::read_dir(folder).map_or(0, |entries| entries.flatten().filter(|entry| !files::is_hidden(&entry.path())).count());
-        let mut spots = vec![Spot { title: "Home folder".to_string(), detail: things(inside(&home())), page: Page::Folder(home()) }];
+        let mut spots = vec![Spot { title: "Home folder".to_string(), detail: things(inside(&home())), page: Page::Folder(home()), drive: false }];
         for (key, name) in [("DOCUMENTS", "Documents"), ("DOWNLOAD", "Downloads"), ("PICTURES", "Pictures"), ("MUSIC", "Music"), ("VIDEOS", "Videos")] {
             let Some(folder) = user_folder(key, name).ok().filter(|folder| folder.is_dir()) else { continue };
-            spots.push(Spot { title: name.to_string(), detail: things(inside(&folder)), page: Page::Folder(folder) });
+            spots.push(Spot { title: name.to_string(), detail: things(inside(&folder)), page: Page::Folder(folder), drive: false });
         }
-        for drive in files::drives(&std::fs::read_to_string("/proc/self/mounts").unwrap_or_default()) {
+        for drive in mounted() {
             let detail = space(&drive).map_or(String::new(), |(free, all)| format!("{} of {} free", size_text(free), size_text(all)));
-            spots.push(Spot { title: name_of(&drive), detail, page: Page::Folder(drive) });
+            spots.push(Spot { title: name_of(&drive), detail, drive: drive.starts_with(DRIVES), page: Page::Folder(drive) });
         }
         let thrown = trash::folder().and_then(|folder| std::fs::read_dir(folder).ok()).map_or(0, |entries| entries.flatten().count());
         let detail = if thrown == 0 { "Empty".to_string() } else { things(thrown) };
-        spots.push(Spot { title: "Trash".to_string(), detail, page: Page::Trash });
+        spots.push(Spot { title: "Trash".to_string(), detail, page: Page::Trash, drive: false });
         spots
     }
 
@@ -412,7 +542,7 @@ impl Citadel {
             Ok(()) => self.packing = Some(what),
             Err(error) => {
                 log!("mobile-os-shell: Citadel: {error}");
-                self.note = "Archives cannot be opened right now.".to_string();
+                self.note = "This cannot be done right now.".to_string();
             }
         }
     }
@@ -477,14 +607,38 @@ impl Citadel {
         self.refresh();
     }
 
-    fn take_event(&mut self, event: &Value) {
+    fn take_event(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Value) {
+        if event["event"] != "going" {
+            if let Some(path) = self.reading.take() {
+                self.packing = None;
+                self.going = None;
+                if self.is_document() && self.reader.path() == path {
+                    self.reader.take_event(cx, ui, event);
+                }
+                return;
+            }
+        }
         match event["event"].as_str() {
+            Some("sound") => {
+                self.packing = None;
+                let path = |name: &str| PathBuf::from(event[name].as_str().unwrap_or_default());
+                // Whoever has gone elsewhere does not want to hear it any more.
+                if self.open {
+                    self.wishes.push(Wish::Sound { path: path("ready"), named: path("file") });
+                }
+            }
             Some("going") => self.going = event["done"].as_u64().zip(event["total"].as_u64()),
             Some("inside") => {
                 self.packing = None;
                 if matches!(self.page(), Page::Archive(path) if path.to_str() == event["file"].as_str()) {
                     self.inside = Some(event.clone());
                 }
+            }
+            Some("ejected") => {
+                self.packing = None;
+                let path = PathBuf::from(event["file"].as_str().unwrap_or_default());
+                self.note = format!("You can pull out “{}” now.", shorten(&name_of(&path), 40));
+                self.refresh();
             }
             Some("made") => {
                 self.packing = None;
@@ -560,20 +714,33 @@ impl Citadel {
         for event in &events {
             changed = true;
             finished = true;
-            self.take_event(event);
+            self.take_event(cx, ui, event);
         }
         if stopped && self.packing.take().is_some() {
             self.going = None;
             self.note = "This did not work.".to_string();
+            if self.reading.take().is_some() {
+                self.reader.stopped();
+            }
             changed = true;
+        }
+        if self.is_document() {
+            changed |= self.reader.poll(cx, ui);
+            self.ask_for_reader();
+            if self.reader.take_done() {
+                self.close_document(cx, ui);
+            }
         }
         let requests: Vec<_> = self.door.iter().flat_map(|door| door.try_iter()).collect();
         for request in requests {
-            self.wanted = true;
-            self.open_page(cx, ui, match request {
-                Request::Folder(path) => Page::Folder(path),
-                Request::Archive(path) => Page::Archive(path),
-            });
+            // A sound is played elsewhere.
+            self.wanted |= !matches!(&request, Request::File { kind: "media", .. });
+            let handed = !self.open;
+            match request {
+                Request::Folder(path) => self.open_page(cx, ui, Page::Folder(path)),
+                Request::File { path, kind: "media" } => self.play(path),
+                Request::File { path, kind } => self.open_file(cx, ui, &path, kind, handed),
+            }
         }
         if changed && self.open {
             self.show(cx, ui, place);
@@ -582,15 +749,28 @@ impl Citadel {
     }
 
     fn open_page(&mut self, cx: &mut Cx, ui: &WidgetRef, page: Page) {
-        if *self.page() != page {
+        if self.has_changes() {
+            self.reader.note = format!("Save or leave “{}” first.", shorten(&name_of(self.reader.path()), 40));
+        } else if *self.page() != page {
+            if self.is_document() {
+                self.reader.close(cx, ui);
+                self.steps.pop();
+            }
             self.go(cx, ui, page);
         }
     }
 
+    pub fn play(&mut self, path: PathBuf) {
+        self.wishes.push(Wish::Sound { named: path.clone(), path });
+    }
+
     /// Shows a file or a folder that another part of the shell has.
-    pub fn open_file(&mut self, cx: &mut Cx, ui: &WidgetRef, path: &Path) {
-        let page = if path.is_dir() { Page::Folder(path.to_path_buf()) } else { Page::Archive(path.to_path_buf()) };
-        self.open_page(cx, ui, page);
+    pub fn open_file(&mut self, cx: &mut Cx, ui: &WidgetRef, path: &Path, kind: &str, handed: bool) {
+        match kind {
+            _ if path.is_dir() => self.open_page(cx, ui, Page::Folder(path.to_path_buf())),
+            "archive" => self.open_page(cx, ui, Page::Archive(path.to_path_buf())),
+            _ => self.read(cx, ui, path.to_path_buf(), handed),
+        }
     }
 
     /// Once a second.
@@ -599,6 +779,7 @@ impl Citadel {
             if self.packing.is_none() && self.service.is_running() {
                 self.service.stop();
             }
+            self.reader.tick();
             return;
         }
         if self.undo.as_ref().is_some_and(|(_, since)| since.elapsed() > REGRET) {
@@ -616,6 +797,16 @@ impl Citadel {
         if let Some(folder) = folder.filter(|_| !self.loading && !self.is_search() && self.job.is_none()) {
             let changed = folder.metadata().and_then(|about| about.modified()).ok();
             if changed != self.changed {
+                self.refresh();
+            }
+        }
+        // A drive was plugged in or pulled out.
+        if *self.page() == Page::Places && !self.is_search() {
+            let shown = self.spots.iter().filter_map(|spot| match &spot.page {
+                Page::Folder(folder) if files::is_drive(folder) => Some(folder),
+                _ => None,
+            });
+            if !shown.eq(mounted().iter()) {
                 self.refresh();
             }
         }
@@ -699,6 +890,13 @@ impl Citadel {
         } else if clicked(cx, ids!(citadel_back)) {
             self.back(cx, ui);
             return;
+        } else if self.is_document() && !clicked(cx, ids!(citadel_stop)) {
+            self.reader.handle_actions(cx, ui, actions, beside);
+            self.ask_for_reader();
+            if self.reader.take_done() {
+                self.close_document(cx, ui);
+                return;
+            }
         } else if clicked(cx, ids!(citadel_search)) {
             self.type_into(cx, ui, Typing::Search, "");
         } else if clicked(cx, ids!(citadel_new)) {
@@ -717,6 +915,9 @@ impl Citadel {
             } else if self.packing.take().is_some() {
                 self.service.cut_off();
                 self.going = None;
+                if self.reading.take().is_some() {
+                    self.reader.stopped();
+                }
                 self.note = "It was stopped.".to_string();
                 self.refresh();
             }
@@ -732,16 +933,16 @@ impl Citadel {
             }
         } else if clicked(cx, ids!(citadel_unpack)) {
             if let Page::Archive(path) = self.page().clone() {
-                // What lies in the trash, or where nothing can be written, goes to Downloads.
-                let beside = path.parent().filter(|folder| !trash::is_trash(folder)).map(Path::to_path_buf);
-                let to = beside.filter(|folder| folder.starts_with(home())).or_else(|| user_folder("DOWNLOAD", "Downloads").ok()).unwrap_or_else(home);
                 if !self.is_busy() {
-                    self.ask("Unpacking…", json!({"do": "unpack", "file": path, "to": to}));
+                    self.ask("Unpacking…", json!({"do": "unpack", "file": path, "to": beside(&path)}));
                 }
             }
         } else if clicked(cx, ids!(citadel_text)) {
-            if let Page::Details(what) = self.page() {
-                self.wishes.extend(what.first().map(|path| Wish::Open { path: path.clone(), kind: "folio" }));
+            if let Page::Details(what) = self.page().clone() {
+                if let [path] = &what[..] {
+                    self.read(cx, ui, path.clone(), false);
+                    return;
+                }
             }
         } else if clicked(cx, ids!(citadel_empty_trash)) {
             self.destroy(self.entries.iter().map(|entry| entry.path.clone()).collect());
@@ -824,6 +1025,12 @@ impl Citadel {
             self.refresh();
             self.show(cx, ui, Place::Top);
         }
+        if self.is_document() {
+            if self.reader.handle_event(cx, ui, event) {
+                self.show(cx, ui, Place::Keep);
+            }
+            return;
+        }
         if pointer(event).is_none() {
             return;
         }
@@ -832,8 +1039,17 @@ impl Citadel {
         let Some((row, side)) = tapped else { return };
         cx.set_key_focus(Area::Empty);
         if *self.page() == Page::Places && !self.shows_entries() {
-            if let Some(page) = self.spots.get(row).map(|spot| spot.page.clone()) {
-                self.go(cx, ui, page);
+            let Some(spot) = self.spots.get(row) else { return };
+            let page = spot.page.clone();
+            match &page {
+                Page::Folder(drive) if side && spot.drive => {
+                    if !self.is_busy() {
+                        self.note.clear();
+                        self.ask("Writing everything to the drive…", json!({"do": "eject", "file": drive}));
+                    }
+                    self.show(cx, ui, Place::Keep);
+                }
+                _ => self.go(cx, ui, page),
             }
             return;
         }
@@ -854,7 +1070,10 @@ impl Citadel {
         } else {
             match kind_of(&entry.path) {
                 Some("archive") => self.go(cx, ui, Page::Archive(entry.path)),
+                Some("pdf" | "text" | "office") => self.read(cx, ui, entry.path, false),
+                Some("media") => self.play(entry.path),
                 Some(kind) => self.wishes.push(Wish::Open { path: entry.path, kind }),
+                None if entry.size > 0 && text::looks_like_text(&entry.path) => self.read(cx, ui, entry.path, false),
                 None => self.go(cx, ui, Page::Details(vec![entry.path])),
             }
         }
@@ -871,7 +1090,7 @@ impl Citadel {
 
     fn rows(&self) -> Vec<Row> {
         if *self.page() == Page::Places && !self.shows_entries() {
-            let row = |spot: &Spot| Row { title: spot.title.clone(), detail: spot.detail.clone(), side: "›".to_string(), ..Row::default() };
+            let row = |spot: &Spot| Row { title: spot.title.clone(), detail: spot.detail.clone(), side: if spot.drive { "EJECT" } else { "›" }.to_string(), ..Row::default() };
             return self.spots.iter().map(row).collect();
         }
         let (now, offset) = now();
@@ -912,7 +1131,7 @@ impl Citadel {
             lines.push(format!("Leads to: {}", std::fs::read_link(path).unwrap_or_default().display()));
         }
         if !entry.folder && kind_of(path).is_none() {
-            lines.push("\nNo app on this phone opens this kind of file. If it is a text, Folio can show it.".to_string());
+            lines.push("\nNothing on this phone opens this kind of file.".to_string());
         }
         (entry.name, lines.join("\n"))
     }
@@ -956,10 +1175,14 @@ impl Citadel {
             Page::Trash => "Trash".to_string(),
             Page::Details(_) => "Details".to_string(),
             Page::Archive(path) => name_of(path),
+            // A copy that was saved has another name.
+            Page::Document(_) => name_of(self.reader.path()),
         };
         see(cx, ids!(citadel_back), !title.is_empty());
         set(cx, ids!(citadel_back), &format!("←  {}", shorten(&title, 32)));
         let room = space(self.folder().unwrap_or(&home())).map_or(String::new(), |(free, all)| format!("{} of {} free", size_text(free), size_text(all)));
+        let document = matches!(page, Page::Document(_));
+        let room = if document { self.reader.place(cx, ui) } else { room };
         ui.label(cx, ids!(citadel_room)).set_text(cx, &room);
 
         let busy = self.packing.or_else(|| {
@@ -976,7 +1199,12 @@ impl Citadel {
             let told = if total > 0 { format!("{busy}  {} of {}", size_text(done), size_text(total)) } else { busy.to_string() };
             ui.label(cx, ids!(citadel_going_text)).set_text(cx, &told);
         }
-        show_note(cx, ui, ids!(citadel_note), &self.note);
+        let note = if document && !self.reader.note.is_empty() { &self.reader.note } else { &self.note };
+        show_note(cx, ui, ids!(citadel_note), note);
+        see(cx, ids!(citadel_reader), document);
+        if document {
+            self.reader.show(cx, ui, busy.is_some());
+        }
 
         see(cx, ids!(citadel_finder), searching);
         see(cx, ids!(citadel_naming), naming);
@@ -1010,7 +1238,7 @@ impl Citadel {
             Page::Archive(path) => (name_of(path), self.inside()),
             _ => Default::default(),
         };
-        see(cx, ids!(citadel_about), !listed);
+        see(cx, ids!(citadel_about), !listed && !document);
         if !listed {
             ui.label(cx, ids!(citadel_about_name)).set_text(cx, &name);
             ui.label(cx, ids!(citadel_about_text)).set_text(cx, &told);
@@ -1055,7 +1283,9 @@ mod tests {
         let scratch = Scratch::new("door");
         let file = scratch.file("a.zip", "");
         assert_eq!(read_request(&json!({"kind": "files", "file": scratch.0})), Ok(Request::Folder(scratch.0.clone())));
-        assert_eq!(read_request(&json!({"kind": "archive", "file": file})), Ok(Request::Archive(file.clone())));
+        assert_eq!(read_request(&json!({"kind": "archive", "file": file})), Ok(Request::File { path: file.clone(), kind: "archive" }));
+        assert_eq!(read_request(&json!({"kind": "office", "file": file})), Ok(Request::File { path: file.clone(), kind: "office" }));
+        assert!(read_request(&json!({"kind": "program", "file": file})).is_err());
         assert!(read_request(&json!({"kind": "files", "file": file})).is_err());
         assert!(read_request(&json!({"kind": "files"})).is_err());
     }

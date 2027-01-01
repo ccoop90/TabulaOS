@@ -470,6 +470,22 @@ class ClockChangeTests(ClockTestCase):
         state = clock.command(self.root, "worker", now=now + 1)
         self.assertEqual(due(state), self.epoch(5, 12, 30))
 
+    def test_the_zone_that_settings_keeps_counts_at_once(self):
+        now = self.epoch(5, 6, 0)
+        set_alarm(self.root, "07:30", now=now)
+        (self.root / "time-zone").write_text("America/New_York\n")
+        self.uptime += 1
+        self.assertEqual(due(clock.command(self.root, "worker", now=now + 1)), self.epoch(5, 12, 30))
+        for other in ("../../etc/passwd", "/etc/passwd", "Nowhere/Land", "", "\u00e4"):
+            (self.root / "time-zone").write_text(other)
+            clock.command(self.root, "worker", now=now + 2)
+            self.assertEqual(os.environ["TZ"], "America/New_York")
+        (self.root / "time-zone").write_text("Asia/Tokyo")
+        # Another alarm is set before the worker has seen the new zone.
+        set_alarm(self.root, "20:00", now=now + 2, id="b")
+        self.assertEqual([one["due"] for one in clock.command(self.root, "worker", now=now + 2)["alarms"]],
+                         [self.epoch(5, 22, 30), self.epoch(5, 11, 0)])
+
     def test_forward_clock_jump_does_not_fire_stale_alarm(self):
         now = self.epoch(5, 6, 0)
         set_alarm(self.root, "07:30", now=now)

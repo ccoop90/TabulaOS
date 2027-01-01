@@ -16,7 +16,7 @@ mod typist;
 mod window;
 mod words;
 
-pub use focus::{InputState, NativeInputFocus};
+pub use focus::InputState;
 
 use crate::service::Service;
 use board::{Board, Phase, Settings};

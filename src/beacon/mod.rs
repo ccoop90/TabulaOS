@@ -128,6 +128,8 @@ pub enum Wish {
     /// A finger swiped in from the edge over a web page, which the shell does not see.
     Back,
     OpenFile { path: PathBuf, kind: &'static str },
+    /// A provider's page has sent the user back to Settings. The address holds a secret.
+    SignedIn { page: u64, address: String },
 }
 
 #[derive(Default)]
@@ -446,6 +448,7 @@ impl Beacon {
                     }
                 }
                 "back" => self.wishes.push(Wish::Back),
+                "signed_in" => self.wishes.push(Wish::SignedIn { page: event["page"].as_u64().unwrap_or(0), address: text("uri") }),
                 "note" => self.note = text("text"),
                 "forgotten" => self.note = "Everything is forgotten.".to_string(),
                 other => log!("mobile-os-shell: Beacon: unknown event {other}"),
@@ -541,6 +544,19 @@ impl Beacon {
         self.screen = Screen::Page;
         let new = std::mem::take(&mut self.fresh) || new;
         self.ask(json!({"do": "open", "words": words, "new": new}));
+    }
+
+    /// Opens an address on a page of its own.
+    pub fn visit(&mut self, address: &str) {
+        self.go(address, true);
+    }
+
+    pub fn close(&mut self, page: u64) {
+        self.ask(json!({"do": "close", "id": page}));
+    }
+
+    pub fn use_zone(&mut self, zone: &str) {
+        self.service.tell_zone(zone);
     }
 
     fn is_sure(&self) -> bool {

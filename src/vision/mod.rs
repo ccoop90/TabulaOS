@@ -1145,6 +1145,10 @@ impl Vision {
     }
 
     /// Follows the scan, the workers and the service. Returns true if Home's slate has to change.
+    pub fn use_zone(&mut self, zone: &str) {
+        self.service.tell_zone(zone);
+    }
+
     pub fn poll(&mut self, cx: &mut Cx, ui: &WidgetRef) -> bool {
         #[cfg(unix)]
         if let Some(path) = self.door.as_ref().and_then(|door| door.try_iter().last()) {

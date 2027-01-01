@@ -1,4 +1,5 @@
 use remus_core::offline;
+use remus_native::mailbox::{self, Answer, Cursor, Entry, Request};
 use remus_native::{establish, establish_local, relay, Identity, Incoming, Receiver, Role, Sender};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -14,6 +15,8 @@ const MAX_INPUT: u64 = 32_768;
 const HEARTBEAT_MS: u64 = 15_000;
 /// How long both sides may take to prove who they are.
 const PROOF_TIME: Duration = Duration::from_secs(10);
+/// How long the relay's mailbox may take for an answer, with the connection to the relay.
+const MAILBOX_TIME: Duration = Duration::from_secs(30);
 /// How many may try at once to prove that they are the contact.
 const MAX_CANDIDATES: usize = 16;
 
@@ -75,6 +78,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         emit(json!({"event": "offline_opened", "plaintext": hex(&plaintext)}))?;
         return Ok(());
     }
+    if action == "mailbox" {
+        return ask_mailbox(&identity, &setup);
+    }
     let peer = parse_key(field(&setup, "peer_key")?)?;
     let call_signals = match setup.get("call_signals") {
         None => false,
@@ -126,8 +132,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 result => result?,
             };
             let turn_address = field(&setup, "turn_address")?;
-            let (sender, receiver) =
-                establish_local(stream, &identity, peer, role, PROOF_TIME)?;
+            let (sender, receiver) = establish_local(stream, &identity, peer, role, PROOF_TIME)?;
             (
                 sender,
                 receiver,
@@ -289,7 +294,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// What the user is told when a connection has failed.
 /// Connections that may be the contact. They end with this list.
 #[derive(Default)]
 struct Candidates(VecDeque<(SocketAddr, TcpStream)>);
@@ -354,6 +358,64 @@ fn wait_for_contact(
     })
 }
 
+/// Asks the mailbox of the relay at the other end of the bridge for one thing.
+fn ask_mailbox(identity: &Identity, setup: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    let ciphertext;
+    let contacts: Vec<_>;
+    let request = match field(setup, "operation")? {
+        "put" => {
+            ciphertext = parse_hex(field(setup, "ciphertext")?)?;
+            Request::Put {
+                recipient: parse_key(field(setup, "recipient")?)?,
+                id: parse_id(field(setup, "id")?)?,
+                ciphertext: &ciphertext,
+            }
+        }
+        "fetch" => Request::Fetch(match setup.get("after") {
+            None | Some(Value::Null) => None,
+            Some(after) => Some(Cursor {
+                created: after["created"].as_u64().ok_or("Invalid cursor")?,
+                sender: parse_key(field(after, "sender")?)?,
+                id: parse_id(field(after, "id")?)?,
+            }),
+        }),
+        "acknowledge" => Request::Acknowledge {
+            sender: parse_key(field(setup, "sender")?)?,
+            id: parse_id(field(setup, "id")?)?,
+        },
+        "contacts" => {
+            let keys = setup["contacts"].as_array().ok_or("Missing contacts")?;
+            contacts = keys
+                .iter()
+                .map(|key| parse_key(key.as_str().unwrap_or_default()))
+                .collect::<Result<_, _>>()?;
+            Request::SetContacts(&contacts)
+        }
+        _ => return Err("Invalid mailbox operation".into()),
+    };
+    let mut stream = UnixStream::connect(field(setup, "bridge_path")?)?;
+    stream.set_read_timeout(Some(MAILBOX_TIME))?;
+    stream.set_write_timeout(Some(MAILBOX_TIME))?;
+    let (answer, entries) = match mailbox::ask(&mut stream, identity, request)? {
+        Answer::Done(entries) => ("done", entries),
+        Answer::NoMailbox => ("none", Vec::new()),
+        Answer::Full => ("full", Vec::new()),
+        Answer::Conflict => ("conflict", Vec::new()),
+        Answer::Busy => ("busy", Vec::new()),
+        Answer::NotAllowed => ("not_allowed", Vec::new()),
+    };
+    let entry = |entry: &Entry| {
+        json!({
+            "sender": hex(&entry.sender), "id": hex(&entry.id), "created": entry.created,
+            "ciphertext": hex(&entry.ciphertext)
+        })
+    };
+    let entries: Vec<_> = entries.iter().map(entry).collect();
+    emit(json!({"event": "mailbox", "answer": answer, "entries": entries}))?;
+    Ok(())
+}
+
+/// What the user is told when a connection has failed.
 fn reason(error: &io::Error) -> String {
     match error.kind() {
         io::ErrorKind::UnexpectedEof
@@ -397,6 +459,12 @@ fn parse_key(text: &str) -> io::Result<[u8; 32]> {
     bytes
         .try_into()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid identity key"))
+}
+
+fn parse_id(text: &str) -> io::Result<[u8; 16]> {
+    parse_hex(text)?
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid item ID"))
 }
 
 fn parse_hex(text: &str) -> io::Result<Vec<u8>> {

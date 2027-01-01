@@ -1131,6 +1131,28 @@ class PlainTests(unittest.TestCase):
         self.assertEqual(tries, 5)
         user.failed.assert_called_once_with("This call has no sound.")
 
+    def test_the_ear_is_watched_while_the_phone_is_held_to_it(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as service, \
+                patch.object(courier, "SENSORS", f"{folder}/link"), patch.object(courier.CallSound, "open"):
+            service.bind(f"{folder}/link")
+            service.listen()
+            service.settimeout(2)
+            sound = courier.CallSound(Mock())
+            for state, speaker, watched in (("ringing-in", False, False), ("dialing", False, True), ("active", False, True),
+                                            ("active", True, False), ("active", False, True), ("held", False, False)):
+                sound.wanted = {"muted": False, "speaker": speaker}
+                before = sound.ear.link
+                sound.follow([{"state": state}])
+                sound.wanted = {"muted": False, "speaker": speaker}
+                sound.follow_ear()
+                self.assertEqual(bool(sound.ear.link), watched, (state, speaker))
+                if watched and not before:
+                    with service.accept()[0] as phone:
+                        self.assertEqual(phone.recv(100), b"ear\n")
+            sound.ear.follow(False)
+        sound.ear.follow(True)  # Other phones have no such service.
+        self.assertIsNone(sound.ear.link)
+
     def test_numbers_match_with_and_without_country_code(self):
         self.assertEqual(courier.number_key("+1 (555) 010-0100"), courier.number_key("5550100100"))
         self.assertEqual(courier.number_key("MyBank"), "MYBANK")
@@ -1152,6 +1174,15 @@ class PlainTests(unittest.TestCase):
         self.assertEqual(courier.dialable("+44 20 7946 0000"), "+442079460000")
         for bad in ("", "abc", "12;34", "+", "1" * 41):
             self.assertRaises(ValueError, courier.dialable, bad)
+
+    def test_another_time_zone_counts_at_once(self):
+        shell = Mock()
+        self.addCleanup(time.tzset)
+        with patch.dict(os.environ):
+            for zone, clock in (("Asia/Tokyo", "Jan 1, 2020 9:00 AM"), ("UTC", "Jan 1, 2020 12:00 AM")):
+                courier.Courier.handle(shell, {"do": "zone", "zone": zone})
+                self.assertEqual(courier.when(1577836800, exact=True), clock)
+        self.assertEqual(shell.changed.call_count, 2)
 
     def test_times_are_as_exact_as_their_age(self):
         now = courier.datetime.now()

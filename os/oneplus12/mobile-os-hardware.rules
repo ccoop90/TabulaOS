@@ -18,4 +18,9 @@ polkit.addRule(function(action, subject) {
     if (allowed.indexOf(action.id) !== -1) {
         return polkit.Result.YES;
     }
+    // Citadel lets go of a USB drive. The program refuses everything else.
+    if (action.id === "org.freedesktop.policykit.exec" &&
+        action.lookup("program") === "/usr/local/lib/mobile-os-shell/usb-drive") {
+        return polkit.Result.YES;
+    }
 });

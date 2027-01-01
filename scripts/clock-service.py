@@ -93,6 +93,16 @@ def boot_clock():
     return boot_id, time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
+def follow_zone(root):
+    """Takes the time zone that Settings keeps, if it has one. Alarms then ring at their hour there."""
+    with suppress(OSError, UnicodeError):
+        zone = (root / "time-zone").read_text(encoding="ascii").strip()
+        if (zone != os.environ.get("TZ") and re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", zone)
+                and Path("/usr/share/zoneinfo", zone).is_file()):
+            os.environ["TZ"] = zone
+            time.tzset()
+
+
 def clock_context(now):
     global _timezone_source
     tz = os.environ.get("TZ")
@@ -385,10 +395,13 @@ def soonest(state, now, boot):
 
 
 def command(root, action, argument=None, now=None):
+    follow_zone(root)
     with locked_state(root) as state:
         now = time.time() if now is None else now
         boot = boot_clock()
         if action in ("set-alarm", "switch-alarm", "skip-alarm", "delete-alarm"):
+            # The worker may not have run since the clock or the time zone was changed.
+            reconcile_alarms(state, now, clock_context(now))
             if action == "set-alarm":
                 set_alarm(state, argument, now)
             else:
@@ -404,7 +417,6 @@ def command(root, action, argument=None, now=None):
                     else:
                         alarm.pop("skip", None)
                     alarm["due"] = next_alarm(alarm, now)
-            # The worker may not have run since the clock was changed.
             state["clock"] = clock_context(now)
         elif action in TIMER_ACTIONS:
             change_timer(state, action, argument, now, boot)

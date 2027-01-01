@@ -227,6 +227,22 @@ class IdentityTest(unittest.TestCase):
                 store.schema, store.attributes, client.Secret.COLLECTION_DEFAULT,
                 "Restored test record", valid, None))
 
+    def test_z_reading_quietly_never_opens_a_locked_keyring(self):
+        """The last one, because nobody is there to unlock it again."""
+        store = client.IdentityStore()
+        self.assertFalse(store.locked())
+        notes = {"version": 1, "left": {"ab" * 16: 5}, "relay": "localhost:1", "meeting": None}
+        before = store.load()
+        store.keep_notes(notes)
+        self.assertEqual(store.notes(), notes)
+        self.assertEqual(store.load(), before)  # It is an item of its own.
+        secret = client.Secret
+        service = secret.Service.get_sync(secret.ServiceFlags.NONE, None)
+        collection = secret.Collection.for_alias_sync(
+            service, secret.COLLECTION_DEFAULT, secret.CollectionFlags.NONE, None)
+        service.lock_sync([collection], None)
+        self.assertTrue(store.locked())
+
 
 if __name__ == "__main__":
     unittest.main()

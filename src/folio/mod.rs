@@ -6,7 +6,7 @@
 mod editor;
 mod gnote;
 mod markup;
-mod notes;
+pub mod notes;
 mod typing;
 
 use crate::almanac::page::{percent, Kind};
@@ -329,6 +329,12 @@ impl Folio {
     }
 
     /// Shows a note to read.
+    /// Whether this file is one of the notes, and not a text that lies somewhere else.
+    pub fn holds(&self, path: &Path) -> bool {
+        let folder = || user_folder("DOCUMENTS", "Documents").map(|folder| folder.join("Folio"));
+        notes::is_note(path) && folder().is_ok_and(|folder| path.starts_with(folder))
+    }
+
     pub fn open_file(&mut self, cx: &mut Cx, ui: &WidgetRef, path: &Path) -> Result<(), String> {
         self.open_note(cx, ui, path, true)?;
         self.on_screen = true;
@@ -1064,7 +1070,7 @@ const TABS: [(&[LiveId], Tab); 3] = [
     (ids!(folio_tab_drafts), Tab::Drafts),
 ];
 
-fn select(cx: &mut Cx, field: &TextInputRef, selected: Range<usize>) {
+pub fn select(cx: &mut Cx, field: &TextInputRef, selected: Range<usize>) {
     let cursor = |index| Cursor { index, prefer_next_row: false };
     field.set_selection(cx, Selection { anchor: cursor(selected.start), cursor: cursor(selected.end) });
 }

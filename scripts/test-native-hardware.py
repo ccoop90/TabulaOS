@@ -93,6 +93,13 @@ class NativeHardwareTests(unittest.TestCase):
         log = (self.phone / "var/log/network-manager.log").read_text()
         self.assertIn("NetworkManager ended with 3", log)
 
+    def test_sensors_start_at_once_and_the_usb_socket_takes_devices(self):
+        switch = self.put("sys/devices/virtual/oplus_chg/usb/otg_switch", "0\n")
+        self.program("../local/lib/tabula-sensors/bin/start-sensors")
+        calls = self.start()
+        self.assertLess(calls.index("start-sensors "), calls.index("NetworkManager --debug"))
+        self.assertEqual(switch.read_text(), "1\n")
+
     def test_a_phone_can_add_its_own_line_at_the_end(self):
         calls = self.start('echo "added $slot" >> "$(dirname "$0")/calls"\n')
         self.assertGreater(calls.index("added _a"), calls.index("NetworkManager --debug"))

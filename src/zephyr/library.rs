@@ -100,6 +100,12 @@ pub fn scan(root: &Path) -> io::Result<Library> {
     Ok(library)
 }
 
+/// One file, wherever it lies.
+pub fn read(path: &Path) -> io::Result<Track> {
+    let (tags, seconds) = probe(path)?;
+    Ok(describe(path.to_path_buf(), path.parent().unwrap_or(path), &tags, seconds))
+}
+
 /// Reads a file's tags and length from its two ends.
 fn probe(path: &Path) -> io::Result<(Tags, Option<f64>)> {
     let mut file = File::open(path)?;

@@ -193,6 +193,8 @@ pub enum Style {
     Subject,
     Sender,
     Lines,
+    /// One paragraph of several that can be tapped.
+    Passage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,6 +293,7 @@ impl Widget for SlateList {
                     Style::Subject => id!(SubjectRow),
                     Style::Sender => id!(SenderRow),
                     Style::Lines => id!(LinesRow),
+                    Style::Passage => id!(PassageRow),
                     _ if pressed => id!(PressedRow),
                     Style::Marked => id!(MarkedRow),
                     Style::Plain => id!(PlainRow),

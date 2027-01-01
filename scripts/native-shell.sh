@@ -18,7 +18,7 @@ for tool in cargo dbus-run-session python3 wmctrl xdotool; do
         exit 1
     }
 done
-python3 -c 'import gi; gi.require_version("Atspi", "2.0"); gi.require_version("Gtk", "3.0"); from gi.repository import Atspi, Gtk'
+python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'
 if [[ $action == check ]]; then
     echo 'PASS: native X11 testing prerequisites (app packages checked when launched).'
     exit 0
@@ -33,7 +33,6 @@ export XDG_CONFIG_HOME="$profile/config"
 export XDG_DATA_HOME="$profile/data"
 export XDG_CACHE_HOME="$profile/cache"
 export XDG_STATE_HOME="$profile/state"
-export MOBILE_OS_NATIVE_APP_HOST="$root/scripts/native-app-host.py"
 echo "Native desktop test data: $profile"
 echo 'Not a sandbox: hardware and power controls affect this host.'
 exec dbus-run-session -- "$root/target/debug/mobile-os-shell"

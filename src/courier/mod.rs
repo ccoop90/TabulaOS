@@ -422,6 +422,10 @@ impl Courier {
     }
 
     /// Follows the service. Returns true if Home's slates have to change too.
+    pub fn use_zone(&mut self, zone: &str) {
+        self.service.tell_zone(zone);
+    }
+
     pub fn poll(&mut self, cx: &mut Cx, ui: &WidgetRef, open: bool) -> bool {
         let (events, stopped) = self.service.events();
         if events.is_empty() && !stopped {
@@ -1655,7 +1659,7 @@ impl Courier {
             (_, Tab::Texts) => "No texts yet.\n\nTexts are sent as SMS. RCS chats and picture messages are not supported.",
             (_, Tab::People) if self.people.is_none() => "Looking for contacts…",
             (_, Tab::People) => "No contacts yet.\n\nIMPORT adds the people of a .vcf file, which Android and iPhones can export.",
-            (_, Tab::Email) if offer => "No email account yet.\n\nAccounts are added in Online accounts, which keeps your sign-in. Courier itself does not store passwords.",
+            (_, Tab::Email) if offer => "No email account yet.\n\nAccounts are added in Settings. Courier itself does not store passwords.",
             (_, Tab::Email) if self.state.accounts.is_none() => "Looking for email…",
             _ => "The inbox is empty.",
         });

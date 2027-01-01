@@ -21,8 +21,8 @@ works on the OnePlus 12.
 | Userspace | Native Linux; no Android framework, Android apps, or Android system services |
 | Phone rootfs | Ubuntu 24.04 packages, started by TabulaOS's own `/init` (`os/oneplus12/native-init.c`) instead of systemd. `build-rootfs.sh` makes a Debian trixie archive with systemd, which has not run on the phone |
 | Kernel | Android-derived 6.1 kernel with the phone's own driver modules |
-| Display session | X11 with Openbox for the contained native apps and the keyboard, 1440 x 3168 at 90 Hz on the phone, drawn by the processor (Mesa llvmpipe), and only where something has changed. Cage-only Wayland does not support this integration |
-| Audio and connectivity services | PulseAudio, NetworkManager and ModemManager work on the phone. BlueZ has not been tried there |
+| Display session | X11 with Openbox for Beacon's pages and the keyboard, 1440 x 3168 at 90 Hz on the phone, drawn by the graphics chip (Mesa's Turnip and Zink), and only where something has changed. Without the chip's driver, as after a start that it crashed, the processor draws (llvmpipe). Cage-only Wayland does not support this integration |
+| Audio and connectivity services | PulseAudio, NetworkManager and ModemManager work on the phone. BlueZ runs there; no device has been paired yet |
 | Test environment | ARM64 QEMU virtual phone, exercised at 448 x 1000; emulated hardware is not evidence of physical-phone compatibility |
 
 ## Interface and built-in features
@@ -35,8 +35,8 @@ and platform-native system permission dialogs.
   upcoming local event and an independently scrolling, scrollbar-free app
   grid. App tiles are ordered by confirmed Home launches, recorded locally;
   ties retain the original estimated order. A bottom bar
-  provides Back, Home and keyboard controls. The shell and hosted clients
-  use the dark theme only. Home shows its large clock once; native apps show
+  provides Back, Home and keyboard controls. The shell uses the
+  dark theme only. Home shows its large clock once; native apps show
   time in the bottom navigation bar instead of the app name. The battery bar
   remains visible above apps and the keyboard. Battery percentage is off by
   default and can be enabled in Tabula Settings; that preference is saved.
@@ -62,24 +62,20 @@ and platform-native system permission dialogs.
   and Remus messages; FORGET MY WORDS deletes them. In a test with simulated fingers
   that miss the middle of the keys by a quarter of a key, 503 of 520 words came out as
   meant, and 63 of 64 common misspellings were repaired. Physical
-  keyboard input is available for shell fields. When the native app viewport
-  shrinks, the host attempts to reveal a clipped focused field through its
-  accessibility bridge. This depends on the app exposing usable scrolling.
+  keyboard input is available for shell fields.
 - Dunst presents application notifications as compact cards. Critical
   notifications do not expire automatically, though an application can
   withdraw its own notification. Chronos's persistent alerts use a separate
   presenter; application notification delivery and wake remain unverified
   on the handset.
 - Settings has a page each for Wi-Fi, Bluetooth, the mobile network, sound, the display,
-  the battery, accounts, the date and time, storage, this phone, and Restart or switch off.
+  the battery, accounts, the date and time, storage, this phone, and Restart or switch off,
+  and a switch for NFC.
   A control is not proof that the OnePlus hardware works.
 
 ## Applications
 
-Home opens its own apps, Tabula Courier, Tabula Vision and Tabula Zephyr, and launches the
-following native Linux clients when installed. Application
-availability, interaction quality and hardware support vary; an unavailable
-client reports an error instead of falling back to an Android app.
+All apps are Tabula's own and part of the shell. What can be used depends on the phone's hardware.
 
 | Function | Client |
 |---|---|
@@ -90,13 +86,14 @@ client reports an error instead of falling back to an Android app.
 | Music | Tabula Zephyr, built into the shell. Plays MP3, FLAC and Ogg Vorbis files from the `Music` folder; other formats are counted but not played. The OnePlus 12 speaker starts with the phone |
 | Maps and directions | Tabula Compass, built into the shell |
 | Files and archives | Tabula Citadel, built into the shell |
-| Notes, checklists, drafts, text files | Tabula Folio, built into the shell. CSV files open in the Text Editor |
+| Notes, checklists, drafts, text files | Tabula Folio, built into the shell. CSV files open in Citadel |
 | Calculator | Tabula Abacus, built into the shell |
 | Calendar, world clocks, alarms, timers | Tabula Chronos, built into the shell |
 | Weather | Tabula Cumulo, built into the shell |
 | Private messages, posts and calls | Tabula Remus, built into the shell; its cryptography is a program in Rust |
-| Settings | Built into the shell. Google's and Microsoft's sign-in open in a window of GNOME's |
-| PDF files, CSV and other text files, sound files, office documents | GTK and other Linux apps for now: a PDF reader, a text editor, VLC and LibreOffice |
+| Settings | Built into the shell. Google's sign-in opens on Google's own page in Beacon |
+| PDF files, text and CSV files, office documents | Tabula Citadel; Poppler paints the pages, and LibreOffice turns office documents into pages without a window |
+| Sound files | Tabula Zephyr. Citadel first turns kinds that Zephyr does not read into FLAC |
 
 Home has one Courier slate for all of these, and the app list has one COURIER tile. The slate
 shows a call in progress, missed calls, and new texts and email, and opens the Inbox, where calls,
@@ -116,15 +113,9 @@ offer is "Unavailable". There is no airplane mode switch yet: it counts as on wh
 Courier uses the Evolution Data Server address book, which GNOME apps can use too. Native link
 and attachment handoff covers supported HTTP(S), email, SMS, geographic,
 folder and file requests; telephone, SMS and email links fill in a draft in Courier,
-photos and videos open in Vision, texts in Folio, and folders and archives in Citadel. App windows
-are managed within the shell with a Back control. Home backgrounds the
-current app; selecting its tile resumes it. Multiple app sessions can remain
-open; selecting another app backgrounds the previous session without closing
-it. Back closes only the selected app, preserving its normal save prompts.
-First launch can be
-slow under ARM software emulation. This visual containment is
-not a claim of security isolation between applications: clients share the
-local session bus and other desktop services.
+photos and videos open in Vision, notes in Folio, sounds in Zephyr,
+and all other files, folders and archives in Citadel. Home leaves an app as it is, and its tile goes back to it. The apps
+share the shell's process and the user's session: this is no security isolation between them.
 
 **Calls and texts:** Courier places and answers calls and sends and receives SMS
 through ModemManager. On the OnePlus 12 calls with sound, and texts, worked in both
@@ -303,7 +294,7 @@ zoomed the map at more than 30 pictures a second; real fingers are not confirmed
 **Calendar and time:** Chronos shows the calendars of Evolution Data Server, where GNOME Calendar kept
 its events as well, so they are still there. They hold what was entered on the phone, the birthdays of
 Courier's contacts, calendars that are followed by their link, and those of online accounts such as
-Google, Microsoft 365 or Nextcloud, which are synchronized in both directions. Events can last
+Google or Nextcloud, which are synchronized in both directions. Events can last
 minutes or days, repeat with or without a last day, have a place, notes and a reminder, and go to any
 calendar. One day of a series, the days from there on, or all of them can be changed and deleted. Rules
 of repetition and reminders that only other apps can make are shown and kept. An event from another time
@@ -409,36 +400,45 @@ Nothing asks where the phone is until HERE is tapped; that sends the internet ad
 The last forecast is kept and says how old it is. While Cumulo is on the screen it is renewed after ten minutes, otherwise
 after 30. A new severe warning is a notification that stays until it is tapped.
 
-**Files:** Citadel opens on places: the user's folders, the trash and drives that are mounted. Nothing in
-TabulaOS mounts a drive on the USB socket yet. Files can be
+**Files:** Citadel opens on places: the user's folders, the trash and USB drives. Files can be
 searched by name, sorted, chosen, copied, moved, renamed, shared by email, compressed and thrown away. Nothing is
 ever replaced: a newcomer with a name that exists gets a number. A copy and an unpacked archive have a hidden name until
 they are complete. What was deleted can be brought back from the trash, which Vision and Folio use too; DELETE FOR GOOD
-asks for a second tap. ZIP, TAR, GZ, BZ2 and XZ archives can be looked into and unpacked, each into
+asks for a second tap. ZIP, TAR, GZ, BZ2, XZ, ZST, 7Z and RAR archives can be looked into and unpacked, each into
 a folder of its own. Nothing in an archive is written outside of that folder. Citadel makes ZIP files.
-7Z and RAR files cannot be opened.
+Archives with a password cannot be opened.
+A USB drive has EJECT at its row, which writes everything to it first.
+
+Texts, tables and office documents can be changed and saved. Citadel asks before changes are lost, and when something else has
+changed the file meanwhile. In office documents the words of paragraphs and the contents of cells can be changed; the rest of the
+file stays as it was, and the pages show what was saved last. Old Word, Excel, PowerPoint and RTF files are copied into a new form
+first. Office documents with a password cannot be opened; PDF files with one can, and PDF files cannot be changed. Files that come
+from others are read in a closed room without the network or the user's other files.
 
 **Remus:** Remus keeps its identity, its contacts and everything written in the keyring, as the GTK client before it did,
-and uses the same entries. Messages, posts and calls work with saved contacts while both are connected,
-through the relay or directly over IPv4. See the README for what was tested. It has not been independently security reviewed.
+and uses the same entries. Messages reach saved contacts who are away through a relay with a mailbox, and otherwise, like posts and calls, while both are connected,
+through the relay or directly over IPv4. Remus stays reachable in the background once the keyring is open. See the README for what was tested. It has not been independently security reviewed.
 
 **Settings:** Wi-Fi joins open networks and those with a password, with WPA2 or WPA3, also hidden ones, and keeps them. Networks with a
 name for each user (WPA Enterprise), and those with WEP, are refused. Bluetooth shows the number of a pairing and asks
-before it agrees. Email accounts at any provider with IMAP, and Nextcloud's calendar and contacts, are added in Settings itself;
+before it agrees. Email accounts at any provider with IMAP, Nextcloud's calendar and contacts, and calendar servers with CalDAV, are added in Settings itself;
 the password is tried over an encrypted connection first and kept in the keyring. To find a mail server, only the part of the
-address after the @ is looked up. A new time zone counts from the next start on.
+address after the @ is looked up. A new time zone counts at once, and alarms keep their hour. Google's sign-in has not been
+tried with a real account. Microsoft accounts cannot be added: the service that GNOME Online Accounts 3.50 asks whose account it is
+no longer answers.
 
 On 2027-01-01 Folio, Cumulo, Citadel, Remus and the new Settings were tried in a simulated phone on a PC. That run had stand-ins
 for Wi-Fi, Bluetooth and the modem, and a second Remus beside the first.
 The same day they ran on the OnePlus 12. There a tick in a checklist reached its file, an archive was unpacked, a forecast came, and Settings
 changed the brightness, the volume and mute and listed the Wi-Fi networks. These were simulated touches and requests. Remus
-opened and asked for the keyring; its messages and calls were not tried on the phone with this version. Bluetooth has no driver running there yet.
+opened and asked for the keyring; its messages and calls were not tried on the phone with this version. Citadel's helpers showed
+PDF, Word and Excel files there and unpacked 7Z and RAR archives.
 
 ## Data, networking and security
 
 - Shell state defaults to `$XDG_DATA_HOME/mobile-os-shell` or
   `~/.local/share/mobile-os-shell`; `MOBILE_OS_DATA_DIR` can override it.
-  Native clients manage their own data. Old application data is not
+  Old application data is not
   automatically migrated or deleted.
 - NetworkManager keeps the passwords of joined Wi-Fi networks, readable for root only. Enterprise networks
   require an already-provisioned profile.
@@ -461,17 +461,14 @@ opened and asked for the keyring; its messages and calls were not tried on the p
 | Drivers | The phone's own kernel modules, firmware and calibration files, which are not in this repository |
 | Protection of the phone | The partitions with its identity are read-only while the modem runs. The loudspeakers do not play without the amplifiers' feedback. Sound or the modem is left out of the next start if it crashed the phone |
 | Cameras | Android's own driver and camera service, read from slot B. The service runs in a sealed corner: its own file tree and processes, no network, no modem, only the camera devices, few privileges, and none of the files that the phone maker's drivers put into `/proc`. Both cameras work in Vision |
-| Missing | A driver for the graphics chip, open drivers for the cameras, standby, a screen lock, encryption of the storage, and an updater |
+| Graphics chip | Adreno 750, through Android's kernel driver (KGSL) and a Mesa with a small patch, built by `os/oneplus12/graphics/build-mesa.sh`. Only the shell uses it. A start that crashes before Home has settled is followed by one without the chip |
+| Sensors | The audio processor runs them, and `os/oneplus12/sensors` asks it. At the ear the screen goes dark in a call and takes no touches; the brightness can follow the light; Compass turns with the phone |
+| Bluetooth and NFC | The chips' firmware comes from the phone's own partitions. Bluetooth stays as it was at the next start. NFC reads links and texts from tags, only with a lit screen, and opens a link only after a tap |
+| USB drives | FAT, exFAT, NTFS, ext4 and F2FS open by themselves under `/media`, where no program can be started from them. Citadel lists them and lets go of them |
+| Missing | The fingerprint reader, which works only with the phone maker's closed programs, calls over Bluetooth, open drivers for the cameras, standby, a screen lock, encryption of the storage, and an updater |
 
 See [OnePlus 12 Linux bring-up](oneplus-12-linux-bringup.md) for detailed
 evidence, source revisions, hardware constraints and recovery precautions.
 
 The separate [interface prototype](ui-prototype.html) illustrates the intended
-visual direction using sample data. Newly launched GTK clients receive a
-scoped light or dark theme that gives their header bars Home's gray palette
-and underline while retaining standard controls. Other toolkits, app-specific
-styles, already-running or D-Bus-activated applications may use their own
-appearance. Exact Home-style presentation and mobile layout across third-party
-applications remain unverified. VLC's Qt interface remained light in an
-isolated dark-theme test, including with Qt's GTK platform integration; it
-does not currently match the shell theme.
+visual direction using sample data.

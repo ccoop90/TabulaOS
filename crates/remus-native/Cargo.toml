@@ -1,6 +1,6 @@
 [package]
 name = "remus-native"
-version = "0.2.0-experimental"
+version = "0.3.0-experimental"
 edition = "2021"
 publish = false
 

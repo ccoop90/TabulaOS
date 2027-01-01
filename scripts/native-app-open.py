@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Request an app handoff inside the currently active Mobile OS surface."""
+"""Hands a link or a file to the part of Tabula that opens it."""
 import contextlib
 import errno
 import json
@@ -12,22 +12,24 @@ import sys
 from urllib.parse import unquote, urlsplit
 
 MAX_REQUEST_BYTES = 16384
-# These kinds are opened by apps that are part of the shell. Courier fills in what the link says,
-# and the user sends or calls.
+# All of these are parts of the shell. Courier fills in what the link says, and the user sends or calls.
 SHELL_APPS = {"browser": "beacon", "calls": "courier", "messages": "courier", "email": "courier", "maps": "compass",
               "vision": "vision", "folio": "folio", "calendar": "chronos",
-              "files": "citadel", "archive": "citadel"}
+              "files": "citadel", "archive": "citadel", "pdf": "citadel", "text": "citadel", "office": "citadel",
+              "media": "citadel"}
 # Files are sent here by their MIME type, as mobile-os-open.desktop and mobileos-mimeapps.list say.
 FILE_KINDS = {extension: kind for kind, extensions in {
     "pdf": ".pdf",
     "folio": ".md .markdown .txt",
-    "text": ".csv",
+    "text": ".csv .tsv .json .log .xml .html .htm .css .js .py .sh .toml .yaml .yml .c .h .cpp .rs .java .go .sql .tex .srt .vcf",
     "vision": ".png .jpg .jpeg .webp .gif .bmp .mp4 .m4v .mov .webm .mkv .avi .3gp",
-    "media": ".mp3 .ogg .oga .opus",
+    "media": ".mp3 .ogg .oga .opus .flac .wav .m4a .aac .wma .amr .aif .aiff",
     "calendar": ".ics",
-    "archive": ".zip .tar .gz .tgz .bz2 .xz .tbz2 .txz",
+    "archive": ".zip .tar .gz .tgz .bz2 .xz .tbz2 .txz .7z .rar .zst .tzst .lz .lzma .cab .iso .lha .lzh .cpio .deb .rpm .xar",
     "office": ".doc .docx .odt .rtf .xls .xlsx .ods .ppt .pptx .odp",
 }.items() for extension in extensions.split()}
+# So much of a file tells whether it is a text.
+SAMPLE = 8192
 
 
 def runtime_socket(name):
@@ -37,9 +39,16 @@ def runtime_socket(name):
     return Path(runtime) / name
 
 
-def socket_path():
-    selected = os.environ.get("MOBILE_OS_APP_SOCKET")
-    return Path(selected) if selected else runtime_socket("mobile-os-app-open.sock")
+def looks_like_text(path):
+    with open(path, "rb") as file:
+        sample = file.read(SAMPLE)
+    try:
+        sample.decode()
+    except UnicodeDecodeError as error:
+        # The sample can end in the middle of a letter.
+        if error.start + 4 <= len(sample):
+            return False
+    return bool(sample) and not any(byte < 9 or 13 < byte < 27 for byte in sample)
 
 
 def request_for(uri):
@@ -78,33 +87,21 @@ def request_for(uri):
             return {"kind": "files", "file": str(path)}
         if not path.is_file():
             raise ValueError("The requested attachment is not a regular file.")
-        kind = FILE_KINDS.get(path.suffix.lower())
+        kind = FILE_KINDS.get(path.suffix.lower()) or ("text" if looks_like_text(path) else None)
         if not kind:
-            raise ValueError("No app is configured for this attachment type.")
+            raise ValueError("No app opens this kind of file.")
         return {"kind": kind, "file": str(path)}
-    raise ValueError("No contained app is configured for this URI scheme.")
-
-
-# D-Bus services whose activation must start inside the active contained surface.
-SERVICE_APPS = {"org.gnome.Settings": "online-accounts"}
-SERVICE_START_TIMEOUT = 30
-
-
-def request_for_service(name):
-    kind = SERVICE_APPS.get(name)
-    if not kind:
-        raise ValueError("No contained app is configured for this D-Bus service.")
-    return {"kind": kind, "service": name}
+    raise ValueError("No app opens this kind of link.")
 
 
 def send_request(value):
     request = json.dumps(value).encode() + b"\n"
     if len(request) > MAX_REQUEST_BYTES:
         raise ValueError("The app URI is too long.")
-    app = SHELL_APPS.get(value["kind"])
+    app = SHELL_APPS[value["kind"]]
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(5)
-        connection.connect(str(runtime_socket(f"tabula-{app}.sock") if app else socket_path()))
+        connection.connect(str(runtime_socket(f"tabula-{app}.sock")))
         connection.sendall(request)
         response = bytearray()
         while not response.endswith(b"\n"):
@@ -195,42 +192,7 @@ def answer(server, accept):
             complain(error)
 
 
-def start_service(name, has_owner=None, clock=None, sleep=None):
-    import time
-    clock = clock or time.monotonic
-    sleep = sleep or time.sleep
-    if has_owner is None:
-        from gi.repository import Gio, GLib
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-
-        def has_owner(service):
-            reply = bus.call_sync(
-                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                "NameHasOwner", GLib.Variant("(s)", (service,)), None,
-                Gio.DBusCallFlags.NONE, 5000, None)
-            return reply.unpack()[0]
-    send_request(request_for_service(name))
-    # The bus daemon treats an early helper exit as a failed activation.
-    deadline = clock() + SERVICE_START_TIMEOUT
-    while clock() < deadline:
-        if has_owner(name):
-            return
-        sleep(0.1)
-    raise RuntimeError(f"{name} did not start within {SERVICE_START_TIMEOUT} seconds.")
-
-
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] in ("--service", "--client"):
-        try:
-            if sys.argv[1] == "--service":
-                start_service(sys.argv[2])
-            else:
-                # The shell wants to see an app that a link has started inside another one.
-                send_request({"kind": sys.argv[2]})
-            return 0
-        except (OSError, ValueError, RuntimeError) as error:
-            complain(error)
-            return 1
     try:
         if len(sys.argv) != 2:
             raise ValueError("Expected one app URI.")

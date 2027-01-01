@@ -30,22 +30,7 @@ pub fn pair(
         return Err(invalid("Invalid contact identity"));
     }
 
-    stream.write_all(b"TRLY3")?;
-    stream.write_all(&own)?;
-    stream.write_all(&peer)?;
-    stream.flush()?;
-
-    let mut ephemeral = [0; 32];
-    let mut nonce = [0; 32];
-    stream.read_exact(&mut ephemeral)?;
-    stream.read_exact(&mut nonce)?;
-    let proof = Zeroizing::new(
-        identity
-            .relay_auth_proof(ephemeral, nonce, peer)
-            .map_err(|_| invalid("Invalid relay authentication challenge"))?,
-    );
-    stream.write_all(proof.as_ref())?;
-    stream.flush()?;
+    authenticate(stream, identity, b"TRLY3", peer)?;
 
     let mut status = [0; 1];
     stream.read_exact(&mut status)?;
@@ -58,6 +43,31 @@ pub fn pair(
     let username = read_credential(stream)?;
     let password = read_credential(stream)?;
     Ok((role, TurnCredentials { username, password }))
+}
+
+/// Tell the relay what is wanted, and prove that this identity asks for it.
+pub(crate) fn authenticate(
+    stream: &mut (impl Read + Write),
+    identity: &Identity,
+    request: &[u8; 5],
+    target: [u8; 32],
+) -> io::Result<()> {
+    stream.write_all(request)?;
+    stream.write_all(&identity.public_key())?;
+    stream.write_all(&target)?;
+    stream.flush()?;
+
+    let mut ephemeral = [0; 32];
+    let mut nonce = [0; 32];
+    stream.read_exact(&mut ephemeral)?;
+    stream.read_exact(&mut nonce)?;
+    let proof = Zeroizing::new(
+        identity
+            .relay_auth_proof(ephemeral, nonce, target)
+            .map_err(|_| invalid("Invalid relay authentication challenge"))?,
+    );
+    stream.write_all(proof.as_ref())?;
+    stream.flush()
 }
 
 fn read_credential(stream: &mut impl Read) -> io::Result<Zeroizing<String>> {
@@ -76,7 +86,7 @@ fn read_credential(stream: &mut impl Read) -> io::Result<Zeroizing<String>> {
     Ok(Zeroizing::new(text.to_owned()))
 }
 
-fn invalid(message: &'static str) -> io::Error {
+pub(crate) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 

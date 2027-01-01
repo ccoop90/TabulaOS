@@ -48,8 +48,6 @@ configure_notifications() {
 }
 try configure_notifications
 
-try install -d -o mobile -g mobile /var/log/tabula-apps
-
 # The volume keys are read by the phone user. The touchscreen stays private to root.
 for device in /sys/class/input/event*; do
     case "$(cat "$device/device/name" 2>/dev/null)" in
@@ -92,8 +90,8 @@ fi
 camera=/usr/local/lib/tabula-camera/bin/camera-service
 [ ! -x "$camera" ] || "$camera" > /var/log/tabula-camera.log 2>&1 &
 
-# Sound and the modem load drivers, so they come last and one after the other: a crash
-# then shows which of them caused it. Sound also needs Home's PulseAudio.
+# These parts load drivers, so they come last and one after the other: a crash then
+# shows which of them caused it. Calls come before the comforts. Sound also needs Home's PulseAudio.
 autostart() { # its name, how long a crash counts as its fault, its program, what it needs
     [ ! -x "$3" ] || "$library/autostart.sh" "$@" > "/var/log/tabula-$1.log" 2>&1 || :
 }
@@ -102,7 +100,21 @@ autostart() { # its name, how long a crash counts as its fault, its program, wha
     autostart audio 20 /usr/local/lib/tabula-audio/bin/start-audio \
         /sys/class/power_supply/battery/capacity /sys/bus/gprbus
     autostart modem 60 /usr/local/lib/tabula-modem/bin/start-modem /sys/module/ipam
+    autostart bluetooth 10 /usr/local/lib/tabula-bluetooth/bin/start-bluetooth /dev/btpower
+    autostart nfc 10 /usr/local/lib/tabula-nfc/bin/start-nfc
 ) &
+
+# The graphics chip, if its driver loads, draws the shell. Without it the processor does.
+graphics=/usr/local/lib/tabula-graphics
+if [ -x "$graphics/bin/start-graphics" ] &&
+    "$graphics/bin/start-graphics" > /var/log/tabula-graphics.log 2>&1; then
+    (
+        timeout 60 xdotool search --sync --onlyvisible --class '^mobile-os-shell$' > /dev/null &&
+            sleep 20 && "$graphics/bin/start-graphics" settled
+    ) &
+else
+    graphics=
+fi
 
 # Every toolkit has its own setting for the display scale. GSK_RENDERER avoids
 # Mesa's software renderer, which leaves part of a resized window undrawn here.
@@ -113,9 +125,7 @@ exec setpriv --reuid=mobile --regid=mobile --init-groups \
     ${TABULA_TZ:+TZ="$TABULA_TZ"} \
     MAKEPAD_DPI_FACTOR="$scale" GDK_SCALE="$scale" QT_SCALE_FACTOR="$scale" \
     GSK_RENDERER=cairo \
-    MOBILE_OS_RENDERER=software \
+    MOBILE_OS_RENDERER=software ${graphics:+TABULA_GRAPHICS="$graphics"} \
     MOBILE_OS_DUNST_CONFIG="$runtime/dunstrc" \
-    MOBILE_OS_APP_LOG_DIR=/var/log/tabula-apps \
     LD_PRELOAD="$library/llvm-oneplus12.so:$library/shm-oneplus12.so" \
-    MOBILE_OS_NATIVE_APP_HOST="$library/runtime/native-app-host.py" \
     "$library/mobile-os-session.sh"

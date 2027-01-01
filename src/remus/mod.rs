@@ -1,7 +1,8 @@
 //! Tabula Remus: messages, posts and calls between saved contacts, readable for nobody else.
 //!
 //! `scripts/remus-service.py` keeps the identity, the contacts and all that was written in the keyring, and
-//! holds the connection. It runs while Remus is on screen or connected.
+//! holds the connection. Once there is an identity it runs all the time, unless that is switched off, so that
+//! messages arrive while Remus is not on screen.
 
 use crate::list::{choose_tab, count, pieces, pointer, shorten, show_note, Place, Row, SlateList, Style};
 use crate::service::Service;
@@ -15,11 +16,13 @@ use std::time::{Duration, Instant};
 const HELPER: &str = "remus-service.py";
 /// How long the first tap on a button that needs two counts.
 const SURE_FOR: Duration = Duration::from_secs(4);
+/// How long the start of the phone goes before the messages.
+const START_AFTER: Duration = Duration::from_secs(15);
 const RELAY: &str = "relay.tabulaconnect.com:41415";
 const TURN: &str = "146.190.70.31";
 
 const ABOUT: &str = "Remus is experimental. Compare codes with your contact in person, or with the picture, so that nobody can take their place. \
-A message that waits is kept for a day, a post for a week. Both are delivered while you two are connected.";
+A post waits for a week, until you two are connected.";
 const WELCOME: &str = "Your identity is a code that belongs to this phone alone. Contacts need it to reach you, and only you can read what they send to it. \
 It is kept in the phone's keyring.\n\nIf you had one on another phone, that one stays there: this will be a new one.";
 
@@ -67,6 +70,11 @@ pub struct Remus {
     folder: PathBuf,
     relay: String,
     turn: String,
+    /// Whether messages shall arrive while Remus is not on screen.
+    reachable: bool,
+    /// Whether there was an identity the last time. Without one there is nobody to reach.
+    known: bool,
+    loaded: Option<Instant>,
     open: bool,
     tab: Tab,
     page: Page,
@@ -94,6 +102,7 @@ fn text<'a>(value: &'a Value, name: &str) -> &'a str {
 fn delivery(item: &Value) -> &'static str {
     match text(item, "delivery") {
         "queued" => " · Waiting",
+        "sent" => " · Sent",
         "delivered" => " · Delivered",
         "read" => " · Read",
         "expired" => " · NOT DELIVERED · Tap to send it again",
@@ -119,6 +128,18 @@ impl Remus {
         let kept = kept.and_then(|kept| serde_json::from_str::<Value>(&kept).ok()).unwrap_or_default();
         self.relay = kept["relay"].as_str().unwrap_or(RELAY).to_string();
         self.turn = kept["turn"].as_str().unwrap_or(TURN).to_string();
+        self.reachable = kept["reachable"] != false;
+        self.known = kept["known"] == true;
+        self.loaded = Some(Instant::now());
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let saved = json!({"relay": self.relay, "turn": self.turn, "reachable": self.reachable, "known": self.known});
+        keep(&self.folder, "servers.json", &saved.to_string()).map_err(|error| format!("This could not be saved: {error}"))
+    }
+
+    fn tell_servers(&mut self) {
+        let _ = self.service.ask(json!({"do": "servers", "relay": self.relay, "turn": self.turn}));
     }
 
     pub fn is_open(&self) -> bool {
@@ -132,6 +153,10 @@ impl Remus {
 
     pub fn open(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         self.open = true;
+        if self.state["locked"] == true && self.state["ready"] == true {
+            // In the background nothing asked for the keyring's password.
+            let _ = self.service.ask(json!({"do": "load"}));
+        }
         self.wake();
         self.look();
         self.show(cx, ui, Place::Keep);
@@ -213,7 +238,8 @@ impl Remus {
             self.note = "Remus cannot start right now.".to_string();
         }
         if fresh && self.service.is_running() {
-            let _ = self.service.ask(json!({"do": "load"}));
+            self.tell_servers();
+            let _ = self.service.ask(json!({"do": "load", "quiet": !self.open}));
             self.look();
         }
     }
@@ -249,6 +275,11 @@ impl Remus {
         Some((session["peer"].as_str()?, session["connected"] == true))
     }
 
+    /// Whether Remus only goes on trying to connect, which nobody is waiting for any more.
+    fn tries_on(&self) -> bool {
+        self.state["session"]["again"] == true
+    }
+
     fn unread(&self) -> usize {
         self.contacts().iter().filter_map(|contact| contact["unread"].as_u64()).sum::<u64>() as usize
     }
@@ -263,7 +294,7 @@ impl Remus {
             count(self.unread(), "new message")
         } else if posts > 0 {
             count(posts, "new post")
-        } else if let Some((peer, connected)) = self.session() {
+        } else if let Some((peer, connected)) = self.session().filter(|(_, connected)| *connected || !self.tries_on()) {
             format!("{} {}", if connected { "Connected to" } else { "Connecting to" }, self.name(peer))
         } else {
             return "REMUS".to_string();
@@ -286,6 +317,13 @@ impl Remus {
                 self.rang = ringing;
                 self.talking = (event["call"]["phase"] == "running").then(|| self.talking.unwrap_or_else(Instant::now));
                 self.state = event;
+                let known = !text(&self.state, "identity").is_empty();
+                if known != self.known && self.state["ready"] == true && self.state["locked"] != true {
+                    self.known = known;
+                    if let Err(error) = self.save() {
+                        log!("mobile-os-shell: Remus: {error}");
+                    }
+                }
                 let gone = |key: &String| self.contact(key).is_none();
                 if matches!(&self.page, Page::Thread(key) | Page::Person(key) | Page::Rename(key) | Page::Direct(key) if gone(key)) {
                     self.page = Page::Lists;
@@ -335,6 +373,10 @@ impl Remus {
     }
 
     /// What is new. Returns whether Home's slate may say something else.
+    pub fn use_zone(&mut self, zone: &str) {
+        self.service.tell_zone(zone);
+    }
+
     pub fn poll(&mut self, cx: &mut Cx, ui: &WidgetRef) -> bool {
         let (events, stopped) = self.service.events();
         let picture = self.service.take_data();
@@ -373,6 +415,10 @@ impl Remus {
                 self.sure = None;
             }
             self.show(cx, ui, Place::Keep);
+        } else if self.reachable && self.known {
+            if self.loaded.is_none_or(|loaded| loaded.elapsed() > START_AFTER) {
+                self.wake();
+            }
         } else if self.service.is_running() && self.session().is_none() && self.unread() == 0 && self.state["new_posts"] == 0 {
             // Nobody can reach this phone without a connection, and it takes memory.
             self.service.stop();
@@ -432,11 +478,10 @@ impl Remus {
                 let entered = (field(cx, ids!(remus_code)), field(cx, ids!(remus_other)));
                 self.relay = if entered.0.is_empty() { RELAY.to_string() } else { entered.0 };
                 self.turn = if entered.1.is_empty() { TURN.to_string() } else { entered.1 };
-                let saved = json!({"relay": self.relay, "turn": self.turn});
-                if let Err(error) = keep(&self.folder, "servers.json", &saved.to_string()) {
-                    self.note = format!("This could not be saved: {error}");
-                } else {
-                    return self.go(cx, ui, Page::Lists);
+                self.tell_servers();
+                match self.save() {
+                    Err(error) => self.note = error,
+                    Ok(()) => return self.go(cx, ui, Page::Lists),
                 }
             }
             Page::Thread(_) | Page::Person(_) => {}
@@ -504,6 +549,13 @@ impl Remus {
         } else if clicked(cx, ids!(remus_copy)) {
             cx.copy_to_clipboard(text(&self.state, "code"));
             self.note = "Your code is copied.".to_string();
+        } else if clicked(cx, ids!(remus_reachable)) {
+            self.reachable = !self.reachable;
+            self.note = match self.save() {
+                Err(error) => error,
+                Ok(()) if self.reachable => "Messages arrive while Remus is not on screen.".to_string(),
+                Ok(()) => "Messages arrive only while Remus is open or connected.".to_string(),
+            };
         } else if clicked(cx, ids!(remus_servers)) {
             return self.go(cx, ui, Page::Servers);
         } else {
@@ -560,7 +612,7 @@ impl Remus {
                     let last = text(contact, "last").split_whitespace().collect::<Vec<_>>().join(" ");
                     let detail = match session {
                         Some((with, true)) if with == key && last.is_empty() => "Connected".to_string(),
-                        Some((with, false)) if with == key => "Connecting…".to_string(),
+                        Some((with, false)) if with == key && !self.tries_on() => "Connecting…".to_string(),
                         _ if last.is_empty() => "No messages yet".to_string(),
                         _ => format!("{}{last}", if contact["sent"] == true { "You: " } else { "" }),
                     };
@@ -618,17 +670,32 @@ impl Remus {
                 "No contacts yet. Exchange codes: yours is under ME. Your contact can read it from the picture, or you copy it into a message.".to_string()
             }
             Page::Lists if self.tab == Tab::Social => "What you and your contacts share is here for seven days.".to_string(),
-            Page::Thread(_) if self.history.is_some() => "Nothing was written yet. A message waits for up to a day, until you two are connected.".to_string(),
+            Page::Thread(_) if self.history.is_some() => format!("Nothing was written yet. {}", self.while_away()),
             Page::Thread(_) => "One moment…".to_string(),
             Page::Add => "The code begins with tabula-remus:key. Only add one that you got from your contact in person or in another safe way.".to_string(),
             Page::Direct(_) => "Both phones must be in the same network. One of you waits and tells the other the address that Remus then shows.".to_string(),
-            Page::Servers => "The relay passes on what it cannot read. The second server does the same for calls. Your contact must use the same ones. Leave a line empty for Tabula's own.".to_string(),
+            Page::Servers => "The relay passes on what it cannot read. The second server does the same for calls. They learn who writes to whom, and a relay that keeps messages also learns who your contacts are. Your contact must use the same ones. Leave a line empty for Tabula's own.".to_string(),
             _ => String::new(),
         }
     }
 
+    /// What becomes of a message to someone who is away.
+    fn while_away(&self) -> &'static str {
+        match text(&self.state, "mailbox") {
+            "ready" => "A message waits for up to a day, sealed, at the relay. It arrives when your contact is there again.",
+            "none" => "This relay keeps nothing, so a message waits on this phone for up to a day, until you two are connected.",
+            "unreachable" => "The relay cannot be reached now. A message waits for up to a day.",
+            _ => "A message waits for up to a day.",
+        }
+    }
+
     fn told(&self) -> String {
-        let status = text(&self.state, "status");
+        let mut status = text(&self.state, "status");
+        if let (Page::Thread(key), true) = (&self.page, status.is_empty()) {
+            if self.contact(key).is_some_and(|contact| contact["unlisted"] == true) {
+                status = "Your contact has not saved your code, or has not opened Remus with this relay yet. Messages wait on this phone.";
+            }
+        }
         let address = self.state["session"]["address"].as_str();
         let here = match (&self.page, self.session()) {
             (Page::Thread(key) | Page::Person(key) | Page::Direct(key), Some((with, _))) => with == key,
@@ -728,7 +795,8 @@ impl Remus {
             }
             see(cx, ids!(remus_picture), self.picture);
             ui.label(cx, ids!(remus_own_code)).set_text(cx, text(&self.state, "code"));
-            ui.label(cx, ids!(remus_about)).set_text(cx, ABOUT);
+            ui.label(cx, ids!(remus_about)).set_text(cx, &format!("{ABOUT}\n\n{}", self.while_away()));
+            set(cx, ids!(remus_reachable), if self.reachable { "REACHABLE IN THE BACKGROUND: ON" } else { "REACHABLE IN THE BACKGROUND: OFF" });
         }
 
         let thread = match &self.page {
@@ -798,6 +866,11 @@ mod tests {
         remus.state["call"] = Value::Null;
         remus.state["contacts"][1]["unread"] = json!(0);
         assert_eq!(remus.slate(), "REMUS\nConnecting to Ada");
+        // Nobody waits for what goes on in the background.
+        remus.state["session"]["again"] = json!(true);
+        assert_eq!(remus.slate(), "REMUS");
+        remus.state["session"]["connected"] = json!(true);
+        assert_eq!(remus.slate(), "REMUS\nConnected to Ada");
         remus.state["session"] = Value::Null;
         assert_eq!(remus.slate(), "REMUS");
         assert_eq!(Remus::default().slate(), "REMUS");
@@ -808,11 +881,11 @@ mod tests {
         let mut remus = remus();
         remus.page = Page::Thread("1".to_string());
         let item = |sent: bool, delivery: &str| json!({"sent": sent, "text": "Hello", "when": "9:05 AM", "delivery": delivery});
-        remus.history = Some(("1".to_string(), vec![item(false, ""), item(true, "queued"), item(true, "expired")]));
+        remus.history = Some(("1".to_string(), vec![item(false, ""), item(true, "queued"), item(true, "expired"), item(true, "sent")]));
         let rows = remus.rows();
         assert_eq!(rows.iter().map(|(row, _)| row.detail.as_str()).collect::<Vec<_>>(),
-            ["9:05 AM", "9:05 AM · Waiting", "9:05 AM · NOT DELIVERED · Tap to send it again"]);
-        assert_eq!(rows.iter().map(|(row, _)| row.style).collect::<Vec<_>>(), [Style::Received, Style::Sent, Style::Sent]);
+            ["9:05 AM", "9:05 AM · Waiting", "9:05 AM · NOT DELIVERED · Tap to send it again", "9:05 AM · Sent"]);
+        assert_eq!(rows.iter().map(|(row, _)| row.style).collect::<Vec<_>>(), [Style::Received, Style::Sent, Style::Sent, Style::Sent]);
         assert_eq!((&rows[1].1, &rows[2].1), (&Item::Nothing, &Item::Again("Hello".to_string())));
         // A very long message is several bubbles, and only the last one says when.
         let long = bubbles(&"word ".repeat(1000), Style::Sent, "9:05 AM", &Item::Nothing);
@@ -834,6 +907,20 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_says_when_the_contact_does_not_know_us() {
+        let mut remus = remus();
+        remus.state["contacts"][0]["unlisted"] = json!(true);
+        remus.page = Page::Thread("1".to_string());
+        assert!(remus.told().starts_with("Your contact has not saved your code"));
+        remus.page = Page::Thread("2".to_string());
+        assert_eq!(remus.told(), "");
+        for (condition, told) in [("ready", "sealed, at the relay"), ("none", "keeps nothing"), ("unreachable", "cannot be reached"), ("", "up to a day")] {
+            remus.state["mailbox"] = json!(condition);
+            assert!(remus.while_away().contains(told));
+        }
+    }
+
+    #[test]
     fn servers_are_tabulas_unless_others_were_entered() {
         let folder = std::env::temp_dir().join(format!("remus-servers-{}", std::process::id()));
         let mut remus = Remus::default();
@@ -842,6 +929,13 @@ mod tests {
         keep(&folder.join("remus"), "servers.json", r#"{"relay": "example.org:1", "turn": "192.0.2.1"}"#).unwrap();
         remus.load(&folder);
         assert_eq!((remus.relay.as_str(), remus.turn.as_str()), ("example.org:1", "192.0.2.1"));
+        // What earlier versions saved says nothing of the background. It is on, for those who have an identity.
+        assert_eq!((remus.reachable, remus.known), (true, false));
+        (remus.reachable, remus.known) = (false, true);
+        remus.save().unwrap();
+        let mut again = Remus::default();
+        again.load(&folder);
+        assert_eq!((again.reachable, again.known, again.relay.as_str()), (false, true, "example.org:1"));
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

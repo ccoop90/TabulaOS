@@ -1,0 +1,262 @@
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -796,7 +796,9 @@
+ static void
+ r2d_run(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
+-   if (FD_QUIRK(cmd->device->physical_device->info, QCTDD04536579)) {
++   if (FD_QUIRK(cmd->device->physical_device->info, QCTDD04536579) &&
++       /* kgsl refuses this register from here. */
++       strcmp(cmd->device->instance->knl->name, "kgsl") != 0) {
+       tu_cs_emit_wfi(cs);
+       cs->rmw(A6XX_RB_DBG_ECO_CNTL(), {
+          .src0 = ~BITFIELD_BIT(24),
+@@ -813,7 +815,9 @@
+    tu_cs_emit_pkt7(cs, CP_BLIT, 1);
+    tu_cs_emit(cs, CP_BLIT_0_OP(BLIT_OP_SCALE));
+ 
+-   if (FD_QUIRK(cmd->device->physical_device->info, QCTDD04536579)) {
++   if (FD_QUIRK(cmd->device->physical_device->info, QCTDD04536579) &&
++       /* kgsl refuses this register from here. */
++       strcmp(cmd->device->instance->knl->name, "kgsl") != 0) {
+       tu_cs_emit_wfi(cs);
+       cs->rmw(A6XX_RB_DBG_ECO_CNTL(), {
+          .src0 = ~BITFIELD_BIT(24),
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -2207,7 +2207,8 @@
+ {
+    const struct tu_physical_device *phys_dev = dev->physical_device;
+ 
+-   if (CHIP == A7XX) {
++   /* The kernel of kgsl sets the same value itself, and refuses it from here. */
++   if (CHIP == A7XX && strcmp(dev->instance->knl->name, "kgsl") != 0) {
+       /* On A7XX, RB_CCU_CNTL was broken into two registers, RB_CCU_CNTL which has
+        * static properties that can be set once, this requires a WFI to take effect.
+        * While the newly introduced register RB_CCU_CACHE_CNTL has properties that may
+@@ -2236,6 +2237,11 @@
+       if (!magic_reg.reg)
+          break;
+ 
++      /* Likewise all others of the render backend (RB). */
++      if (magic_reg.reg >= 0x8800 && magic_reg.reg <= 0x8eff &&
++          strcmp(dev->instance->knl->name, "kgsl") == 0)
++         continue;
++
+       uint32_t value = magic_reg.value;
+       switch(magic_reg.reg) {
+          case REG_A6XX_TPL1_DBG_ECO_CNTL:
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -349,6 +349,8 @@
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_host = device->instance->knl->bo_init_host &&
++                                  device->has_cached_coherent_memory,
+       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
+       .EXT_fragment_density_map = true,
+       .EXT_fragment_density_map_offset = true,
+@@ -1437,6 +1439,9 @@
+    /* VK_KHR_line_rasterization */
+    props->lineSubPixelPrecisionBits = 8;
+ 
++   /* VK_EXT_external_memory_host */
++   props->minImportedHostPointerAlignment = os_page_size;
++
+    /* VK_EXT_physical_device_drm */
+    props->drmHasPrimary = pdevice->has_master;
+    props->drmPrimaryMajor = pdevice->master_major;
+@@ -3790,6 +3795,10 @@
+          /* take ownership and close the fd */
+          close(fd_info->fd);
+       }
++   } else if (mem->vk.host_ptr) {
++      result = device->instance->knl->bo_init_host(
++         device, &mem->bo, align64(pAllocateInfo->allocationSize, os_page_size),
++         mem->vk.host_ptr);
+    } else if (mem->vk.ahardware_buffer) {
+ #if DETECT_OS_ANDROID
+       const native_handle_t *handle = AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
+@@ -4521,6 +4530,23 @@
+    return VK_SUCCESS;
+ }
+ 
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_GetMemoryHostPointerPropertiesEXT(
++   VkDevice _device,
++   VkExternalMemoryHandleTypeFlagBits handleType,
++   const void *pHostPointer,
++   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
++{
++   VK_FROM_HANDLE(tu_device, device, _device);
++
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   /* The cached coherent type, which comes second when there is one. */
++   pMemoryHostPointerProperties->memoryTypeBits = 1 << 1;
++   return VK_SUCCESS;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_GetPhysicalDeviceMultisamplePropertiesEXT(
+    VkPhysicalDevice                            physicalDevice,
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -61,6 +61,7 @@
+ 
+    bool implicit_sync : 1;
+    bool never_unmap : 1;
++   bool host_memory : 1; /* map belongs to the program */
+    bool cached_non_coherent : 1;
+    bool lazy : 1;
+ 
+@@ -143,6 +144,9 @@
+    VkResult (*bo_init_dmabuf)(struct tu_device *dev, struct tu_bo **out_bo,
+                               uint64_t size, uint64_t align,
+                               enum tu_bo_alloc_flags flags, int prime_fd);
++   /* Optional: memory of the program itself, both page aligned. */
++   VkResult (*bo_init_host)(struct tu_device *dev, struct tu_bo **out_bo,
++                            uint64_t size, void *host_ptr);
+    int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
+    VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
+    VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -456,6 +456,53 @@
+ }
+ 
+ static VkResult
++kgsl_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo,
++                  uint64_t size, void *host_ptr)
++{
++   struct kgsl_gpuobj_import_useraddr import_host = {
++      .virtaddr = (uintptr_t) host_ptr,
++   };
++   struct kgsl_gpuobj_import req = {
++      .priv = (uintptr_t) &import_host,
++      .priv_len = size,
++      .flags = KGSL_MEMFLAGS_IOCOHERENT |
++               (KGSL_CACHEMODE_WRITEBACK << KGSL_CACHEMODE_SHIFT),
++      .type = KGSL_USER_MEM_TYPE_ADDR,
++   };
++
++   if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUOBJ_IMPORT, &req))
++      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                       "Failed to import host memory (%s)", strerror(errno));
++
++   struct kgsl_gpuobj_info info_req = { .id = req.id };
++   if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUOBJ_INFO, &info_req)) {
++      struct kgsl_gpumem_free_id free_req = { .id = req.id };
++      safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUMEM_FREE_ID, &free_req);
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "Failed to get host memory info (%s)", strerror(errno));
++   }
++
++   struct tu_bo* bo = tu_device_lookup_bo(dev, req.id);
++   assert(bo && bo->gem_handle == 0);
++
++   *bo = (struct tu_bo) {
++      .gem_handle = req.id,
++      .size = info_req.size,
++      .iova = info_req.gpuaddr,
++      .map = host_ptr,
++      .name = tu_debug_bos_add(dev, info_req.size, "host"),
++      .refcnt = 1,
++      .shared_fd = -1,
++      .host_memory = true,
++   };
++
++   tu_dump_bo_init(dev, bo);
++   *out_bo = bo;
++
++   return VK_SUCCESS;
++}
++
++static VkResult
+ kgsl_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+ {
+    void *map = MAP_FAILED;
+@@ -495,7 +542,7 @@
+    tu_debug_bos_del(dev, bo);
+    tu_dump_bo_del(dev, bo);
+ 
+-   if (bo->map) {
++   if (bo->map && !bo->host_memory) {
+       TU_RMV(bo_unmap, dev, bo);
+       munmap(bo->map, bo->size);
+    }
+@@ -1871,6 +1918,7 @@
+       .submitqueue_close = kgsl_submitqueue_close,
+       .bo_init = kgsl_bo_init,
+       .bo_init_dmabuf = kgsl_bo_init_dmabuf,
++      .bo_init_host = kgsl_bo_init_host,
+       .bo_export_dmabuf = kgsl_bo_export_dmabuf,
+       .bo_map = kgsl_bo_map,
+       .bo_allow_dump = kgsl_bo_allow_dump,
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -362,7 +362,8 @@
+ 
+    wsi_conn->has_mit_shm = false;
+ #if defined(HAVE_X11_DRM) && defined(HAVE_SYS_SHM_H)
+-   if (wsi_conn->has_dri3 && wsi_conn->has_present && wants_shm) {
++   /* Shared memory needs no DRI3, which an X server without glamor does not have. */
++   if (wsi_conn->has_present && wants_shm) {
+       wsi_conn->has_mit_shm = x11_xcb_display_supports_xshm(conn, NULL);
+    }
+ #endif
+@@ -1261,6 +1262,7 @@
+ struct x11_swapchain {
+    struct wsi_swapchain                        base;
+ 
++   bool                                         has_dri3;
+    bool                                         has_dri3_modifiers;
+    bool                                         has_mit_shm;
+    bool                                         has_async_may_tear;
+@@ -1799,7 +1801,8 @@
+        !wsi_device->x11.ignore_suboptimal)
+       options |= XCB_PRESENT_OPTION_SUBOPTIMAL;
+ 
+-   xshmfence_reset(image->shm_fence);
++   if (image->shm_fence)
++      xshmfence_reset(image->shm_fence);
+ 
+    if (!chain->base.image_info.explicit_sync) {
+       ++chain->sent_image_count;
+@@ -2764,6 +2767,11 @@
+ #endif
+ 
+ out_fence:
++   /* Without DRI3 there is no fence. The server's idle event, which comes after
++    * its copy of the picture was made, then says enough. */
++   if (!chain->has_dri3)
++      return VK_SUCCESS;
++
+    fence_fd = xshmfence_alloc_shm();
+    if (fence_fd < 0)
+       goto fail_pixmap;
+@@ -2806,9 +2814,11 @@
+    xcb_void_cookie_t cookie;
+    if (!chain->base.wsi->sw || chain->has_mit_shm) {
+ #ifdef HAVE_X11_DRM
+-      cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
+-      xcb_discard_reply(chain->conn, cookie.sequence);
+-      xshmfence_unmap_shm(image->shm_fence);
++      if (image->shm_fence) {
++         cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
++         xcb_discard_reply(chain->conn, cookie.sequence);
++         xshmfence_unmap_shm(image->shm_fence);
++      }
+ #endif
+ 
+       cookie = xcb_free_pixmap(chain->conn, image->pixmap);
+@@ -3294,6 +3304,7 @@
+    chain->sent_image_count = 0;
+    chain->last_present_msc = 0;
+    chain->status = VK_SUCCESS;
++   chain->has_dri3 = wsi_conn->has_dri3;
+    chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
+    chain->has_mit_shm = wsi_conn->has_mit_shm;
+    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;

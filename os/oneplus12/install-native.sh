@@ -50,6 +50,8 @@ done
 for name in autostart native-session native-storage native-xserver native-hardware; do
     put 0755 "$SCRIPT_DIR/$name.sh" "$LIBRARY/$name.sh"
 done
+put 0755 "$SCRIPT_DIR/drives/usb-drive.sh" "$LIBRARY/usb-drive"
+put 0644 "$SCRIPT_DIR/drives/87-tabula-drives.rules" "$ROOT/etc/udev/rules.d/87-tabula-drives.rules"
 put 0644 "$SCRIPT_DIR/native-keyring-prompt.py" "$LIBRARY/native-keyring-prompt.py"
 put 0644 "$SCRIPT_DIR/org.gnome.keyring.SystemPrompter.service" \
     "$ROOT/usr/local/share/dbus-1/services/org.gnome.keyring.SystemPrompter.service"
@@ -60,7 +62,7 @@ elif [ ! -x "$ROOT/usr/local/sbin/qbootctl" ]; then
     echo "warning: no qbootctl; without it a persistent start ends in the bootloader;" \
         "set QBOOTCTL to the program" >&2
 fi
-# Sound, the modem and the cameras need files that are kept outside this repository.
+# These parts of the phone need files that are kept outside this repository.
 if [ -n "${TABULA_AUDIO:-}" ]; then
     sh "$SCRIPT_DIR/audio/install-audio.sh" "$ROOT" "$TABULA_AUDIO"
 elif [ ! -x "$ROOT/usr/local/lib/tabula-audio/bin/start-audio" ]; then
@@ -75,4 +77,10 @@ if [ -n "${TABULA_CAMERA:-}" ]; then
     sh "$SCRIPT_DIR/camera/install-camera.sh" "$ROOT" "$TABULA_CAMERA"
 elif [ ! -x "$ROOT/usr/local/lib/tabula-camera/bin/camera-service" ]; then
     echo "warning: no camera files; set TABULA_CAMERA to the camera bundle for the cameras" >&2
+fi
+if [ -n "${TABULA_DEVICES:-}" ]; then
+    sh "$SCRIPT_DIR/install-devices.sh" "$ROOT" "$TABULA_DEVICES"
+elif [ ! -d "$ROOT/usr/local/lib/tabula-graphics" ]; then
+    echo "warning: no device files; set TABULA_DEVICES to the device bundle for the graphics chip," \
+        "Bluetooth, sensors and NFC" >&2
 fi

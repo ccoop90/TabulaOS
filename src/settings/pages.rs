@@ -127,10 +127,26 @@ impl Settings {
             Page::AddAccount => Layout {
                 title: "Add an account".to_string(),
                 rows: vec![
+                    link("Google", "Email, calendar and contacts", Page::Google(String::new())),
                     link("Email", "Any provider with IMAP", Page::Email),
                     link("Nextcloud", "Calendar and contacts", Page::Nextcloud),
-                    (Row { side: "›".to_string(), ..row("Google or Microsoft", "You sign in on their own page") }, Some(Act::Online)),
+                    link("Calendar server", "Calendar and contacts with CalDAV", Page::Dav),
+                    link("Microsoft", "Cannot be added right now", Page::Microsoft),
                 ],
+                ..Layout::default()
+            },
+            Page::Google(again) => self.google_page(again),
+            Page::AccountPassword(id) => Layout {
+                title: "Sign in again".to_string(),
+                rows: vec![fact("Account", words(&self.account(id)["name"]))],
+                fields: vec![(Field::Secret, "Password")],
+                primary: Some(("SIGN IN".to_string(), Act::AccountPassword(id.clone()))),
+                about: "The password is kept in the phone's keyring.".to_string(),
+                ..Layout::default()
+            },
+            Page::Microsoft => Layout {
+                title: "Microsoft".to_string(),
+                about: "Microsoft takes no passwords from other apps any more, and has closed the service that told this phone whose account it signs in to. So email of Outlook, Hotmail and Microsoft 365 is read in the browser for now.".to_string(),
                 ..Layout::default()
             },
             Page::Email => {
@@ -149,8 +165,15 @@ impl Settings {
             Page::Nextcloud => Layout {
                 title: "Nextcloud".to_string(),
                 fields: vec![(Field::Server, "Server, such as cloud.example.org"), (Field::Plain, "Your name there"), (Field::Secret, "Password")],
-                primary: Some(("SIGN IN".to_string(), Act::AddNextcloud)),
+                primary: Some(("SIGN IN".to_string(), Act::AddServer("account-nextcloud"))),
                 about: "With sign-in in two steps, Nextcloud makes a password for apps in its own settings.".to_string(),
+                ..Layout::default()
+            },
+            Page::Dav => Layout {
+                title: "Calendar server".to_string(),
+                fields: vec![(Field::Server, "Server, such as caldav.example.org"), (Field::Plain, "Your name there"), (Field::Secret, "Password")],
+                primary: Some(("SIGN IN".to_string(), Act::AddServer("account-dav"))),
+                about: "For Fastmail, iCloud, mailbox.org, Radicale and others. Many of them want a password made for apps.".to_string(),
                 ..Layout::default()
             },
             Page::Clock => Layout {
@@ -203,6 +226,9 @@ impl Settings {
         let accounts = list(self.part("accounts")).len();
         let home = &self.part("storage")["home"];
         let space = |name: &str| size_text(home[name].as_u64().unwrap_or(0));
+        let nfc = self.part("nfc");
+        let tags = nfc["on"] == true;
+        let tags = switch("NFC", "Reads tags held to the back of the phone", tags, Act::Ask(json!({"do": "nfc", "value": !tags})));
         Layout {
             rows: vec![
                 link("Wi-Fi", wait("wifi", wifi_text), Page::Wifi),
@@ -219,7 +245,7 @@ impl Settings {
                 link("Storage", wait("storage", format!("{} of {} free", space("free"), space("all"))), Page::Storage),
                 link("About this phone", concat!("TabulaOS ", env!("CARGO_PKG_VERSION")), Page::About),
                 link("Restart or switch off", "", Page::Power),
-            ],
+            ].into_iter().chain((nfc["there"] == true).then_some(tags)).collect(),
             ..Layout::default()
         }
     }
@@ -404,11 +430,16 @@ impl Settings {
         }
         let display = self.part("display");
         let level = display["level"].as_f64().filter(|_| display["there"] == true);
+        let mut rows = vec![self.percentage_row()];
+        if let Some(automatic) = display["automatic"].as_bool() {
+            let act = Act::Ask(json!({"do": "automatic-brightness", "value": !automatic}));
+            rows.insert(0, switch("Automatic brightness", "Follows the light. The slider makes it brighter or darker", automatic, act));
+        }
         Layout {
             title,
             sliders: level.map(|level| ("brightness", "Brightness", level)).into_iter().collect(),
             about: if level.is_none() { "The brightness of this display cannot be changed.".to_string() } else { String::new() },
-            rows: vec![self.percentage_row()],
+            rows,
             ..Layout::default()
         }
     }
@@ -459,6 +490,23 @@ impl Settings {
         }
     }
 
+    fn google_page(&self, again: &str) -> Layout {
+        let mut layout = Layout { title: "Google".to_string(), ..Layout::default() };
+        if let Some(who) = self.account(again)["name"].as_str() {
+            layout.rows.push(fact("Account", who));
+        }
+        let begin = Act::Ask(json!({"do": "account-page", "provider": "google", "id": again}));
+        if self.signing.is_some() {
+            layout.about = "Sign in on Google's page. This page goes on by itself afterwards.".to_string();
+            layout.primary = Some(("OPEN THE PAGE AGAIN".to_string(), begin));
+            layout.second = Some(("GIVE UP".to_string(), Act::GiveUp));
+        } else {
+            layout.about = "Google's own page opens in the browser, and Tabula does not see your password. Google names GNOME as the one that asks: that is the part of this phone that keeps your accounts.".to_string();
+            layout.primary = Some(("SIGN IN AT GOOGLE".to_string(), begin));
+        }
+        layout
+    }
+
     fn account_page(&self, id: &str) -> Layout {
         let account = self.account(id);
         if account.is_null() {
@@ -470,10 +518,15 @@ impl Settings {
             rows.push(switch(one["label"].as_str().unwrap_or_default(), "", on, Act::Ask(json!({"do": "account-use", "id": id, "name": one["name"], "value": !on}))));
         }
         let attention = account["attention"] == true;
+        let again = match account["again"].as_str() {
+            Some("page") => Some(Page::Google(id.to_string())),
+            Some("password") => Some(Page::AccountPassword(id.to_string())),
+            _ => None,
+        };
         Layout {
             title: words(&account["name"]),
             rows,
-            primary: attention.then(|| ("SIGN IN AGAIN".to_string(), Act::Online)),
+            primary: again.filter(|_| attention).map(|page| ("SIGN IN AGAIN".to_string(), Act::Go(page))),
             second: Some((self.twice("REMOVE THIS ACCOUNT"), Act::Sure(json!({"do": "account-remove", "id": id})))),
             about: if attention { "The provider has refused the last sign-in, or could not be reached.".to_string() } else { String::new() },
             ..Layout::default()

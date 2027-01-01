@@ -2356,7 +2356,7 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 | FOLIO, also a slate on Home | `notes` | Tabula Folio (built into the shell): notes, checklists, drafts and text files |
 | ABACUS | `calculator` | Tabula Abacus (built into the shell); SymPy (`python3-sympy`) does its algebra |
 | BEACON | `browser` | Tabula Beacon (built into the shell); WebKitGTK (`gir1.2-webkit2-4.1`) draws its pages |
-| SETTINGS, also a slate on Home | `settings` | Tabula's settings (built into the shell); Google's and Microsoft's sign-in need `gnome-control-center` |
+| SETTINGS, also a slate on Home | `settings` | Tabula's settings (built into the shell); GNOME Online Accounts keeps the accounts |
 | CHRONOS, also the calendar zone on Home | `chronos` | Tabula Chronos (built into the shell): calendar, world clocks, alarms and timers |
 | CUMULO, also the weather on Home | `weather` | Tabula Cumulo (built into the shell) |
 | REMUS, also a slate on Home | `remus` | Tabula Remus (built into the shell), with `tabula-remus-transport` from `crates/remus-native` |
@@ -3992,12 +3992,11 @@ also plays music, because only one program at a time can use the audio library (
 
 Not there yet, or not tried:
 
-- The proximity sensor. The screen stays on at the ear, so a cheek can press a button.
 - Headphones and Bluetooth in a call, and callers who hide their number.
 
 ### Drawing with the processor
 
-No driver for the graphics chip runs on Tabula, so Mesa paints with the processor (llvmpipe). A
+Until 2027-01-01 no driver for the graphics chip ran on Tabula, and without it Mesa still paints with the processor (llvmpipe). A
 whole screen has 4.6 million pixels, and until 2026-12-31 all of them were painted and copied for
 every change, even when only a button lit up. That made the buttons of every app slow to respond.
 Slow processor speeds were not the cause: all cores run at full speed all the time.
@@ -4029,6 +4028,53 @@ change 1 to 3 ms after the finger comes down, and the page has its new look 6 to
 finger lifts. Before, the pictures of the preview kept it waiting.
 
 A video that is played in Vision still goes through the shell's painting.
+
+### The graphics chip, Bluetooth, sensors, NFC and USB drives (2027-01-01)
+
+`os/oneplus12/install-devices.sh ROOT BUNDLE` installs the first four; `install-native.sh` calls it if
+`TABULA_DEVICES` names the bundle. The bundle holds what may not be passed on: modules of the phone's exact
+kernel, signed with its key, firmware, and the settings of the sensors. The script's first lines list them.
+
+**Graphics chip.** `msm_kgsl.ko` is Android's driver for the Adreno 750. Mesa's Turnip (Vulkan) speaks to it, and
+Zink makes OpenGL of that. `graphics/build-mesa.sh` builds Mesa 26.3.3 with `mesa-kgsl.patch`:
+
+- Xorg here has no DRI3, so every picture went through the server's socket, about 50 a second. Turnip now takes
+  memory of the program (`VK_EXT_external_memory_host`), and pictures reach the server as shared memory.
+- The registers of the render backend (0x8800 to 0x8eff) that Turnip sets once are left alone. Writing to them gave
+  "AHB bus error" in the kernel's log, one register after the other.
+- Build for a Cortex-A78. The cores know SVE2, but this kernel does not allow it: "Illegal instruction".
+
+Only the shell draws with the chip (`src/graphics.rs`); what it starts, such as the pages of Beacon, uses the
+processor as before. `start-graphics.sh` leaves a note before it loads the driver and takes it away once Home has
+run for 20 seconds. If it finds one, the last start crashed, and this one draws with the processor.
+For the same movement the shell needed 180 ms of the processor's time instead of 5,940, and showed 35 to 39
+pictures for 41 steps of a finger instead of 21.
+
+**Bluetooth** is part of the Wi-Fi chip. `bluetooth-chip.py` powers it over `/dev/btpower`, gives it its firmware
+from the partition `bluetooth_a` or `_b`, and passes packets between its serial port and Linux, because the
+chip sleeps and wakes by bytes of its own. Its address is made from the Wi-Fi's. Settings remembers the switch in
+`bluetooth-on`. Music needs PulseAudio's `pulseaudio-module-bluetooth`. Calls are not carried to a headset.
+Never use btpower's ioctl `0xbfc1`: it stops the kernel on purpose.
+
+**Sensors** belong to the audio processor (ADSP). `start-sensors.sh` copies the factory's measurements once from the
+partition `persist`, which is only ever mounted with `ro,noload`, and starts Qualcomm's `adsprpcd sensorspd`, which
+reads files for the ADSP. This must happen right after the ADSP's start: eleven minutes later it found no sensor. So the
+script loads `frpc-adsprpc.ko` itself, which the sound would only load later, and `start-audio.sh` no longer takes the
+sensors' `adsprpcd` for its own.
+`sensor-service.py` asks for values over QRTR while somebody needs them: Courier in a call, Compass, and the
+automatic brightness, which uses the light sensor at the back, as the one under the screen also sees the screen.
+
+**NFC.** `nfc-service.py` speaks NCI to the NXP chip over `/dev/nq-nci` and reads tags of type 2 and 4. It writes
+nothing to the chip's settings, and leaves its secure element alone.
+
+**USB drives.** The ADSP decides about the USB socket; `otg_switch` lets it feed a device.
+`drives/87-tabula-drives.rules` calls `usb-drive.sh`, which only accepts what hangs on USB: the phone's own storage
+is `/dev/sd*` as well. NTFS needs `ntfs-3g`. Citadel's button runs its `eject` through `pkexec`.
+
+On the phone, after a normal start: the chip drew Home; light, heading and the automatic brightness worked; Bluetooth and NFC
+could be switched on and off; and images of FAT, exFAT, NTFS and ext4 drives were opened and written by the same script.
+Citadel's pages of a PDF came after 0.1 seconds and those of a small Word file after 0.9. Not tried: a real drive, a tag,
+a paired device, and a call held to the ear.
 
 ### Text with thousands of different characters
 
@@ -4498,6 +4544,8 @@ account-entry field, not every email composer, provider login, or other app.
 
 #### Email account setup repair (2026-11-12)
 
+Superseded on 2027-01-01: Settings signs in by itself, and `gnome-control-center`, its D-Bus override and the patch are gone.
+
 Account creation had three separate failures:
 
 - The original `mobile` login had no passwd display name. Geary 44.1 turns
@@ -4519,7 +4567,7 @@ Account creation had three separate failures:
   Online Accounts chooser did not exit. This is not a keyboard crash.
 
 The Ubuntu-only repair is
-[`keep-online-account-dialog-open.patch`](../os/virtual-phone/keep-online-account-dialog-open.patch).
+`keep-online-account-dialog-open.patch`.
 It removes that one quit call, restoring upstream GNOME 46 application
 lifetime without changing provider selection or disabling browser sandboxing.
 It is a source-package repair, not a binary patch or runtime preload.

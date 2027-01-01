@@ -1016,6 +1016,10 @@ class Service:
         action = request["do"]
         if action == "describe":
             self.videos.put(request)
+        elif action == "zone":
+            # Photos are named by the time.
+            os.environ["TZ"] = request["zone"]
+            time.tzset()
         elif action == "prepare_camera":
             prepare_phone_camera()
         elif action == "open_camera":

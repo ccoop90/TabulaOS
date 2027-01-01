@@ -51,6 +51,7 @@ TILES = os.environ.get("TABULA_COMPASS_TILES", "https://tiles.openfreemap.org/pl
 PLACES = os.environ.get("TABULA_COMPASS_PLACES", "https://photon.komoot.io")
 TAGS = os.environ.get("TABULA_COMPASS_TAGS", "https://overpass-api.de/api/interpreter")
 WAYS = os.environ.get("TABULA_COMPASS_WAYS", "https://valhalla1.openstreetmap.de")
+SENSORS = "/run/tabula-sensors/link"  # os/oneplus12/sensors
 AGENT = {"User-Agent": "TabulaCompass/1.0"}
 # Only Transitous wants to know whom to write to.
 CONTACT = {"User-Agent": "TabulaCompass/1.0 (+https://github.com/ccoop90/TabulaOS)"}
@@ -1164,6 +1165,48 @@ class Receiver:
         os.close(self.handle)
 
 
+class Facing:
+    """Tells which way the phone points, while the position is wanted: from the sensor service of the phone."""
+
+    def __init__(self, emit, wanted, place=SENSORS):
+        self.emit, self.wanted, self.place = emit, wanted, place
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            self.wanted.wait()
+            try:
+                with socket.socket(socket.AF_UNIX) as link:
+                    link.settimeout(0.5)
+                    link.connect(self.place)
+                    link.sendall(b"heading\n")
+                    self.follow(link)
+            except OSError:  # Other phones have no such service, and this one starts it after Home.
+                pass
+            if self.wanted.is_set():
+                time.sleep(10)
+            else:
+                time.sleep(0.2)
+
+    def follow(self, link):
+        unread, told, at = b"", None, 0.0
+        while self.wanted.is_set():
+            try:
+                news = link.recv(4096)
+            except TimeoutError:
+                continue
+            if not news:
+                return
+            *lines, unread = (unread + news).split(b"\n")
+            words = lines[-1].split() if lines else []
+            if len(words) != 2 or words[0] != b"heading":
+                continue
+            heading, now = float(words[1]), time.monotonic()
+            if now - at >= 0.1 and (told is None or abs((heading - told + 180) % 360 - 180) >= 3):
+                told, at = heading, now
+                self.emit({"event": "facing", "heading": heading})
+
+
 class Position:
     """Asks for the position once a second while it is wanted."""
 
@@ -1269,6 +1312,7 @@ class Service:
         self.writing = threading.Lock()
         self.maps = Maps(folder, shell, self.emit)
         self.position = Position(self.emit)
+        Facing(self.emit, self.position.wanted)
         self.voice = Voice(self.emit)
         # The library can be slow, and nobody should wait for it to hear the next turn.
         self.errands = queue.Queue()

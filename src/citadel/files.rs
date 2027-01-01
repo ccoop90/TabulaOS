@@ -127,41 +127,52 @@ fn by_name(one: &str, other: &str) -> Ordering {
     }
 }
 
-fn ending(path: &Path) -> String {
+pub fn ending(path: &Path) -> String {
     path.extension().unwrap_or_default().to_string_lossy().to_lowercase()
 }
 
-/// Which app opens it, in the words of `native-app-open.py`.
+/// Which part of Tabula opens it, in the words of `native-app-open.py`.
 pub fn kind_of(path: &Path) -> Option<&'static str> {
     Some(match ending(path).as_str() {
         "pdf" => "pdf",
         "md" | "markdown" | "txt" => "folio",
-        "csv" => "text",
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "3gp" => "vision",
-        "mp3" | "ogg" | "oga" | "opus" => "media",
+        "csv" | "tsv" | "json" | "log" | "xml" | "html" | "htm" | "css" | "js" | "py" | "sh" | "toml" | "yaml" | "yml" | "ini"
+        | "conf" | "cfg" | "c" | "h" | "cpp" | "rs" | "java" | "go" | "sql" | "tex" | "srt" | "vcf" => "text",
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => "vision",
+        ending if is_video(ending) => "vision",
+        "mp3" | "ogg" | "oga" | "opus" | "flac" | "wav" | "m4a" | "aac" | "wma" | "amr" | "aif" | "aiff" => "media",
         "ics" => "calendar",
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "tbz2" | "txz" => "archive",
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "tbz2" | "txz" | "7z" | "rar" | "zst" | "tzst" | "lz" | "lzma" | "cab" | "iso"
+        | "lha" | "lzh" | "cpio" | "deb" | "rpm" | "xar" => "archive",
         "doc" | "docx" | "odt" | "rtf" | "xls" | "xlsx" | "ods" | "ppt" | "pptx" | "odp" => "office",
         _ => return None,
     })
 }
 
+fn is_video(ending: &str) -> bool {
+    matches!(ending, "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "3gp")
+}
+
 /// What kind of file it is, for people.
 pub fn about(path: &Path) -> String {
+    let ending = ending(path);
     let name = match kind_of(path) {
         Some("pdf") => "PDF document",
         Some("folio") => "Note or text",
-        Some("text") => "Table as text",
-        Some("vision") if matches!(ending(path).as_str(), "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "3gp") => "Video",
+        Some("text") if matches!(ending.as_str(), "csv" | "tsv") => "Table as text",
+        Some("text") => return format!("{} text", ending.to_uppercase()),
+        Some("vision") if is_video(&ending) => "Video",
         Some("vision") => "Picture",
         Some("media") => "Sound",
         Some("calendar") => "Calendar file",
         Some("archive") => "Archive",
-        Some("office") => "Office document",
-        _ => match ending(path) {
-            ending if ending.is_empty() => return "File".to_string(),
-            ending => return format!("{} file", ending.to_uppercase()),
+        Some("office") => match ending.as_str() {
+            "xls" | "xlsx" | "ods" => "Spreadsheet",
+            "ppt" | "pptx" | "odp" => "Presentation",
+            _ => "Document",
         },
+        _ if ending.is_empty() => "File",
+        _ => return format!("{} file", ending.to_uppercase()),
     };
     name.to_string()
 }
@@ -196,15 +207,16 @@ pub fn space(path: &Path) -> Option<(u64, u64)> {
     Some((answer.f_bavail as u64 * block, answer.f_blocks as u64 * block))
 }
 
+pub fn is_drive(place: &Path) -> bool {
+    ["/media/", "/run/media/", "/mnt/"].iter().any(|start| place.to_string_lossy().starts_with(start))
+}
+
 /// Where sticks and cards are, in the way that `/proc/self/mounts` tells it.
 pub fn drives(mounts: &str) -> Vec<PathBuf> {
     let places = mounts.lines().filter_map(|line| line.split(' ').nth(1)).map(|place| {
         place.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
     });
-    let mut drives: Vec<_> = places
-        .filter(|place| ["/media/", "/run/media/", "/mnt/"].iter().any(|start| place.starts_with(start)))
-        .map(PathBuf::from)
-        .collect();
+    let mut drives: Vec<_> = places.map(PathBuf::from).filter(|place| is_drive(place)).collect();
     drives.sort();
     drives.dedup();
     drives

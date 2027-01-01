@@ -4,7 +4,10 @@
 `test-settings-service.py stand-ins` runs the stand-ins for a simulated phone, on the bus that
 DBUS_SYSTEM_BUS_ADDRESS names.
 """
+import base64
 import contextlib
+import hashlib
+import http.server
 import importlib.util
 import io
 import json
@@ -16,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -384,7 +388,7 @@ class AccountTest(unittest.TestCase):
     def setUp(self):
         self.added = []
         self.accounts = settings.Accounts(None)
-        self.accounts.read = lambda: [{"name": "old@example.org"}]
+        self.accounts.read = lambda: [{"id": "old", "path": "/old", "type": "imap_smtp", "name": "old@example.org"}]
         self.accounts.bus = mock.Mock(call=lambda *arguments, **_: self.added.append(arguments[-1].unpack()))
 
     def test_servers_are_read_only_if_they_use_encryption(self):
@@ -438,14 +442,278 @@ class AccountTest(unittest.TestCase):
         for address in ("anna", "anna@example", "a b@example.org", "<a@example.org>"):
             with self.assertRaisesRegex(settings.Problem, "not an email address"):
                 self.accounts.add_email(address, "x")
-        with self.assertRaisesRegex(settings.Problem, "page of their own"):
+        with self.assertRaisesRegex(settings.Problem, "its own page"):
             self.accounts.add_email("anna@gmail.com", "x")
+        with self.assertRaisesRegex(settings.Problem, "Microsoft does not"):
+            self.accounts.add_email("anna@outlook.com", "x")
         for server in ("http://cloud.example.org", "https://a:b@cloud.example.org", ""):
-            with self.assertRaises(settings.Problem):
-                self.accounts.add_nextcloud(server, "anna", "x")
+            for add in (self.accounts.add_nextcloud, self.accounts.add_dav):
+                with self.assertRaises(settings.Problem):
+                    add(server, "anna", "x")
+        with self.assertRaisesRegex(settings.Problem, "your name"):
+            self.accounts.add_dav("dav.example.org", "an:na", "x")
         with self.assertRaisesRegex(settings.Problem, "already"):
             self.accounts.add("imap_smtp", "old@example.org", "old@example.org", {}, {})
         self.assertEqual(self.added, [])
+
+
+class Site(http.server.ThreadingHTTPServer):
+    """A provider on this computer. `answers` has a function for each method and path, which gets the
+    request and returns a number, what it says, and headers."""
+
+    def __init__(self, answers):
+        site = self
+        self.asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def answer(self):
+                path = self.path.partition("?")[0]
+                self.body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+                site.asked.append(f"{self.command} {path}")
+                code, text, headers = answers.get(f"{self.command} {path}", lambda _: (404, "", {}))(self)
+                self.send_response(code)
+                for name, value in {"Content-Length": str(len(text)), **headers}.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(text.encode())
+            do_GET = do_POST = do_OPTIONS = answer
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.address = f"http://127.0.0.1:{self.server_port}"
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.shutdown()
+        self.server_close()
+
+
+class SignInPageTest(unittest.TestCase):
+    """Signing in on a page of the provider, with a stand-in for it."""
+
+    CODE, TOKEN, LASTING = "4/one-time-code", "access-token-1", "refresh-token-1"
+
+    def setUp(self):
+        self.granted = "https://mail.google.com/ https://www.googleapis.com/auth/calendar openid"
+        self.email = "anna@example.org"
+        self.challenge = None
+        self.site = Site({"POST /token": self.token, "GET /me": self.me})
+        self.addCleanup(self.site.close)
+        facts = {"authorization_uri": "https://login.example.org/auth", "token_uri": self.site.address + "/token",
+                 "redirect_uri": "org.example.app:/back", "client_id": "client", "client_secret": "known to all",
+                 "scope": "https://mail.google.com/ https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/drive"}
+        self.library = []
+        self.enterContext(mock.patch.object(settings, "ask_library", lambda **request: self.library.append(request) or facts))
+        self.enterContext(mock.patch.dict(settings.SIGN_IN_PAGES["google"], {"who": self.site.address + "/me"}))
+        self.calls = []
+        self.accounts = settings.Accounts(mock.Mock(call=lambda *arguments, **_: self.calls.append(arguments)))
+        self.accounts.read = lambda: [{"id": "a", "path": "/a", "type": "google", "name": "bea@example.org"}]
+
+    def token(self, request):
+        form = {name: values[0] for name, values in urllib.parse.parse_qs(request.body).items()}
+        proof = base64.urlsafe_b64encode(hashlib.sha256(form["code_verifier"].encode()).digest()).decode().rstrip("=")
+        if (form["code"], proof, form["redirect_uri"], form["client_id"]) != (self.CODE, self.challenge, "org.example.app:/back", "client"):
+            return 400, '{"error": "invalid_grant"}', {}
+        return 200, json.dumps({"access_token": self.TOKEN, "refresh_token": self.LASTING, "expires_in": 3599, "scope": self.granted}), {}
+
+    def me(self, request):
+        return (200, json.dumps({"email": self.email}), {}) if request.headers["Authorization"] == f"Bearer {self.TOKEN}" else (401, "", {})
+
+    def begin(self, *account):
+        visit = self.accounts.begin("google", *account)
+        self.fields = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(visit["uri"]).query))
+        self.challenge = self.fields["code_challenge"]
+        return visit
+
+    def back(self, visit, **more):
+        return f"{visit['back']}?{urllib.parse.urlencode({'state': visit['state'], 'code': self.CODE, **more})}"
+
+    def test_a_new_account_gets_what_was_allowed(self):
+        visit = self.begin()
+        self.assertEqual((self.fields["state"], self.fields["code_challenge_method"]), (visit["state"], "S256"))
+        self.assertNotIn("drive", self.fields["scope"])
+        self.assertNotIn("login_hint", self.fields)
+        self.accounts.finish(self.back(visit))
+        provider, identity, shown, kept, details = self.calls[0][-1].unpack()
+        self.assertEqual((provider, identity, shown), ("google", self.email, self.email))
+        self.assertEqual((kept["authorization_code"], kept["access_token"], kept["refresh_token"]), (self.CODE, self.TOKEN, self.LASTING))
+        self.assertAlmostEqual(kept["access_token_expires_at"] / 1e6, time.time() + 3599, delta=30)
+        self.assertEqual(details, {"MailEnabled": "true", "CalendarEnabled": "true", "ContactsEnabled": "false", "FilesEnabled": "false"})
+
+    def test_an_account_is_signed_in_to_again(self):
+        self.email = "Bea@example.org"
+        visit = self.begin("a")
+        self.assertEqual(self.fields["login_hint"], "bea@example.org")
+        self.accounts.finish(self.back(visit))
+        kept = self.library[-1]
+        self.assertEqual((kept["provider"], kept["id"]), ("google", "a"))
+        self.assertEqual(GLib.Variant.parse(None, kept["secrets"], None, None).unpack()["refresh_token"], self.LASTING)
+        self.assertEqual(self.calls[0][1:4], ("/a", settings.GOA + ".Account", "EnsureCredentials"))
+        self.email = "anna@example.org"
+        with self.assertRaisesRegex(settings.Problem, "has to be signed in again"):
+            self.accounts.finish(self.back(self.begin("a")))
+
+    def test_only_the_answer_to_this_sign_in_counts(self):
+        for wrong, problem in (({"state": "other"}, "does not belong"), ({"code": "other"}, r"did not accept the sign-in \(400\)")):
+            with self.assertRaisesRegex(settings.Problem, problem) as caught:
+                self.accounts.finish(self.back(self.begin(), **wrong))
+            self.assertNotIn(self.CODE, str(caught.exception))
+        visit = self.begin()
+        with self.assertRaisesRegex(settings.Problem, "given up"):
+            self.accounts.finish(f"{visit['back']}?state={visit['state']}&error=access_denied")
+        # Each sign-in counts once, and not for ever.
+        with self.assertRaisesRegex(settings.Problem, "too long"):
+            self.accounts.finish(self.back(visit))
+        visit = self.begin()
+        self.accounts.signing["since"] -= settings.SIGN_IN_MINUTES * 60 + 1
+        with self.assertRaisesRegex(settings.Problem, "too long"):
+            self.accounts.finish(self.back(visit))
+        self.granted = "openid"
+        with self.assertRaisesRegex(settings.Problem, "share nothing"):
+            self.accounts.finish(self.back(self.begin()))
+        self.assertEqual(self.calls, [])
+
+    def test_an_account_is_not_set_up_twice(self):
+        self.email = "bea@example.org"
+        with self.assertRaisesRegex(settings.Problem, "already"):
+            self.accounts.finish(self.back(self.begin()))
+
+    def test_the_shell_gets_the_page_and_nobody_the_code(self):
+        errors = io.StringIO()
+        with mock.patch.object(settings, "Bus", side_effect=GLib.Error("none")), contextlib.redirect_stderr(errors):
+            whole = settings.Settings(io.StringIO())
+            self.addCleanup(whole.pool.shutdown)
+            whole.accounts = self.accounts
+            whole.carry_out({"do": "account-page", "provider": "google", "id": ""})
+            visit, done = (json.loads(line) for line in whole.out.getvalue().splitlines())
+            self.assertEqual((visit["event"], visit["back"], done["event"]), ("visit", "org.example.app:/back", "done"))
+            self.challenge = "something else"
+            whole.carry_out({"do": "account-back", "uri": self.back(visit)})
+        self.assertEqual(json.loads(whole.out.getvalue().splitlines()[-1])["event"], "failed")
+        self.assertNotIn("one-time", whole.out.getvalue() + errors.getvalue())
+
+
+class CalendarServerTest(unittest.TestCase):
+    def setUp(self):
+        self.calendars = {"DAV": "1, 2, calendar-access"}
+        self.answers = {"OPTIONS /": lambda _: (405, "", {}),
+                        "OPTIONS /.well-known/caldav": lambda _: (301, "", {"Location": "/dav/calendars/"}),
+                        "OPTIONS /dav/calendars/": self.guarded, "OPTIONS /.well-known/carddav": lambda _: (404, "", {})}
+        self.site = Site(self.answers)
+        self.addCleanup(self.site.close)
+        self.added = []
+        self.accounts = settings.Accounts(None)
+        self.accounts.add = lambda *account: self.added.append(account)
+        # The stand-in has no certificate.
+        self.enterContext(mock.patch.object(settings, "https_server", lambda text: (text, urllib.parse.urlsplit(text))))
+
+    def guarded(self, request):
+        right = base64.b64encode(f"anna:{PASSWORD}".encode()).decode()
+        return (200, "", self.calendars) if request.headers["Authorization"] == f"Basic {right}" else (401, "", {})
+
+    def test_calendars_are_found_where_servers_say_that_they_are(self):
+        self.accounts.add_dav(self.site.address, "anna", PASSWORD)
+        (provider, identity, shown, kept, details), = self.added
+        self.assertEqual((provider, identity, shown), ("webdav", "anna", "anna@" + self.site.address.removeprefix("http://")))
+        self.assertEqual(kept, {"password": PASSWORD})
+        self.assertEqual((details["CalDavUri"], details["CalendarEnabled"]), (self.site.address + "/dav/calendars/", "true"))
+        self.assertEqual((details["CardDavUri"], details["ContactsEnabled"]), ("", "false"))
+
+    def test_what_goes_wrong_is_told(self):
+        with self.assertRaisesRegex(settings.Problem, "refuses the name"):
+            self.accounts.add_dav(self.site.address, "anna", "wrong")
+        self.calendars = {}
+        with self.assertRaisesRegex(settings.Problem, "No calendars"):
+            self.accounts.add_dav(self.site.address, "anna", PASSWORD)
+        self.answers["OPTIONS /.well-known/caldav"] = lambda _: (302, "", {"Location": "http://elsewhere.example/"})
+        with self.assertRaisesRegex(settings.Problem, "sends on to elsewhere.example"):
+            self.accounts.add_dav(self.site.address, "anna", PASSWORD)
+        with self.assertRaisesRegex(settings.Problem, "cannot be reached"):
+            self.accounts.add_dav("http://127.0.0.1:9", "anna", PASSWORD)
+        self.assertEqual(self.added, [])
+
+
+GOA_DAEMON = Path("/usr/libexec/goa-daemon")
+
+
+@unittest.skipUnless(GOA_DAEMON.is_file() and shutil.which("gnome-keyring-daemon") and shutil.which("bwrap"),
+                     "needs GNOME Online Accounts, its keyring and bubblewrap")
+class OnlineAccountsTest(unittest.TestCase):
+    """The real GNOME Online Accounts with a keyring and a home of its own, and without a network."""
+
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+        for name in ("run", "home"):
+            (folder / name).mkdir(mode=0o700)
+        address = f"unix:path={folder}/bus"
+        environment = {"PATH": os.environ["PATH"], "HOME": str(folder / "home"), "XDG_RUNTIME_DIR": str(folder / "run"),
+                       "DBUS_SESSION_BUS_ADDRESS": address, "GSETTINGS_BACKEND": "memory", "LANG": "C.UTF-8"}
+        self.enterContext(mock.patch.dict(os.environ, environment, clear=True))
+
+        def start(*command, **options):
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.terminate)
+            return process
+        start("dbus-daemon", "--session", f"--address={address}", "--nofork", "--nopidfile",
+              env={**environment, "XDG_DATA_DIRS": "/nowhere", "XDG_DATA_HOME": "/nowhere"})
+        self.until(lambda: (folder / "bus").exists())
+        ring = start("gnome-keyring-daemon", "--foreground", "--unlock", "--components=secrets", stdin=subprocess.PIPE)
+        ring.stdin.write(b"test")
+        ring.stdin.close()
+        self.bus = object.__new__(settings.Bus)
+        self.bus.bus = Gio.DBusConnection.new_for_address_sync(
+            address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+        self.bus.bus.set_exit_on_close(False)
+        self.until(lambda: self.owned("org.freedesktop.secrets"))
+        start("bwrap", "--dev-bind", "/", "/", "--unshare-net", "--die-with-parent", str(GOA_DAEMON))
+        self.until(lambda: self.owned(settings.GOA))
+        self.accounts = settings.Accounts(self.bus)
+
+    def until(self, ready):
+        end = time.monotonic() + 20
+        while not ready():
+            self.assertLess(time.monotonic(), end, "too slow")
+            time.sleep(0.05)
+
+    def owned(self, name):
+        return self.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", (name,)))[0]
+
+    def secret(self, account, interface, method, arguments=None):
+        return self.bus.call(settings.GOA, account["path"], f"{settings.GOA}.{interface}", method, arguments)[0]
+
+    def test_accounts_and_their_secrets_are_kept(self):
+        kept = {"authorization_code": "code", "access_token": "first", "refresh_token": "lasting",
+                "access_token_expires_at": int((time.time() + 3600) * 1e6)}
+        self.accounts.add("google", "anna@example.org", "anna@example.org", kept,
+                          {"MailEnabled": "true", "CalendarEnabled": "true", "ContactsEnabled": "false", "FilesEnabled": "false"})
+        self.accounts.add("webdav", "anna", "anna@dav.example.org", {"password": PASSWORD}, {
+            "Uri": "", "FilesEnabled": "false", "AcceptSslErrors": "false", "CalDavUri": "https://dav.example.org/c/", "CalendarEnabled": "true",
+            "CardDavUri": "", "ContactsEnabled": "false"})
+        google, dav = sorted(self.accounts.read(), key=lambda one: one["type"])
+        self.assertEqual((google["name"], google["provider"], google["again"]), ("anna@example.org", "Google", "page"))
+        self.assertEqual({one["name"]: one["on"] for one in google["uses"]}, {"Mail": True, "Calendar": True, "Contacts": False})
+        self.assertEqual((dav["name"], dav["again"]), ("anna@dav.example.org", "password"))
+        self.assertEqual(self.secret(google, "OAuth2Based", "GetAccessToken"), "first")
+        password = lambda: self.secret(dav, "PasswordBased", "GetPassword", GLib.Variant("(s)", ("password",)))
+        self.assertEqual(password(), PASSWORD)
+        objects = self.bus.call(settings.GOA, "/org/gnome/OnlineAccounts", settings.MANAGED, "GetManagedObjects")[0]
+        self.assertEqual(objects[dav["path"]][settings.GOA + ".Calendar"]["Uri"], "https://anna@dav.example.org/c/")
+        self.assertEqual(objects[google["path"]][settings.GOA + ".Mail"]["ImapHost"], "imap.gmail.com")
+
+        # Without a network, the trial afterwards fails. What is kept by then is the new sign-in.
+        with self.assertRaises(GLib.Error):
+            self.accounts.renew(google, {**kept, "access_token": "second"})
+        self.assertEqual(self.secret(google, "OAuth2Based", "GetAccessToken"), "second")
+        with self.assertRaises(GLib.Error):
+            self.accounts.type_password(dav["id"], "ä 'new\" one")
+        self.assertEqual(password(), "ä 'new\" one")
+
+        self.accounts.use(google["id"], "Contacts", True)
+        self.until(lambda: all(one["on"] for one in self.accounts.account(google["id"])["uses"]))
+        self.accounts.remove(google["id"])
+        self.until(lambda: len(self.accounts.read()) == 1)
 
 
 class SmallPartsTest(unittest.TestCase):
@@ -462,6 +730,14 @@ class SmallPartsTest(unittest.TestCase):
         battery = settings.read_battery(self.folder)
         self.assertEqual((battery["level"], battery["warm"], battery["capacity"], battery["cycles"], battery["watts"]), (81, 31.4, 90, 12, 4.5))
         self.assertEqual(settings.read_battery(self.folder / "usb"), {"there": False})
+
+    def test_bluetooth_is_remembered_for_the_next_start(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(settings, "data_folder", lambda: Path(folder) / "new"):
+            settings.keep_bluetooth(False)
+            settings.keep_bluetooth(True)
+            self.assertTrue((Path(folder) / "new/bluetooth-on").exists())
+            settings.keep_bluetooth(False)
+            self.assertFalse((Path(folder) / "new/bluetooth-on").exists())
 
     def test_the_zone_is_kept_for_the_next_start(self):
         with mock.patch.dict(os.environ, {"MOBILE_OS_DATA_DIR": str(self.folder)}):

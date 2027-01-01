@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 import queue
+import random
 import re
 import secrets
 import socket
@@ -55,9 +56,26 @@ RETRY_SECONDS = 15
 MAX_ITEMS_UNDER_WAY = 8
 CALL_SETUP_SECONDS = 45
 OFFER_INTERVAL_SECONDS = 3
+# The relay's mailbox keeps what is left there for a day, as long as we do. Meanwhile an item
+# that was never confirmed is left there again, as Android does.
+MAILBOX_RETRY_MS = 30 * 60 * 1000
+MAILBOX_BATCHES = 16
+MAILBOX_CONTACTS = 256
+# How often the mailbox is looked into: while there is a conversation, and otherwise.
+LIVELY_SECONDS, QUIET_SECONDS = 15, 60
+LIVELY_FOR_SECONDS = 5 * 60
+UNLOCK_SECONDS = 15
+MAX_PAUSE_SECONDS = 15 * 60
+# A relay without a mailbox may get one.
+NO_MAILBOX_SECONDS, MAX_NO_MAILBOX_SECONDS = 10 * 60, 6 * 60 * 60
+# Between attempts to reach a contact through the relay, for a day at most.
+MEET_SECONDS, MAX_MEET_SECONDS = 5, 5 * 60
+MEET_FOR_MS = MESSAGE_RETENTION_MS
 OFFLINE_PAYLOAD_MAGIC = 0x524D5131
 OFFLINE_SOCIAL_TYPE = 6
 OFFLINE_MESSAGE_TYPE = 1
+OFFLINE_CALL_TYPE = 2
+OFFLINE_CALL_CANCEL_TYPE = 4
 OFFLINE_RECEIPT_TYPE = 3
 OFFLINE_READ_TYPE = 5
 KEY_V1_PREFIX = "tabula-remus:key:v1:"
@@ -106,6 +124,14 @@ def qr_png(payload, scale=8):
             + chunk(b"IDAT", zlib.compress(lines)) + chunk(b"IEND", b""))
 
 
+def parse_relay(address):
+    """The host and the port of a relay."""
+    match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9.-]{0,252}):([0-9]{1,5})", address.strip())
+    if match is None or not 1 <= int(match.group(2)) <= 65535:
+        raise ValueError("Enter a valid relay host:port.")
+    return match.group(1), int(match.group(2))
+
+
 class RelayBridge:
     def __init__(self, host, port, on_error):
         runtime = os.environ.get("XDG_RUNTIME_DIR")
@@ -131,6 +157,7 @@ class RelayBridge:
         self.on_error = on_error
         self.stopped = threading.Event()
         self.error = None
+        self.reached = False  # the relay, over a connection that is verified
         self.loop = None
         self.task = None
         self.thread = None
@@ -188,6 +215,7 @@ class RelayBridge:
                 asyncio.open_connection(self.host, self.port, ssl=context,
                                         server_hostname=self.host, ssl_handshake_timeout=10),
                 timeout=15)
+            self.reached = True
 
             async def copy(reader, writer):
                 while True:
@@ -208,7 +236,7 @@ class RelayBridge:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
         except (OSError, ValueError, asyncio.TimeoutError) as error:
-            self.error = str(error)
+            self.error = str(error) or "The relay does not answer."
             raise
         finally:
             local_writer.close()
@@ -245,11 +273,13 @@ def decode_payload(plaintext, expected_id):
         magic, kind, item_id, timestamp, length = struct.unpack(">IB16sQH", plaintext[:31])
         data = plaintext[31:]
         if (magic != OFFLINE_PAYLOAD_MAGIC or item_id.hex() != expected_id or not 0 < timestamp < 2**63
-                or length != len(data) or not 0 < length <= MAX_MESSAGE_BYTES):
+                or length != len(data) or length > MAX_MESSAGE_BYTES or (length == 0) != (kind == OFFLINE_CALL_TYPE)):
             raise ValueError
+        if kind == OFFLINE_CALL_TYPE:
+            return kind, timestamp, ""
         if kind in (OFFLINE_MESSAGE_TYPE, OFFLINE_SOCIAL_TYPE):
             return kind, timestamp, data.decode("utf-8")
-        if kind in (OFFLINE_RECEIPT_TYPE, OFFLINE_READ_TYPE) and length == 16:
+        if kind in (OFFLINE_RECEIPT_TYPE, OFFLINE_READ_TYPE, OFFLINE_CALL_CANCEL_TYPE) and length == 16:
             return kind, timestamp, data.hex()
         raise ValueError
     except (struct.error, ValueError) as error:
@@ -262,6 +292,29 @@ class IdentityStore:
             "org.tabula.Remus.Identity", Secret.SchemaFlags.NONE,
             {"identity": Secret.SchemaAttributeType.STRING})
         self.attributes = {"identity": "default"}
+
+    def locked(self):
+        """Whether reading anything would ask for the password. This itself never asks."""
+        service = Secret.Service.get_sync(Secret.ServiceFlags.NONE, None)
+        collection = Secret.Collection.for_alias_sync(
+            service, Secret.COLLECTION_DEFAULT, Secret.CollectionFlags.NONE, None)
+        return collection is not None and collection.get_locked()
+
+    def notes(self):
+        """What is known of the way of the messages. Nothing is lost without it, so it has an
+        item of its own, which earlier versions leave alone."""
+        value = Secret.password_lookup_sync(self.schema, {"identity": "delivery"}, None)
+        try:
+            notes = json.loads(value) if value else {}
+        except ValueError:
+            notes = {}
+        return notes if isinstance(notes, dict) else {}
+
+    def keep_notes(self, notes):
+        if not Secret.password_store_sync(
+                self.schema, {"identity": "delivery"}, Secret.COLLECTION_DEFAULT,
+                "Tabula Remus delivery", json.dumps(notes), None):
+            raise OSError("The secret service did not save how far the messages are.")
 
     def load(self):
         state = self._load_state()
@@ -628,9 +681,9 @@ class IdentityStore:
             duplicate = any(item["peer"] == peer and item["id"] == item_id
                             for item in state["received_messages"])
             if not duplicate:
-                state["received_messages"].append({"peer": peer, "id": item_id, "created": now})
+                state["received_messages"].append({"peer": peer, "id": item_id, "created": max(now, timestamp)})
                 self._trim(state["received_messages"], "peer")
-                # The contact's clock may be ahead of ours.
+                # The contact's clock may be ahead of ours. Then the message can come again for longer.
                 self._append_history(state, peer, False, text, max(1, min(timestamp, now) // 1000))
             state["message_outbox"].append(dict(receipt))
             self._make_room(state["message_outbox"])
@@ -638,8 +691,10 @@ class IdentityStore:
             self._save_state(state)
             return not duplicate
 
-    def pending_messages(self, recipient):
-        if not isinstance(recipient, str) or not re.fullmatch(r"[0-9a-f]{64}", recipient):
+    def pending_messages(self, recipient=None):
+        """What waits for this contact, or for all of them, and how much has just expired."""
+        if recipient is not None and (
+                not isinstance(recipient, str) or not re.fullmatch(r"[0-9a-f]{64}", recipient)):
             raise ValueError("Select a saved contact to deliver messages.")
         with self._locked():
             state = self._load_state()
@@ -649,7 +704,7 @@ class IdentityStore:
             expired = self._prune_message_queue(state, int(time.time() * 1000), prune_messages=True)
             if previous != (len(state["message_outbox"]), len(state["received_messages"])):
                 self._save_state(state)
-            return ([dict(item) for item in state["message_outbox"] if item["recipient"] == recipient],
+            return ([dict(item) for item in state["message_outbox"] if recipient in (None, item["recipient"])],
                     expired)
 
     def acknowledge_message(self, recipient, item_id, kind):
@@ -815,6 +870,255 @@ def own_address():
         return probe.getsockname()[0]
 
 
+class NoMailbox(Exception):
+    """This relay only connects those who are there."""
+
+
+class Postbox:
+    """The mailbox of the relay, which keeps messages for those who are away.
+
+    It works on a thread of its own, one thing after the other. What is left there is sealed for the contact
+    already, so the relay learns no more than who writes to whom. The contacts are told to it only if it has
+    a mailbox, because nobody else may leave anything for us there.
+    """
+
+    def __init__(self, remus):
+        self.remus = remus
+        self.relay = None
+        self.waits_for_keyring = False
+        self.noted = False  # the notes of the last time have been read
+        self.left = {}  # when each message that is not confirmed was left at the relay, by its ID
+        self.available = None  # whether the relay has a mailbox, once that is known
+        self.look_again = 0
+        self.without = 0  # how often it had none
+        self.named = None  # the contacts that the relay knows of
+        self.refused = set()  # contacts who have not named us to the relay
+        self.later = {}  # when to try again with them, and how long to wait after that
+        self.ignored = set()  # what cannot be read
+        self.failures = 0
+        self.lively_until = 0
+        self.signal = threading.Event()
+        self.saving = threading.Lock()
+        self.thread = None
+        self.bridge = None
+
+    def condition(self):
+        """For the shell: whether messages can wait at the relay."""
+        if self.available is None:
+            return "unreachable" if self.failures else ""
+        return "ready" if self.available else "none"
+
+    def use(self, address):
+        try:
+            relay = parse_relay(address)
+        except ValueError:
+            relay = None
+        if relay != self.relay:
+            self.relay, self.available, self.named = relay, None, None
+            self.look_again = self.without = self.failures = 0
+            self.refused, self.later = set(), {}
+        if self.thread is None:
+            self.thread = threading.Thread(target=self.run, daemon=True)
+            self.thread.start()
+        self.wake()
+
+    def wake(self):
+        self.signal.set()
+
+    def lively(self):
+        """Somebody is writing, so an answer may come soon."""
+        self.lively_until = time.monotonic() + LIVELY_FOR_SECONDS
+        self.wake()
+
+    def close(self):
+        self.wake()
+        bridge = self.bridge
+        if bridge is not None:
+            bridge.stop()
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+
+    def run(self):
+        while not self.remus.closing:
+            before = self.condition(), set(self.refused)
+            pause = self.round()
+            if before != (self.condition(), self.refused):
+                GLib.idle_add(self.remus.changed)
+            self.signal.wait(pause)
+            self.signal.clear()
+
+    def round(self):
+        """Does what there is to do, and returns after how many seconds to look again."""
+        try:
+            if (self.waits_for_keyring or self.remus.identity) and self.remus.store.locked():
+                return UNLOCK_SECONDS
+            if self.waits_for_keyring:
+                self.waits_for_keyring = False
+                GLib.idle_add(self.remus.refresh_identity)
+                return None
+            if not self.remus.identity:
+                return None
+            if not self.noted:
+                self.read_notes()
+            contacts = list(self.remus.contact_names)
+            if self.relay is None or not contacts and not self.named:
+                return None
+            if time.monotonic() < self.look_again:
+                return self.look_again - time.monotonic()
+            self.exchange(self.relay, contacts)
+            self.failures = 0
+        except NoMailbox:
+            self.available = False
+            pause = min(NO_MAILBOX_SECONDS * 2 ** min(self.without, 10), MAX_NO_MAILBOX_SECONDS)
+            self.without += 1
+            self.look_again = time.monotonic() + pause
+            return pause
+        except (GLib.Error, OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+            # Without a network this is nothing to tell of. What it says may name the relay, but no contact.
+            if not self.failures and not self.remus.closing:
+                print(f"mobile-os-shell: Remus: the relay's mailbox: {error}", file=sys.stderr)
+            self.failures += 1
+            return min(LIVELY_SECONDS * 2 ** min(self.failures - 1, 10), MAX_PAUSE_SECONDS) * random.uniform(0.8, 1.2)
+        pause = LIVELY_SECONDS if time.monotonic() < self.lively_until else QUIET_SECONDS
+        return pause * random.uniform(0.8, 1.2)
+
+    def read_notes(self):
+        notes = self.remus.store.notes()
+        left = notes.get("left")
+        if isinstance(left, dict) and notes.get("relay") == self.address():
+            self.left = {item: at for item, at in left.items() if type(at) is int}
+        self.noted = True
+        GLib.idle_add(self.remus.notes_loaded, notes.get("meeting"))
+        if self.left:
+            GLib.idle_add(self.show_looked_at)
+
+    def address(self):
+        return "{}:{}".format(*self.relay) if self.relay else ""
+
+    def keep(self):
+        """Saves what would be missed after a restart."""
+        if not self.noted:
+            return
+
+        def save():
+            with self.saving:
+                try:
+                    if not self.remus.store.locked():
+                        self.remus.store.keep_notes(
+                            {"version": 1, "relay": self.address(), "left": self.left, "meeting": self.remus.meeting})
+                except (GLib.Error, OSError, RuntimeError) as error:
+                    print(f"mobile-os-shell: Remus: {error}", file=sys.stderr)
+        if threading.current_thread() is self.thread:
+            save()
+        else:
+            threading.Thread(target=save).start()
+
+    def ask(self, relay, operation, **fields):
+        bridge = self.bridge = RelayBridge(*relay, lambda _message: False)
+        bridge.start()
+        try:
+            event = self.remus.run_transport_action(
+                "mailbox", timeout=45, operation=operation, bridge_path=bridge.path, **fields)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise OSError(bridge.error or str(error)) from error
+        finally:
+            bridge.stop()
+        if event["answer"] == "none":
+            if bridge.reached:
+                raise NoMailbox
+            raise OSError(bridge.error or "The relay cannot be reached.")
+        if event["answer"] == "busy":
+            raise OSError("The relay has passed on as much as it may for today.")
+        return event
+
+    def exchange(self, relay, contacts):
+        self.collect(relay, contacts)
+        self.available = True
+        self.without = 0
+        named = contacts
+        if len(contacts) > MAILBOX_CONTACTS:
+            # Those who were written with last are the ones to wait for.
+            latest = self.remus.latest
+            named = sorted(contacts, key=lambda key: -latest.get(key, {}).get("at", 0))[:MAILBOX_CONTACTS]
+        named = sorted(named)
+        if named != self.named and not self.remus.closing:
+            if self.ask(relay, "contacts", contacts=named)["answer"] != "done":
+                raise OSError("The relay cannot take more people.")
+            self.named = named
+        self.deliver(relay, contacts)
+
+    def collect(self, relay, contacts):
+        after = None
+        for _ in range(MAILBOX_BATCHES):
+            entries = self.ask(relay, "fetch", after=after)["entries"]
+            for entry in entries:
+                if self.remus.closing:
+                    return
+                sender, item_id = entry["sender"], entry["id"]
+                after = {"created": entry["created"], "sender": sender, "id": item_id}
+                if (sender, item_id) in self.ignored:
+                    continue
+                if sender in contacts:
+                    try:
+                        item = self.remus.open_item(sender, item_id, entry["ciphertext"])
+                    except (OSError, ValueError):
+                        # Perhaps a later version can read it. Until then it stays there, for a day at most.
+                        self.ignored.add((sender, item_id))
+                        continue
+                    if item[0] != OFFLINE_MESSAGE_TYPE or item[1] > time.time() * 1000 - MESSAGE_RETENTION_MS:
+                        self.remus.take_item(None, sender, item_id, *item)
+                    self.refused.discard(sender)
+                    self.later.pop(sender, None)
+                    self.lively_until = time.monotonic() + LIVELY_FOR_SECONDS
+                # It is saved now, or nobody wants it.
+                self.ask(relay, "acknowledge", sender=sender, id=item_id)
+            if len(entries) < 32:
+                return
+
+    def deliver(self, relay, contacts):
+        items, expired = self.remus.store.pending_messages()
+        waiting = {item["id"] for item in items if item["kind"] == "message"}
+        kept = {item_id: at for item_id, at in self.left.items() if item_id in waiting}
+        changed = kept != self.left
+        self.left = kept
+        if expired:
+            GLib.idle_add(self.show_looked_at)
+        items.sort(key=lambda item: item["kind"] != "receipt")
+        now, done = int(time.time() * 1000), set()
+        for item in items:
+            peer, item_id = item["recipient"], item["id"]
+            connected = self.remus.connected and self.remus.contact_version and peer == self.remus.peer
+            if (self.remus.closing or connected or peer not in contacts or peer in done
+                    or now - MAILBOX_RETRY_MS < self.left.get(item_id, 0) <= now
+                    or time.monotonic() < self.later.get(peer, (0, 0))[0]):
+                continue
+            answer = self.ask(relay, "put", recipient=peer, id=item_id,
+                              ciphertext=base64.b64decode(item["ciphertext"]).hex())["answer"]
+            if answer in ("not_allowed", "full"):
+                done.add(peer)
+                pause = min(self.later.get(peer, (0, LIVELY_SECONDS))[1] * 2, MAILBOX_RETRY_MS // 1000)
+                self.later[peer] = time.monotonic() + pause, pause
+                if answer == "not_allowed":
+                    self.refused.add(peer)
+                continue
+            self.refused.discard(peer)
+            self.later.pop(peer, None)
+            if item["kind"] == "receipt":
+                # If it is lost, the contact sends the message again and gets another.
+                self.remus.store.acknowledge_message(peer, item_id, "receipt")
+            else:
+                self.left = {**self.left, item_id: now}
+                changed = True
+                GLib.idle_add(self.show_looked_at)
+        if changed:
+            self.keep()
+
+    def show_looked_at(self):
+        """What became of the messages on screen."""
+        if not self.remus.closing and self.remus.looks_at is not None:
+            self.remus.show_history(self.remus.looks_at)
+
+
 class Remus:
     """What the client knows and does. Everything that the shell shows is in `state()`.
 
@@ -851,6 +1155,11 @@ class Remus:
         self.connection_info = None
         self.active_call_id = None  # set while a call rings, connects or runs
         self.voice_call = None
+        self.postbox = Postbox(self)
+        self.meeting = None  # the contact whom the relay shall connect us with, until that is ended
+        self.meetings = 0  # attempts since the last connection
+        self.meeting_timer = None
+        self.next_session = None  # what to begin when the one of now has ended
         self.ringing = None  # the offer of a call that has not been answered yet
         self.ring = None
         self.muted = False
@@ -865,7 +1174,9 @@ class Remus:
         session = None
         if self.process is not None:
             session = {"peer": self.peer, "connected": self.connected, "address": self.listening_address,
-                       "relay": self.relay_bridge is not None}
+                       "relay": self.relay_bridge is not None, "again": self.meeting is not None and self.meetings > 1}
+        elif self.meeting is not None:
+            session = {"peer": self.meeting["peer"], "connected": False, "address": None, "relay": True, "again": True}
         call = None
         if self.active_call_id is not None:
             phase = "ringing" if self.ringing is not None else "running" if self.call_running else "calling"
@@ -874,11 +1185,12 @@ class Remus:
         for key, name in self.contact_names.items():
             last = self.latest.get(key)
             about = {"last": last["last"], "sent": last["sent"], "at": last["at"], "when": when(last["at"])} if last else {}
-            contacts.append({"key": key, "name": name, "unread": self.unread[key], **about})
+            contacts.append({"key": key, "name": name, "unread": self.unread[key],
+                             "unlisted": key in self.postbox.refused, **about})
         return {"event": "state", "ready": self.ready, "locked": self.locked, "can_create": self.can_create, "identity": self.identity,
                 "code": shared_key_payload(self.identity) if self.identity else "", "status": self.status,
                 "contacts": contacts,
-                "new_posts": self.new_posts, "session": session, "call": call}
+                "new_posts": self.new_posts, "session": session, "call": call, "mailbox": self.postbox.condition()}
 
     def changed(self):
         """Tells the shell the new state once whatever goes on now is done."""
@@ -898,13 +1210,17 @@ class Remus:
         self.status = status
         self.changed()
 
-    def refresh_identity(self, create=False):
+    def refresh_identity(self, create=False, quiet=False):
+        """Quietly, a locked keyring is not opened: then it goes on when something else has opened it."""
         self.ready = False
         self.say("Saving identity…" if create else "Loading identity…")
-        threading.Thread(target=self.load_identity, args=(create,), daemon=True).start()
+        threading.Thread(target=self.load_identity, args=(create, quiet), daemon=True).start()
 
-    def load_identity(self, create):
+    def load_identity(self, create, quiet=False):
         try:
+            if quiet and self.store.locked():
+                GLib.idle_add(self.identity_waits)
+                return
             if create:
                 self.store.create()
             private = self.store.load()
@@ -924,15 +1240,33 @@ class Remus:
             prefix = "Could not create identity: " if create else "Identity unavailable: "
             GLib.idle_add(self.identity_loaded, "", [], prefix + str(error))
 
+    def identity_waits(self):
+        self.ready = self.locked = True
+        self.postbox.waits_for_keyring = True
+        self.postbox.wake()
+        self.say("")
+
     def identity_loaded(self, public_key, contacts, error):
         if self.closing:
             return
+        self.postbox.waits_for_keyring = False
         self.ready = True
         self.identity = public_key
         self.can_create = not error and not public_key
         self.locked = bool(error)
         self.populate_contacts(contacts)
         self.say(error or "")
+        if public_key:
+            self.postbox.wake()
+
+    def notes_loaded(self, meeting):
+        """Goes on with the connection that was wanted when Remus ended."""
+        if (not self.closing and isinstance(meeting, dict) and set(meeting) == {"peer", "address", "turn", "since"}
+                and type(meeting["since"]) is int and self.meeting is None and self.process is None):
+            self.meeting, self.meetings = meeting, 1
+            self.meet_again()
+        elif self.meeting is not None:
+            self.postbox.keep()
 
     def populate_contacts(self, contacts):
         self.contact_names = {contact["key"]: contact["name"] for contact in contacts}
@@ -950,6 +1284,7 @@ class Remus:
         self.looks_at, self.looks_at_feed = peer, feed
         if peer:
             del self.unread[peer]
+            self.postbox.lively()
             self.show_history(peer)
         if feed:
             self.new_posts = 0
@@ -963,8 +1298,13 @@ class Remus:
             self.say("Could not load message history: " + str(error))
             return
         self.tell({"event": "history", "peer": peer, "items": [
-            {"sent": item["sent"], "text": item["text"], "when": when(item["timestamp"], True), "delivery": item.get("delivery", "")}
+            {"sent": item["sent"], "text": item["text"], "when": when(item["timestamp"], True), "delivery": self.delivery(item)}
             for item in items]})
+
+    def delivery(self, item):
+        """How far a message is. One that the relay keeps for the contact is sent, but not delivered."""
+        status = item.get("delivery", "")
+        return "sent" if status == "queued" and item["delivery_id"] in self.postbox.left else status
 
     def show_feed(self):
         try:
@@ -984,6 +1324,7 @@ class Remus:
             self.store.save_contact(name.strip(), key)
             self.refresh_contacts()
             self.say("")
+            self.postbox.wake()
             self.tell({"event": "saved", "peer": key})
         except (GLib.Error, OSError, ValueError) as error:
             self.say("Could not save contact: " + str(error))
@@ -992,10 +1333,13 @@ class Remus:
         if self.process is not None and key == self.peer:
             self.say("End the connection with this contact first.")
             return
+        if self.meeting is not None and key == self.meeting["peer"]:
+            self.stop_meeting()
         try:
             self.store.remove_contact(key)
             self.unread.pop(key, None)
             self.refresh_contacts()
+            self.postbox.wake()
             self.say("Contact removed.")
             self.tell({"event": "removed", "peer": key})
         except (GLib.Error, OSError, ValueError) as error:
@@ -1025,21 +1369,21 @@ class Remus:
         return {"id": item_id, "recipient": recipient, "created": created,
                 "ciphertext": base64.b64encode(bytes.fromhex(sealed["ciphertext"])).decode("ascii")}
 
-    def run_transport_action(self, action, **fields):
+    def run_transport_action(self, action, timeout=10, **fields):
         private = self.store.load()
         if private is None:
             raise ValueError("The identity is unavailable.")
         request = {"action": action, "private_key": private, **fields}
         result = subprocess.run(
             [self.transport], input=json.dumps(request) + "\n", text=True, capture_output=True,
-            timeout=10, check=False)
+            timeout=timeout, check=False)
         try:
             events = [json.loads(line) for line in result.stdout.splitlines()]
             event = next((item for item in reversed(events)
                           if item.get("event") != "identity"), {})
         except json.JSONDecodeError as error:
             raise OSError("The native transport returned an invalid response.") from error
-        if result.returncode != 0 or event.get("event") not in ("offline_sealed", "offline_opened"):
+        if result.returncode != 0 or event.get("event") not in ("offline_sealed", "offline_opened", "mailbox"):
             raise OSError(event.get("message", "The native transport could not process the item."))
         return event
 
@@ -1116,9 +1460,7 @@ class Remus:
                 raise ValueError("Save this contact before you connect.")
             address = address.strip()
             if action == "relay":
-                match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9.-]{0,252}):([0-9]{1,5})", address)
-                if match is None or not 1 <= int(match.group(2)) <= 65535:
-                    raise ValueError("Enter a valid relay host:port.")
+                relay = parse_relay(address)
                 if ipaddress.ip_address(turn_address.strip()).version != 4:
                     raise ValueError("Enter a TURN IPv4 address.")
             elif action == "listen":
@@ -1142,7 +1484,7 @@ class Remus:
             setup = {"action": action, "private_key": private, "peer_key": peer}
             if action == "relay":
                 self.relay_bridge = RelayBridge(
-                    match.group(1), int(match.group(2)), lambda message: self.relay_failed(process, message))
+                    *relay, lambda message: self.relay_failed(process, message))
                 self.relay_bridge.start()
                 setup["bridge_path"] = self.relay_bridge.path
                 setup["turn_address"] = turn_address.strip()
@@ -1158,6 +1500,66 @@ class Remus:
                 self.relay_bridge.stop()
             if self.process is not None and self.process.poll() is None:
                 self.stop_process()
+
+    def meet(self, peer, address, turn):
+        """Connects through the relay, and again whenever the connection is lost, until that is ended."""
+        if self.connected:
+            self.say("There is a connection already. End it first.")
+            return
+        waiting = self.process is not None or self.meeting is not None
+        self.stop_meeting()
+        self.meeting = {"peer": peer, "address": address, "turn": turn, "since": int(time.time() * 1000)}
+        self.meetings = 1
+        if waiting and self.process is not None:
+            self.stop_process()  # It goes on when that has ended.
+        else:
+            self.meet_again()
+
+    def meet_again(self):
+        self.meeting_timer = None
+        if self.closing or self.meeting is None or self.process is not None:
+            return False
+        if self.meeting["since"] <= time.time() * 1000 - MEET_FOR_MS:
+            self.stop_meeting()
+            self.changed()
+            return False
+        try:
+            if self.store.locked():
+                raise OSError("Keyring locked.")
+            self.start_session(self.meeting["peer"], "relay", self.meeting["address"], self.meeting["turn"])
+        except (GLib.Error, OSError):
+            self.meet_later()
+            return False
+        if self.process is None:
+            self.stop_meeting()  # It cannot work like this, and the status says why.
+        else:
+            self.postbox.keep()
+        return False
+
+    def meet_later(self):
+        if self.meeting is not None and self.meeting_timer is None and not self.closing:
+            pause = min(MEET_SECONDS * 2 ** min(self.meetings - 1, 10), MAX_MEET_SECONDS) if self.meetings > 0 else MEET_SECONDS
+            self.meetings += 1
+            self.meeting_timer = GLib.timeout_add(int(pause * random.uniform(800, 1200)), self.meet_again)
+            self.changed()
+
+    def stop_meeting(self):
+        if self.meeting_timer is not None:
+            GLib.source_remove(self.meeting_timer)
+            self.meeting_timer = None
+        if self.meeting is not None:
+            self.meeting = None
+            self.postbox.keep()
+
+    def network_changed(self, available):
+        """Whatever failed before may work now."""
+        if available and not self.closing:
+            self.postbox.failures = 0
+            self.postbox.wake()
+            if self.meeting_timer is not None:
+                GLib.source_remove(self.meeting_timer)
+                self.meetings = 1
+                self.meet_again()
 
     def relay_failed(self, process, message):
         if not self.closing and process is self.process:
@@ -1185,27 +1587,42 @@ class Remus:
         _prefix, _version, action, item_id, *ciphertext = frame.split(":")
         if action == "ack":
             sent.pop(item_id, None)
+            self.postbox.refused.discard(peer)
             if not self.store.acknowledge_social(peer, item_id):
                 self.store.acknowledge_message(peer, item_id, "receipt")
             return
-        opened = self.run_transport_action(
-            "open_offline", sender_key=peer, ciphertext=base64.b64decode(ciphertext[0]).hex())
-        kind, timestamp, content = decode_payload(bytes.fromhex(opened["plaintext"]), item_id)
+        kind, timestamp, content = self.open_item(peer, item_id, base64.b64decode(ciphertext[0]).hex())
+        if kind in (OFFLINE_RECEIPT_TYPE, OFFLINE_READ_TYPE):
+            sent.pop(content, None)
+        self.take_item(process, peer, item_id, kind, timestamp, content)
+        if kind != OFFLINE_MESSAGE_TYPE:  # Its receipt confirms it.
+            self.write_command_to(process, {"action": "delivery_ack", "id": item_id})
+
+    def open_item(self, peer, item_id, ciphertext):
+        opened = self.run_transport_action("open_offline", sender_key=peer, ciphertext=ciphertext)
+        return decode_payload(bytes.fromhex(opened["plaintext"]), item_id)
+
+    def take_item(self, process, peer, item_id, kind, timestamp, content):
+        """Save what a contact sent, whichever way it came. It may have come before."""
         if kind == OFFLINE_MESSAGE_TYPE:
             text = printable(content)
             receipt = self.seal(peer, OFFLINE_RECEIPT_TYPE, item_id, int(time.time() * 1000))
             receipt.update(kind="receipt", reference=item_id)
             if self.store.accept_queued_message(peer, item_id, text, timestamp, receipt):
                 GLib.idle_add(self.history_changed, process, peer, "", True)
-            return  # The receipt confirms it.
-        if kind == OFFLINE_SOCIAL_TYPE:
+        elif kind == OFFLINE_SOCIAL_TYPE:
             self.receive_post(process, peer, content, timestamp)
-        else:
-            sent.pop(content, None)
-            read = kind == OFFLINE_READ_TYPE
-            if self.store.acknowledge_message(peer, content, "read" if read else "message"):
+        elif kind == OFFLINE_CALL_TYPE:
+            GLib.idle_add(self.missed, peer, timestamp)
+        elif kind != OFFLINE_CALL_CANCEL_TYPE:
+            if self.store.acknowledge_message(peer, content, "read" if kind == OFFLINE_READ_TYPE else "message"):
                 GLib.idle_add(self.history_changed, process, peer, "")
-        self.write_command_to(process, {"action": "delivery_ack", "id": item_id})
+
+    def missed(self, peer, timestamp):
+        """A contact wanted to call while there was no connection."""
+        if not self.closing and timestamp > time.time() * 1000 - MESSAGE_RETENTION_MS:
+            self.notify("Remus", f"{self.contact_names.get(peer, 'A former contact')} tried to call you, "
+                                 + when(min(timestamp / 1000, time.time()), True))
 
     def receive_post(self, process, peer, text, timestamp):
         """Save a post, unless there is nothing to show. A post from the future is not accepted yet."""
@@ -1294,6 +1711,10 @@ class Remus:
             self.say("Waiting for your contact…")
         elif kind == "connected":
             self.connected = True
+            self.meetings = 0
+            if self.meeting is not None:
+                self.meeting["since"] = int(time.time() * 1000)
+                self.postbox.keep()
             self.connection_info = event.get("connection")
             self.say("")
         elif kind == "call_signal":
@@ -1304,6 +1725,8 @@ class Remus:
             self.reported_error = True
             if self.relay_bridge is not None and self.relay_bridge.error:
                 self.say("Relay connection failed: " + self.relay_bridge.error)
+            elif self.meeting is not None and not self.connected and self.relay_bridge is not None and self.relay_bridge.reached:
+                self.say("Your contact is not there yet. Remus goes on trying.")
             else:
                 self.say(event.get("message", "Connection failed."))
         elif kind == "unsupported":
@@ -1330,11 +1753,13 @@ class Remus:
             return
         self.tell({"event": "sent", "peer": peer})
         online = self.connected and peer == self.peer
-        status = "" if online else "The message waits for up to 24 hours. Connect to deliver it."
+        status = ("" if online or self.postbox.condition() != "none"
+                  else "The message waits for up to 24 hours. Connect to deliver it.")
         if expired:
             status = f"{status} {expired} older waiting message(s) expired.".strip()
         self.history_changed(self.process, peer, status)
         self.wake_worker()
+        self.postbox.lively()
 
     def start_call(self):
         if not self.connected or self.active_call_id is not None:
@@ -1522,6 +1947,8 @@ class Remus:
             self.changed()
 
     def disconnect(self):
+        self.stop_meeting()
+        self.changed()
         if self.process is not None:
             self.stop_process()
 
@@ -1542,6 +1969,7 @@ class Remus:
         if self.relay_bridge is not None:
             self.relay_bridge.stop()
             self.relay_bridge = None
+        ended_with = self.peer
         self.process = None
         self.peer = None
         self.connected = False
@@ -1552,10 +1980,22 @@ class Remus:
         self.end_call()
         if not self.reported_error:
             self.say("The connection has ended." if code <= 0 else f"Native transport stopped unexpectedly (exit {code}).")
+        self.postbox.wake()
+        if self.next_session is not None:
+            following, self.next_session = self.next_session, None
+            self.start_session(*following)
+        elif self.meeting is not None and self.meeting["peer"] != ended_with:
+            self.meet_again()
+        else:
+            self.meet_later()
         return False
 
     def close(self):
         self.closing = True
+        if self.meeting_timer is not None:
+            GLib.source_remove(self.meeting_timer)
+            self.meeting_timer = None
+        self.postbox.close()
         self.stop_ringing()
         if self.voice_call is not None:
             self.voice_call.close()
@@ -1571,7 +2011,16 @@ class Remus:
         """A wish of the shell."""
         do, peer = request.get("do"), request.get("peer")
         if do == "load":
-            self.refresh_identity()
+            self.refresh_identity(quiet=bool(request.get("quiet")))
+        elif do == "servers":
+            relay = request.get("relay", "")
+            if self.meeting is not None:
+                self.meeting.update(address=relay, turn=request.get("turn", ""))
+            self.postbox.use(relay)
+        elif do == "zone":
+            os.environ["TZ"] = request["zone"]
+            time.tzset()
+            self.look_at(self.looks_at, self.looks_at_feed)
         elif do == "create":
             self.refresh_identity(create=True)
         elif do == "look":
@@ -1584,8 +2033,17 @@ class Remus:
             self.send_message(peer, request.get("text", ""))
         elif do == "post":
             self.post_social(request.get("text", ""))
-        elif do in ("relay", "listen", "connect"):
-            self.start_session(peer, do, request.get("address", ""), request.get("turn", ""))
+        elif do == "relay":
+            self.meet(peer, request.get("address", ""), request.get("turn", ""))
+        elif do in ("listen", "connect"):
+            waits = self.meeting is not None and not self.connected
+            if waits:
+                self.stop_meeting()
+            if waits and self.process is not None:
+                self.next_session = peer, do, request.get("address", "")
+                self.stop_process()
+            else:
+                self.start_session(peer, do, request.get("address", ""))
         elif do == "end":
             self.disconnect()
         elif do == "call":
@@ -1631,6 +2089,8 @@ def main():
 
     remus = Remus(tell=tell, notify=notify)
     loop = GLib.MainLoop()
+    network = Gio.NetworkMonitor.get_default()
+    network.connect("network-changed", lambda _network, available: remus.network_changed(available))
 
     def listen():
         for line in sys.stdin:

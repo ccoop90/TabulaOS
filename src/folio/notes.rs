@@ -231,7 +231,7 @@ fn private() -> OpenOptions {
 }
 
 /// Puts a text in the place of a file. Until all of it is stored, the old one stays.
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<Stamp> {
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<Stamp> {
     // A link goes on leading to the file that it leads to.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;

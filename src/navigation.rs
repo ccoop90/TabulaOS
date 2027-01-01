@@ -13,8 +13,6 @@ pub enum Origin {
     Courier,
     Folio,
     Settings,
-    /// A contained app, by its kind.
-    App(&'static str),
 }
 
 /// The places that Back leads to, the next one last. After them comes Home.
@@ -38,11 +36,6 @@ impl Origins {
     /// The next place on the way back.
     pub fn take(&mut self) -> Option<Origin> {
         self.0.pop()
-    }
-
-    /// Nothing leads back to an app that has ended.
-    pub fn app_ended(&mut self, kind: &str) {
-        self.0.retain(|origin| !matches!(origin, Origin::App(app) if *app == kind));
     }
 }
 
@@ -220,10 +213,10 @@ mod tests {
     fn back_leads_through_every_place_and_then_home() {
         let mut origins = Origins::default();
         origins.opened_from(Some(Origin::Courier));
-        origins.opened_from(Some(Origin::App("text")));
+        origins.opened_from(Some(Origin::Citadel));
         // Another file for the same app is not another place.
-        origins.opened_from(Some(Origin::App("text")));
-        assert_eq!(origins.take(), Some(Origin::App("text")));
+        origins.opened_from(Some(Origin::Citadel));
+        assert_eq!(origins.take(), Some(Origin::Citadel));
         assert_eq!(origins.take(), Some(Origin::Courier));
         assert_eq!(origins.take(), None);
     }
@@ -237,17 +230,6 @@ mod tests {
         origins.opened_from(Some(Origin::Settings));
         origins.clear();
         assert_eq!(origins.take(), None);
-    }
-
-    #[test]
-    fn nothing_leads_back_to_an_app_that_has_ended() {
-        let mut origins = Origins::default();
-        for origin in [Origin::Settings, Origin::App("files"), Origin::App("browser")] {
-            origins.opened_from(Some(origin));
-        }
-        origins.app_ended("files");
-        assert_eq!(origins.take(), Some(Origin::App("browser")));
-        assert_eq!(origins.take(), Some(Origin::Settings));
     }
 
     #[test]

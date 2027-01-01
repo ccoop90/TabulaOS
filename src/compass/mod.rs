@@ -261,6 +261,8 @@ pub struct Compass {
     /// The map follows the user.
     following: bool,
     here: Option<Here>,
+    /// Where the phone points, from its sensors, in degrees from north.
+    facing: Option<f64>,
     /// What the service says about the position.
     position_note: String,
     asked_position: Option<bool>,
@@ -382,6 +384,7 @@ impl Default for Compass {
             show_bounds: None,
             following: false,
             here: None,
+            facing: None,
             position_note: String::new(),
             asked_position: None,
             place: None,
@@ -1054,6 +1057,7 @@ impl Compass {
                     self.guide_on(&fix);
                 }
                 "position" => self.position_note = text("message"),
+                "facing" => self.facing = event["heading"].as_f64(),
                 "maps" => {
                     let local = |value: &Value| {
                         let text = |name: &str| value[name].as_str().unwrap_or_default().to_string();
@@ -2655,7 +2659,12 @@ impl Compass {
             Marker {
                 spot: on_road.map_or(fix.spot, |guide| guide.spot),
                 accuracy: fix.accuracy,
-                heading: on_road.map(|guide| guide.heading).or(fix.heading),
+                // Who walks or drives looks along the way. Who stands looks where the phone points.
+                heading: on_road
+                    .map(|guide| guide.heading)
+                    .or(fix.heading.filter(|_| fix.speed > 1.0))
+                    .or(self.facing)
+                    .or(fix.heading),
                 stale: here.since.elapsed() >= STALE,
             }
         });

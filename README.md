@@ -24,18 +24,19 @@ slot, and that is where TabulaOS is. It can destroy TabulaOS and your files in i
 - [OS specification sheet](docs/mobile-os-spec-sheet.md)
 - [OnePlus 12 bring-up and safety gates](docs/oneplus-12-linux-bringup.md)
 
-## What works on the OnePlus 12 (2026-12-31)
+## What works on the OnePlus 12 (2027-01-01)
 
 | Part | State |
 | --- | --- |
-| Start, display, touch, on-screen keyboard, buttons, battery level | Work. The processor draws the picture, not the graphics chip |
+| Start, display, touch, on-screen keyboard, buttons, battery level | Work. The graphics chip draws the shell, through Mesa's Turnip |
 | Wi-Fi | Works, also with WPA3 |
 | Speaker, music, volume keys | Work |
 | Calls with sound, and texts | Work over LTE. Tried with one carrier |
 | Mobile data, the ringing tone, alarms, lighting a dark screen for a call or an alarm, switching off | Written, not tried on the phone yet |
 | Cameras | The front camera and the main back camera work in Vision, with Android's driver and camera service in a sealed corner of Tabula. Videos have sound, in step with the picture. See [the cameras](docs/oneplus-12-linux-bringup.md#the-cameras) |
 | Satellite positioning | The receiver runs and hears satellites; a position outdoors is still to be confirmed |
-| Headphones, Bluetooth, NFC | Not tried yet |
+| Bluetooth, sensors, NFC, USB drives | Their drivers run: see [the other parts](docs/oneplus-12-linux-bringup.md#the-graphics-chip-bluetooth-sensors-nfc-and-usb-drives-2027-01-01). No headphones, tag or drive has been tried yet |
+| Fingerprint reader, flash | Not used. The reader works only with the phone maker's closed programs |
 | Standby, screen lock, encryption of the storage | Missing |
 
 The [bring-up log](docs/oneplus-12-linux-bringup.md#native-boot-status-2026-12-27) has the details.
@@ -77,13 +78,17 @@ included in this source repository.
   `scripts/abacus-service.py`, does the algebra with SymPy.
 - `src/cumulo/`: Tabula Cumulo, for the weather. Its service, `scripts/cumulo-service.py`, asks
   Open-Meteo for forecasts, the air and places, and the US National Weather Service for warnings.
-- `src/citadel/`: Tabula Citadel, for the files of the phone and of drives that are mounted. Its
-  service, `scripts/citadel-service.py`, unpacks and makes archives.
+- `src/citadel/`: Tabula Citadel, for the files of the phone and of USB drives. It shows and edits
+  texts, tables and office documents, and shows PDF files. Its service, `scripts/citadel-service.py`,
+  unpacks and makes archives and changes office documents (`citadel_office.py`);
+  `scripts/citadel-pages.py` paints pages with Poppler, after LibreOffice has turned office documents
+  into PDF. Both read strangers' files in a closed room (`citadel_box.py`).
 - `src/remus/`: Tabula Remus on TabulaOS, for messages, posts and calls with saved contacts. Its
   service, `scripts/remus-service.py`, keeps the identity and the contacts in the keyring, and
   `scripts/remus_call.py` carries the sound of calls with GStreamer.
 - `src/settings/`: the settings. `scripts/settings-service.py` talks to NetworkManager, BlueZ,
-  ModemManager, PulseAudio, logind and GNOME Online Accounts for them.
+  ModemManager, PulseAudio, logind and GNOME Online Accounts for them. It signs in to Google on
+  Google's own page in Beacon and hands the account to GNOME Online Accounts.
 - `src/trash.rs`: the trash that Vision, Folio and Citadel share.
 - `src/keyboard/`: the on-screen keyboard, with corrections, next words, glide typing and
   emoji. `english.zst` is made by `os/keyboard/make-words.py` from the English word list of
@@ -200,15 +205,22 @@ Feed posts are encrypted separately for every saved contact and retained in a
 bounded local outbox even when disconnected. Delivery is retried until
 acknowledged while each contact is connected; Android peers can also deliver
 their queued feed posts to the native client. Text messages are queued for up to
-24 hours, also while connected; their history shows queued, delivered, read, or
-expired status, and a message that got lost with the connection is sent again.
+24 hours, also while connected; their history shows waiting, sent,
+delivered, read, or not delivered, and a message that got lost with the connection is sent again.
 Only contacts whose version knows no queued messages get live ones, which are
 not confirmed.
 Without a connection a message waits, and its bubble says so. A message that was not delivered in
 time can be sent again with a tap. A later authenticated receipt can still update its status.
-Delivery and retries require both clients to be connected, directly or through
-the relay; offline mailbox delivery is not supported. The service goes on while it is connected,
-also when another app is on the screen, and an incoming call opens Remus.
+With a relay that has a mailbox (`REMUS_MAILBOX_DIR`), a message to someone who is away is left
+there, sealed, for up to 24 hours and arrives when they are back; its bubble says Sent until the
+receipt comes. Both people must have saved each other and opened Remus once with that relay. The
+relay then learns the contact list as well as who writes to whom. A relay without a mailbox, as the
+default one is so far, is never told the contacts, and messages wait on the phone until both are
+connected. Feed posts always need a connection. The service runs in the background once there is an
+identity, unless REACHABLE IN THE BACKGROUND under ME is off; it looks into the mailbox every 15
+seconds during a conversation and every minute otherwise, and restores a relay connection that was
+lost. After a start it does not ask for the keyring's password: it waits until the keyring is open.
+An incoming call opens Remus.
 Remus on TabulaOS does not send read receipts.
 Queued items lack recipient forward secrecy: later compromise of a recipient's
 identity key may expose previously recorded queued items.
@@ -490,6 +502,7 @@ expire after 24 hours. Android renews them before each call; the Linux client
 gets them when it connects.
 The deployed relay has no individual credential revocation, offline delivery or
 automatic discovery. The optional mailbox is experimental and not deployed.
+Android and TabulaOS both use it where it exists.
 Transient call alerts are experimental and enabled on the default relay.
 Self-hosted relays enable them by setting `REMUS_TRANSIENT_CALL_ALERTS=1`.
 At most 32 call listeners can register at once; a newer authenticated
@@ -616,8 +629,8 @@ bash scripts/native-shell.sh
 This builds for the host CPU and starts a portrait desktop window with a
 private session bus and separate persistent test data in
 `~/.local/share/tabulaos-native-test` (or under `XDG_DATA_HOME`).
-`MOBILE_OS_NATIVE_PROFILE` overrides that test directory. Native clients
-must be installed on the host; missing clients report an error when opened.
+`MOBILE_OS_NATIVE_PROFILE` overrides that test directory. The programs that the
+apps' services use must be installed on the host.
 On Ubuntu/Mint, install the Home clients with:
 
 ```sh
@@ -627,7 +640,7 @@ sudo apt-get install python3-sympy espeak-ng python3-qrcode \
   gir1.2-ecal-2.0 gir1.2-gweather-4.0 \
   gir1.2-gst-plugins-base-1.0 gstreamer1.0-x gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
   gstreamer1.0-plugins-ugly gstreamer1.0-libav python3-xapian \
-  gnome-control-center
+  libpoppler-glib8t64 libarchive13t64 bubblewrap libreoffice-writer libreoffice-calc libreoffice-impress
 ```
 
 `TABULA_CAMERA_SOURCE` pretends a camera, or several separated by `|`, on a machine
@@ -656,7 +669,7 @@ finds ways in it, and others too with `COMPASS_OTHERS=1`; with `COMPASS_VIEWS="l
 Home backgrounds apps; different apps can stay open and resume from their tiles.
 The shell uses dark mode only. Home shows its large clock once; native apps
 show time in the bottom navigation bar. The battery bar remains visible.
-Settings opens Tabula preferences with a GNOME Settings button; battery
+Settings opens Tabula's settings; battery
 percentage defaults to off and its toggle is saved across restarts.
 The keyboard starts hidden and is positioned before being shown; manually
 showing it keeps it open until explicitly hidden. The sign at the left of its top row

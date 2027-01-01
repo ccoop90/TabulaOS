@@ -962,6 +962,7 @@ class Chronos:
     def __init__(self, loop, output=sys.stdout):
         self.loop, self.output, self.lock = loop, output, threading.Lock()
         self.root = clock.root_path()
+        clock.follow_zone(self.root)
         self.folder = self.root / "chronos"
         self.told, self.zone, self.looked = None, system_zone(), time.monotonic()
         self.day = datetime.date.today()
@@ -997,6 +998,7 @@ class Chronos:
             if (zone, today) != (self.zone, self.day) or time.monotonic() - self.looked > AGAIN_SECONDS:
                 if zone != self.zone:
                     time.tzset()
+                    self.send_clocks()
                 self.zone, self.day, self.looked = zone, today, time.monotonic()
                 self.calendars.do(self.calendars.reload)
         except Exception as error:  # The next second may go better.

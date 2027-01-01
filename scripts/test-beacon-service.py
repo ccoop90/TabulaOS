@@ -358,6 +358,22 @@ class Browsing(unittest.TestCase):
             self.assertIn("/ads/track.png", [path for path, _ in asked])
             self.close()
 
+    def test_a_sign_in_comes_back_to_the_shell(self):
+        back = "com.googleusercontent.apps.123-abc:/oauth2redirect?state=s&code=4%2Fx"
+        login = '<title>Sign in</title><body style="margin: 0"><a style="display: block; height: 400px" href="/allow">Allow</a>'
+        # A server cannot bring other addresses than its own to other apps without a touch.
+        with web({"/": login, "/allow": f'<title>Wait</title><script>location.replace("{back}")</script>'}) as (address, _):
+            self.open(address)
+            self.ask("open", words=address + "/")
+            self.loaded("Sign in")
+            subprocess.run(["xdotool", "mousemove", "100", "300", "click", "1"], env=self.environment, check=True)
+            told = self.until("signed_in")
+            self.assertEqual((told["page"], told["uri"]), (1, back))
+            # Nor is it kept with what was visited.
+            self.close()
+        self.assertEqual([path for path in (self.folder / "beacon").rglob("*")
+                          if path.is_file() and b"oauth2redirect" in path.read_bytes()], [])
+
     def test_the_keyboard_learns_what_a_field_is_for(self):
         fields = [('<input value="a">', "text", False), ("<textarea></textarea>", "text", True), ('<input type="password">', "password", True),
                   ('<input type="email">', "email", True), ('<input type="search">', "search", True), ('<input inputmode="numeric">', "number", True),

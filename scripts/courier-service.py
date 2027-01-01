@@ -63,6 +63,7 @@ PICTURE_NOTICE = re.compile(
     rb"(?:\xbe|application/vnd\.wap\.mms-message\x00)", re.DOTALL)
 RING_SOUND = "/usr/share/sounds/freedesktop/stereo/phone-incoming-call.oga"
 CALL_SOUND = os.environ.get("TABULA_CALL_SOUND", "/run/tabula-audio/call")
+SENSORS = "/run/tabula-sensors/link"
 
 LIST_LIMIT = 200
 MAIL_LIMIT = 50
@@ -712,6 +713,28 @@ class Modem:
         return calls[0] if calls else None
 
 
+class Ear:
+    """Keeps the phone's sensor service (os/oneplus12/sensors) watching for the ear: it darkens the screen,
+    and keeps it from touches, while something is near it."""
+
+    def __init__(self):
+        self.link = None
+
+    def follow(self, listening):
+        if listening and not self.link:
+            self.link = socket.socket(socket.AF_UNIX)
+            self.link.settimeout(1)
+            try:
+                self.link.connect(SENSORS)
+                self.link.sendall(b"ear\n")
+            except OSError:  # Other phones have no such service.
+                self.link.close()
+                self.link = None
+        elif not listening and self.link:
+            self.link.close()
+            self.link = None
+
+
 class CallSound:
     """Has the phone's sound program (os/oneplus12/audio/call.c) carry the sound of calls. It does
     so for as long as this is connected, so the microphones never stay on without this service."""
@@ -720,6 +743,7 @@ class CallSound:
         self.courier = courier
         self.needed = self.on = False
         self.link = self.watch = self.timer = None
+        self.ear, self.held = Ear(), False
         self.forget()
 
     def forget(self):
@@ -728,6 +752,9 @@ class CallSound:
         self.asked, self.failures = None, 0
 
     def follow(self, calls):
+        # Somebody who is being called holds the phone to the ear already.
+        self.held = any(call["state"] in ("dialing", "ringing", "active") for call in calls)
+        self.follow_ear()
         needed = any(call["state"] in ("dialing", "ringing", "active", "held") for call in calls)
         if needed != self.needed:
             self.needed = needed
@@ -735,6 +762,9 @@ class CallSound:
             self.forget()
             if needed:
                 self.open()
+
+    def follow_ear(self):
+        self.ear.follow(self.held and not self.wanted["speaker"])
 
     def open(self):
         self.timer = None
@@ -762,6 +792,7 @@ class CallSound:
         if not self.link:
             raise ValueError("This call has no sound.")
         self.wanted = {**self.wanted, name: on}
+        self.follow_ear()
         if not self.asked:
             self.ask()
 
@@ -1150,7 +1181,7 @@ class Worker(threading.Thread):
         if isinstance(error, ssl.SSLCertVerificationError):
             return f"The mail server's certificate is not valid: {error.verify_message}"
         if isinstance(error, smtplib.SMTPAuthenticationError):
-            return "The mail server refused the sign-in. Check the account in Online accounts."
+            return "The mail server refused the sign-in. Check the account in Settings."
         if isinstance(error, imaplib.IMAP4.error):
             return f"The mail server refused: {error}"
         if isinstance(error, (socket.gaierror, TimeoutError, ConnectionError)):
@@ -1878,6 +1909,10 @@ class Courier:
         action = request["do"]
         if action == "refresh":
             self.refresh()
+        elif action == "zone":
+            os.environ["TZ"] = request["zone"]
+            time.tzset()
+            self.changed()
         elif action == "unlock":
             self.refresh(asked=True)
         elif action == "dial":

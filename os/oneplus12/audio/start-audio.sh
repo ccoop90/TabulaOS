@@ -64,7 +64,8 @@ done
 
 # Only the secure device node may attach to the ADSP's audio process.
 ln -sfn /dev/adsprpc-smd-secure /dev/fastrpc-adsp-secure
-if ! pgrep -x adsprpcd > /dev/null; then
+# The sensors have an adsprpcd of their own.
+if ! pgrep -f 'adsprpcd audiopd' > /dev/null; then
     LD_LIBRARY_PATH=$root/lib \
     ADSP_LIBRARY_PATH="$root/dsp;/vendor/dsp/adsp;/vendor/dsp" \
         setsid "$root/bin/adsprpcd" audiopd > /run/tabula-adsprpcd.log 2>&1 < /dev/null &

@@ -1,4 +1,4 @@
-//! The place where a note is written: a text field that a finger can scroll.
+//! The place where a note is written, or a text in Citadel: a text field that a finger can scroll.
 //!
 //! Under X11 a touchscreen looks like a mouse, and a mouse that is dragged over a text selects
 //! it. So the finger is followed here first. The field gets a tap when the finger is lifted, and
@@ -141,8 +141,10 @@ impl Widget for FolioEditor {
                 if let Some(down) = rested {
                     self.finger = Finger::Selecting { from: down.abs, moved: false };
                     self.view.handle_event(cx, &Event::MouseDown(down), scope);
-                    if let Some(mut text) = self.view.widget(cx, ids!(folio_text)).borrow_mut::<TextInput>() {
-                        text.select_word(cx);
+                    for field in [ids!(folio_text), ids!(citadel_code), ids!(citadel_body)] {
+                        if let Some(mut text) = self.view.widget(cx, field).borrow_mut::<TextInput>() {
+                            text.select_word(cx);
+                        }
                     }
                 }
                 self.view.handle_event(cx, event, scope);

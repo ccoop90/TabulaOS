@@ -14,31 +14,28 @@ packages() { # that the session, the shell, its helpers and its apps need, on De
 xserver-xorg xinit xauth x11-utils x11-xserver-utils openbox dunst wmctrl xdotool
 libx11-6 libxcursor1 libxi6 libxkbcommon0 libwayland-client0 libwayland-egl1
 dbus polkitd binutils xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk
-network-manager modemmanager bluez pulseaudio pulseaudio-utils sound-theme-freedesktop espeak-ng
+network-manager modemmanager bluez ntfs-3g pulseaudio pulseaudio-module-bluetooth pulseaudio-utils sound-theme-freedesktop espeak-ng
 python3-gi python3-qrcode python3-xapian libglib2.0-bin gir1.2-gtk-3.0
-libxtst6 at-spi2-core gir1.2-atspi-2.0 gnome-keyring gir1.2-gcr-3 gir1.2-secret-1
+libxtst6 gnome-keyring gir1.2-gcr-3 gir1.2-secret-1
 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gir1.2-gst-plugins-bad-1.0
 gstreamer1.0-x gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
 gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-libcamera gstreamer1.0-nice
 evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2
 gir1.2-ecal-2.0 gir1.2-gweather-4.0 tzdata
-gnome-online-accounts gnome-control-center
+gnome-online-accounts
 python3-sympy gir1.2-webkit2-4.1
-evince libreoffice libreoffice-gtk3 mousepad vlc
+libpoppler-glib8t64 libarchive13t64 bubblewrap libreoffice-writer libreoffice-calc libreoffice-impress
 EOF
 }
 
 files() { # each with its mode and its place
-    for name in native-app-host native-app-open volume-key-monitor \
+    for name in native-app-open volume-key-monitor \
         hardware-settings clock-service courier-service vision-service almanac-service beacon-service beacon-filters compass-service chronos-service abacus-service \
-        cumulo-service citadel-service settings-service remus-service remus_call; do
+        cumulo-service citadel-service citadel-pages citadel_box citadel_office settings-service remus-service remus_call; do
         echo "0644 scripts/$name.py $RUNTIME/$name.py"
     done
     for name in Readability.js Readability-readerable.js; do
         echo "0644 scripts/beacon/$name $RUNTIME/beacon/$name"
-    done
-    for name in gtk-3.0/gtk.css gtk-3.0/gtk-dark.css gtk-4.0/gtk.css gtk-4.0/gtk-dark.css; do
-        echo "0644 os/themes/Tabula/$name $RUNTIME/themes/Tabula/$name"
     done
     cat << EOF
 0755 os/virtual-phone/mobile-os-session.sh $LIBRARY/mobile-os-session.sh
@@ -48,7 +45,6 @@ files() { # each with its mode and its place
 0644 os/oneplus12/mobile-os-open.desktop $DEST/usr/share/applications/mobile-os-open.desktop
 0644 os/oneplus12/mobileos-mimeapps.list $DEST/etc/xdg/mobileos-mimeapps.list
 0644 os/oneplus12/mobileos-portals.conf $DEST/etc/xdg/xdg-desktop-portal/mobileos-portals.conf
-0644 os/oneplus12/org.gnome.Settings.service $DEST/usr/local/share/dbus-1/services/org.gnome.Settings.service
 0644 os/oneplus12/60-mobile-os-webkit-sandbox.conf $DEST/etc/sysctl.d/60-mobile-os-webkit-sandbox.conf
 0644 os/oneplus12/mobile-os-clock.service $DEST/etc/systemd/system/mobile-os-clock.service
 0644 os/oneplus12/mobile-os-power.rules $DEST/etc/polkit-1/rules.d/50-mobile-os-power.rules

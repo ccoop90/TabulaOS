@@ -3,6 +3,7 @@
 //! They carry live messages, queued deliveries with their acknowledgements and
 //! call signals. Voice media is not handled here.
 
+pub mod mailbox;
 pub mod relay;
 
 pub use remus_core::Identity;

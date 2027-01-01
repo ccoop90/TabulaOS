@@ -44,6 +44,7 @@ echo "version {version}" > "$2"
             f"{LIBRARY}/wifi-address": 0o755, f"{LIBRARY}/xorg-oneplus12.so": 0o644,
             f"{LIBRARY}/llvm-oneplus12.so": 0o644, f"{LIBRARY}/shm-oneplus12.so": 0o644,
             f"{LIBRARY}/wpa-oneplus12.so": 0o644,
+            f"{LIBRARY}/usb-drive": 0o755, "etc/udev/rules.d/87-tabula-drives.rules": 0o644,
             "etc/X11/xorg.conf.d/20-tabula-msm.conf": 0o644,
             "etc/NetworkManager/conf.d/90-tabula.conf": 0o644,
         }.items():

@@ -16,7 +16,7 @@ use makepad_widgets::*;
 use player::{Outcome, Player};
 use queue::{Queue, Repeat};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -285,6 +285,19 @@ impl Zephyr {
                 self.set_playing(cx, false);
             }
         }
+    }
+
+    /// Plays one file from another app. `named` is the file that it was made of, if it is not that itself.
+    pub fn play_file(&mut self, cx: &mut Cx, path: &Path, named: &Path) -> Result<(), String> {
+        let mut track = library::read(path).map_err(|error| format!("This sound cannot be played: {error}"))?;
+        if path != named {
+            track.title = named.file_stem().map_or(track.title, |name| name.to_string_lossy().into_owned());
+        }
+        self.failures = 0;
+        self.message.clear();
+        self.queue.set(vec![Arc::new(track)], 0, seed());
+        self.start(cx, 0.0, true);
+        Ok(())
     }
 
     fn set_playing(&mut self, cx: &mut Cx, playing: bool) {

@@ -100,6 +100,12 @@ start_battery() {
         [ -e /sys/class/power_supply/battery/capacity ] && break
         sleep 1
     done
+    # The ADSP looks for its sensors once, soon after its start, and needs their settings for that.
+    sensors=/usr/local/lib/tabula-sensors/bin/start-sensors
+    [ ! -x "$sensors" ] || "$sensors"
+    # Lets the USB socket take drives and headsets, and feed them.
+    usb=/sys/devices/virtual/oplus_chg/usb/otg_switch
+    [ ! -w "$usb" ] || echo 1 > "$usb"
     say "ADSP $(cat "$adsp/state"); battery $(cat /sys/class/power_supply/battery/capacity 2>&1)% $(cat /sys/class/power_supply/battery/status 2>&1)"
     ls /sys/class/power_supply
 }

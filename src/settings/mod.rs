@@ -20,6 +20,8 @@ const SURE_FOR: Duration = Duration::from_secs(4);
 const PAUSE: Duration = Duration::from_millis(300);
 /// How often a finger on a slider is followed.
 const FOLLOW: Duration = Duration::from_millis(100);
+/// A sign-in on a provider's own page may take this long. The helper waits for it even after Settings was left.
+const SIGNING_IN: Duration = Duration::from_secs(30 * 60);
 /// After a slider was let go, what the phone says may still be older.
 const SETTLE: Duration = Duration::from_millis(1500);
 
@@ -39,8 +41,13 @@ pub enum Page {
     Accounts,
     Account(String),
     AddAccount,
+    /// Signed in to on its own page. With the account that needs it again, or nothing for a new one.
+    Google(String),
+    AccountPassword(String),
+    Microsoft,
     Email,
     Nextcloud,
+    Dav,
     Clock,
     Zones,
     Storage,
@@ -59,7 +66,7 @@ impl Page {
             Self::Sound => "sound",
             Self::Display => "display",
             Self::Battery => "battery",
-            Self::Accounts | Self::Account(_) | Self::AddAccount | Self::Email | Self::Nextcloud => "accounts",
+            Self::Accounts | Self::Account(_) | Self::AddAccount | Self::Google(_) | Self::AccountPassword(_) | Self::Microsoft | Self::Email | Self::Nextcloud | Self::Dav => "accounts",
             Self::Storage => "storage",
             Self::About => "about",
             Self::Clock | Self::Zones | Self::Power => "",
@@ -80,13 +87,15 @@ pub enum Act {
     Retype,
     AccessPoint,
     AddEmail,
-    AddNextcloud,
+    /// A server that keeps calendars and contacts: what the helper calls it.
+    AddServer(&'static str),
+    AccountPassword(String),
+    GiveUp,
     Zone(String),
     Answer(bool),
     Percentage,
     Power(PowerAction),
     PowerNow,
-    Online,
     Files,
 }
 
@@ -119,8 +128,19 @@ pub enum Wish {
     /// Whether the battery's percentage is shown.
     Percentage(bool),
     Power(PowerAction),
-    OnlineAccounts,
+    /// Another time zone, for everything that tells the time.
+    Zone(String),
+    /// The page on which a provider is signed in to.
+    Visit(String),
     Files,
+}
+
+/// A sign-in that goes on in the browser.
+struct SignIn {
+    since: Instant,
+    /// How the address begins that leads back, and what it has to hold.
+    back: String,
+    state: String,
 }
 
 pub struct Settings {
@@ -142,6 +162,7 @@ pub struct Settings {
     retype: bool,
     /// Nobody knows the servers of the email address.
     servers: bool,
+    signing: Option<SignIn>,
     power: Option<PowerAction>,
     pub percentage: bool,
     sure: Option<Instant>,
@@ -175,6 +196,7 @@ impl Default for Settings {
             question: None,
             retype: false,
             servers: false,
+            signing: None,
             power: None,
             percentage: false,
             sure: None,
@@ -190,6 +212,16 @@ impl Default for Settings {
             wishes: Vec::new(),
         }
     }
+}
+
+/// Has this program, and every helper that it starts from now on, tell the time of this zone.
+pub fn use_zone(zone: &str) {
+    extern "C" {
+        fn tzset();
+    }
+    std::env::set_var("TZ", zone);
+    // SAFETY: it only reads the variable, and the C library has a lock around what it changes.
+    unsafe { tzset() }
 }
 
 /// The time zone that this start of the shell uses.
@@ -243,6 +275,10 @@ impl Settings {
 
     pub fn open(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         self.open = true;
+        if self.service.is_running() {
+            // It has waited for the browser.
+            self.tell_page();
+        }
         self.wake();
         self.show(cx, ui, Place::Keep);
     }
@@ -257,7 +293,21 @@ impl Settings {
         self.waiting.clear();
         // What it knows is old by the next time.
         self.parts.clear();
-        self.service.stop();
+        if self.signing.is_some() {
+            let _ = self.service.ask(json!({"do": "page", "name": ""}));
+        } else {
+            self.service.stop();
+        }
+    }
+
+    /// The browser has come to an address that leads back from a sign-in. Returns whether it is the one that was begun here.
+    pub fn signed_in(&mut self, address: &str) -> bool {
+        let ours = |signing: &SignIn| address.starts_with(&signing.back) && address.contains(&format!("state={}", signing.state));
+        if !self.signing.as_ref().is_some_and(ours) {
+            return false;
+        }
+        self.ask(json!({"do": "account-back", "uri": address}));
+        true
     }
 
     /// Nobody finds a password on a page that was left.
@@ -406,10 +456,15 @@ impl Settings {
                 let (address, password, name) = (text(cx, ids!(settings_address)), text(cx, ids!(settings_secret)), text(cx, ids!(settings_name)));
                 self.ask(json!({"do": "account-email", "address": address, "password": password, "name": name, "imap": servers.0, "smtp": servers.1}));
             }
-            Act::AddNextcloud => {
+            Act::AddServer(what) => {
                 let (server, user, password) = (text(cx, ids!(settings_server)), text(cx, ids!(settings_plain)), text(cx, ids!(settings_secret)));
-                self.ask(json!({"do": "account-nextcloud", "server": server, "user": user, "password": password}));
+                self.ask(json!({"do": what, "server": server, "user": user, "password": password}));
             }
+            Act::AccountPassword(id) => {
+                let password = text(cx, ids!(settings_secret));
+                self.ask(json!({"do": "account-password", "id": id, "password": password}));
+            }
+            Act::GiveUp => self.signing = None,
             Act::Zone(zone) => {
                 let words = self.words.clone();
                 self.ask(json!({"do": "zone", "zone": zone, "words": words}));
@@ -418,7 +473,6 @@ impl Settings {
             Act::Percentage => self.wishes.push(Wish::Percentage(!self.percentage)),
             Act::Power(action) => self.power = Some(action),
             Act::PowerNow => self.wishes.extend(self.power.take().map(Wish::Power)),
-            Act::Online => self.wishes.push(Wish::OnlineAccounts),
             Act::Files => self.wishes.push(Wish::Files),
         }
         self.show(cx, ui, Place::Keep);
@@ -438,13 +492,23 @@ impl Settings {
             }
             Some("ask") => self.question = Some(event["ask"].clone()).filter(|question| !question.is_null()),
             Some("servers") => self.servers = true,
+            Some("visit") => {
+                let text = |name: &str| event[name].as_str().unwrap_or_default().to_string();
+                self.signing = Some(SignIn { since: Instant::now(), back: text("back"), state: text("state") });
+                self.wishes.push(Wish::Visit(text("uri")));
+            }
             Some("done") => {
                 self.waiting.retain(|waiting| waiting != what);
                 self.note = event["note"].as_str().unwrap_or_default().to_string();
+                if what == "account-back" {
+                    self.signing = None;
+                }
                 let leaves = match (what, self.page()) {
                     ("wifi-join", Page::Network(_) | Page::Hidden) | ("wifi-forget", Page::Network(_)) => 1,
                     ("bluetooth-forget", Page::Device(_)) | ("account-remove", Page::Account(_)) | ("data", Page::AccessPoint) => 1,
-                    ("account-email" | "account-nextcloud", Page::Email | Page::Nextcloud) => 2,
+                    ("account-email" | "account-nextcloud" | "account-dav", Page::Email | Page::Nextcloud | Page::Dav) => 2,
+                    ("account-back", Page::Google(again)) => if again.is_empty() { 2 } else { 1 },
+                    ("account-password", Page::AccountPassword(_)) => 1,
                     _ => 0,
                 };
                 for _ in 0..leaves {
@@ -453,12 +517,15 @@ impl Settings {
                     self.note = note;
                 }
                 if what == "zone" {
-                    self.note = "The phone uses this time zone from its next start on.".to_string();
+                    self.wishes.push(Wish::Zone(self.zone.clone()));
                 }
             }
             Some("failed") => {
                 self.waiting.retain(|waiting| waiting != what);
                 self.note = event["note"].as_str().unwrap_or("This did not work.").to_string();
+                if what == "account-back" {
+                    self.signing = None;
+                }
                 if what == "wifi-join" && matches!(self.page(), Page::Network(_)) {
                     self.retype = true;
                 }
@@ -475,15 +542,23 @@ impl Settings {
         if stopped {
             self.waiting.clear();
             self.question = None;
+            self.signing = None;
             self.note = "This did not work. Settings begins again in a moment.".to_string();
         }
         if self.open && (stopped || !events.is_empty()) {
             self.show(cx, ui, Place::Keep);
         }
+        if !self.open && self.signing.is_none() && self.service.is_running() {
+            // The sign-in has ended while something else was on screen.
+            self.service.stop();
+        }
     }
 
     /// Once a second.
     pub fn tick(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        if self.signing.as_ref().is_some_and(|signing| signing.since.elapsed() > SIGNING_IN) {
+            self.signing = None;
+        }
         if !self.open {
             return;
         }
@@ -652,6 +727,7 @@ mod tests {
         for page in [
             Page::Main, Page::Wifi, Page::Network("4f".into()), Page::Hidden, Page::Bluetooth, Page::Device("A".into()), Page::Mobile,
             Page::AccessPoint, Page::Sound, Page::Display, Page::Battery, Page::Accounts, Page::Account("a".into()), Page::AddAccount,
+            Page::Google(String::new()), Page::AccountPassword("a".into()), Page::Microsoft, Page::Dav,
             Page::Email, Page::Nextcloud, Page::Clock, Page::Storage, Page::About, Page::Power,
         ] {
             for parts in [json!({}), json!({"wifi": null, "bluetooth": null, "mobile": null, "sound": null, "display": null,
@@ -751,6 +827,52 @@ mod tests {
         assert_eq!(settings.layout().fields.len(), 3);
         settings.servers = true;
         assert_eq!(settings.layout().fields.len(), 5);
+    }
+
+    #[test]
+    fn a_sign_in_waits_for_the_address_that_leads_back() {
+        let mut settings = on(Page::Google(String::new()), json!({}));
+        let begin = Act::Ask(json!({"do": "account-page", "provider": "google", "id": ""}));
+        assert_eq!(settings.layout().primary.unwrap().1, begin);
+        assert!(!settings.signed_in("app:/back?state=abc&code=1"));
+        settings.signing = Some(SignIn { since: Instant::now(), back: "app:/back".into(), state: "abc".into() });
+        let layout = settings.layout();
+        assert_eq!((layout.primary.unwrap().1, layout.second.unwrap().1), (begin, Act::GiveUp));
+        for other in ["app:/other?state=abc&code=1", "app:/back?state=abd&code=1", "https://example.org/?app:/back?state=abc"] {
+            assert!(!settings.signed_in(other), "{other}");
+        }
+        assert!(settings.signed_in("app:/back?state=abc&code=1"));
+    }
+
+    #[test]
+    fn a_refused_account_is_signed_in_to_the_way_it_was_before() {
+        let account = |again: &str, attention: bool| json!({"accounts": [
+            {"id": "a", "name": "anna@example.org", "provider": "P", "uses": [], "again": again, "attention": attention}]});
+        let button = |parts| on(Page::Account("a".into()), parts).layout().primary.map(|(_, act)| act);
+        assert_eq!(button(account("page", true)), Some(Act::Go(Page::Google("a".into()))));
+        assert_eq!(button(account("password", true)), Some(Act::Go(Page::AccountPassword("a".into()))));
+        assert_eq!(button(account("", true)), None);
+        assert_eq!(button(account("page", false)), None);
+        assert_eq!(on(Page::Google("a".into()), account("page", true)).layout().rows.len(), 1);
+    }
+
+    /// In a process of its own, since the other tests read the clock too.
+    #[test]
+    fn another_zone_counts_at_once() {
+        if std::env::var_os("TABULA_ZONE_TEST").is_none() {
+            let again = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "settings::tests::another_zone_counts_at_once"])
+                .env("TABULA_ZONE_TEST", "1")
+                .output()
+                .unwrap();
+            assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stdout));
+            return;
+        }
+        let hours = |zone: &str| {
+            use_zone(zone);
+            makepad_civil_time::local_or_utc(1_798_800_000).offset / 3600
+        };
+        assert_eq!(["Asia/Tokyo", "America/New_York", "Europe/Berlin"].map(hours), [9, -5, 1]);
     }
 
     #[test]

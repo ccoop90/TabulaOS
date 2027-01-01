@@ -254,11 +254,6 @@ mount() {
         for path in helpers:
             self.assertEqual(installed[f"{library}/runtime/{path.name}"],
                              (0o644, path.read_bytes()))
-        for version in ("gtk-3.0", "gtk-4.0"):
-            for name in ("gtk.css", "gtk-dark.css"):
-                self.assertEqual(
-                    installed[f"{library}/runtime/themes/Tabula/{version}/{name}"][1],
-                    (ROOT / "os/themes/Tabula" / version / name).read_bytes())
         for name in ("mobile-os-session.sh", "set-display-mode.sh"):
             self.assertEqual(installed[f"{library}/{name}"][0], 0o755)
         for name in (f"{library}/openbox.xml", f"{library}/dunstrc",
@@ -271,8 +266,6 @@ mount() {
                      "usr/share/applications/mobile-os-open.desktop"):
             self.assertIn(name, installed)
         for name, text in (
-            ("usr/local/share/dbus-1/services/org.gnome.Settings.service",
-             b"native-app-open.py --service org.gnome.Settings"),
             ("etc/sysctl.d/60-mobile-os-webkit-sandbox.conf",
              b"-kernel.apparmor_restrict_unprivileged_userns = 0"),
             # Compass may ask the modem for the position.

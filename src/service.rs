@@ -157,6 +157,11 @@ impl Service {
             .map_err(|error| format!("The service does not answer: {error}"))
     }
 
+    /// For a helper that tells the time. One that is started later has the zone from the shell.
+    pub fn tell_zone(&mut self, zone: &str) {
+        let _ = self.ask(serde_json::json!({"do": "zone", "zone": zone}));
+    }
+
     /// Ends the service in the middle of what it does. It can be started again right away.
     pub fn cut_off(&mut self) {
         if let Some(running) = &mut self.running {

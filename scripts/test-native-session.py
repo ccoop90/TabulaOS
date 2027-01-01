@@ -88,7 +88,7 @@ class SessionTests(unittest.TestCase):
         self.assertGreaterEqual(log.stat().st_blocks * 512, 1 << 20)
 
     def test_desktop_starts_without_what_it_does_not_need(self):
-        for broken in ("dbus-daemon", "chgrp", "install", "max_brightness", "dunstrc", "fallocate",
+        for broken in ("dbus-daemon", "chgrp", "max_brightness", "dunstrc", "fallocate",
                        "../local/lib/mobile-os-shell/native-storage.sh"):
             with self.subTest(broken):
                 self.setUp()
@@ -128,6 +128,24 @@ class SessionTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(log.read_text(), "listening\n")
         self.assertIn("setpriv --reuid=mobile", self.called)
+
+    def test_the_graphics_chip_draws_only_if_its_driver_loads(self):
+        self.native_session()
+        self.assertNotIn("TABULA_GRAPHICS", self.called)
+        for works in (True, False):
+            self.program("../local/lib/tabula-graphics/bin/start-graphics", "exit 0" if works else "exit 1")
+            self.assertNotIn("error: ", self.native_session().stderr)
+            self.assertEqual(f"TABULA_GRAPHICS={self.phone}/usr/local/lib/tabula-graphics " in self.called, works)
+            self.assertEqual("start-graphics settled\n" in self.called, works)
+
+    def test_bluetooth_and_nfc_start_after_the_modem(self):
+        self.put("dev/btpower", "")
+        for name in ("modem", "bluetooth", "nfc"):
+            self.program(f"../local/lib/tabula-{name}/bin/start-{name}")
+        self.program("../local/lib/mobile-os-shell/autostart.sh")
+        self.native_session()
+        started = [line.split()[1] for line in self.called.splitlines() if line.startswith("autostart.sh")]
+        self.assertEqual(started, ["modem", "bluetooth", "nfc"])
 
     def test_desktop_does_not_start_without_the_screen(self):
         self.program("xhost", "exit 1")

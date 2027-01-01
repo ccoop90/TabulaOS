@@ -22,7 +22,9 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf, GLib
 
 HERE = Path(__file__).resolve().parent
-TRANSPORT = HERE.parent / "crates/remus-native/target/debug/tabula-remus-transport"
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR") or HERE.parent / "crates/remus-native/target")
+TRANSPORT = TARGET / "debug/tabula-remus-transport"
+RELAY = HERE.parent / "apps/remus-relay"
 spec = importlib.util.spec_from_file_location("tabula_remus", HERE / "remus-service.py")
 client = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(client)
@@ -37,12 +39,15 @@ class Keyring:
     COLLECTION_DEFAULT = "default"
 
     @staticmethod
-    def password_lookup_sync(store, _attributes, _cancellable):
-        return store.value
+    def password_lookup_sync(store, attributes, _cancellable):
+        return store.value if attributes is None else store.others.get(attributes["identity"])
 
     @staticmethod
-    def password_store_sync(store, _attributes, _collection, _label, value, _cancellable):
-        store.value = value
+    def password_store_sync(store, attributes, _collection, _label, value, _cancellable):
+        if attributes is None:
+            store.value = value
+        else:
+            store.others[attributes["identity"]] = value
         return True
 
     class Service:
@@ -66,7 +71,14 @@ class MemoryStore(client.IdentityStore):
         self.schema = self
         self.attributes = None
         self.value = value
+        self.others = {}
+        self.is_locked = False
+        self.asked = 0
         self.lock = threading.RLock()
+
+    def locked(self):
+        self.asked += 1
+        return self.is_locked
 
     def _locked(self):
         return self.lock
@@ -211,13 +223,14 @@ class FakeVoiceCall:
 class Person(client.Remus):
     """A service with what the shell would show of it."""
 
-    def __init__(self, private):
+    def __init__(self, private, quiet=False):
         self.events = []
         self.notices = []
         self.lines = []
         self.posts = []
-        super().__init__(MemoryStore(private), str(TRANSPORT), self.show, lambda *notice: self.notices.append(notice))
-        self.refresh_identity()
+        store = private if isinstance(private, MemoryStore) else MemoryStore(private)
+        super().__init__(store, str(TRANSPORT), self.show, lambda *notice: self.notices.append(notice))
+        self.refresh_identity(quiet=quiet)
 
     def show(self, event, data=None):
         self.events.append(event if data is None else (event, data))
@@ -240,16 +253,20 @@ class Person(client.Remus):
 @unittest.skipUnless(TRANSPORT.is_file(), "the transport has not been built")
 class DirectMessagingTest(unittest.TestCase):
     def setUp(self):
-        self.first = self.person("03" + "00" * 31)
-        self.second = self.person("09" + "00" * 31)
+        self.first = self.person(self.private_key("03"))
+        self.second = self.person(self.private_key("09"))
         self.wait_for(lambda: self.first.identity and self.second.identity)
         for owner, what in ((client, "ask_screen"), (client.Remus, "play_ring")):
             fake = patch.object(owner, what, lambda *_args: None)
             fake.start()
             self.addCleanup(fake.stop)
 
-    def person(self, private):
-        person = Person(private)
+    @staticmethod
+    def private_key(start):
+        return start + "00" * 31
+
+    def person(self, private, quiet=False):
+        person = Person(private, quiet)
         self.addCleanup(self.pump)
         self.addCleanup(person.close)
         return person
@@ -866,6 +883,310 @@ class DirectMessagingTest(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "No active connection"):
             self.first.write_command({"action": "send", "text": "test"})
         self.first.process = None
+
+
+class LocalRelay:
+    """The relay of this repository on this computer, with a certificate that only the tests know."""
+
+    def __init__(self, directory, mailbox):
+        self.directory = Path(directory)
+        certificate, key, keystore = (str(self.directory / name) for name in ("ca.pem", "key.pem", "relay.p12"))
+        for command in (
+                ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
+                 "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-keyout", key, "-out", certificate],
+                ["openssl", "pkcs12", "-export", "-name", "remus", "-in", certificate, "-inkey", key, "-out", keystore,
+                 "-passout", "pass:test-only"],
+                ["javac", "-d", str(self.directory / "build"), *(str(path) for path in RELAY.glob("*.java")
+                                                                if not path.name.endswith("Test.java"))]):
+            subprocess.run(command, capture_output=True, check=True, timeout=60)
+        with socket.create_server(("127.0.0.1", 0)) as probe:
+            self.port = probe.getsockname()[1]
+        self.messages = self.directory / "mailbox"
+        environment = {"PATH": os.environ["PATH"], "REMUS_RELAY_ROOM": "00" * 32,
+                       "REMUS_RELAY_KEYSTORE_PASSWORD": "test-only", "REMUS_AUTO_TURN_SECRET": "11" * 32}
+        if mailbox:
+            environment["REMUS_MAILBOX_DIR"] = str(self.messages)
+        self.log = open(self.directory / "log", "w+b")
+        self.process = subprocess.Popen(
+            ["java", "-Xmx128m", "-cp", str(self.directory / "build"), "RemusRelay", "127.0.0.1", str(self.port), keystore],
+            env=environment, stdout=self.log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 20
+        while b"listening" not in (self.directory / "log").read_bytes():
+            if self.process.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError((self.directory / "log").read_text())
+            time.sleep(0.05)
+        self.address = f"localhost:{self.port}"
+        self.certificate = certificate
+
+    def close(self):
+        self.process.terminate()
+        self.process.wait(timeout=10)
+        self.log.close()
+
+
+class WithRelay(DirectMessagingTest):
+    """Two people and a relay."""
+    MAILBOX = True
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.relay = LocalRelay(cls.folder.name, cls.MAILBOX)
+        cls.addClassCleanup(cls.relay.close)
+
+    def setUp(self):
+        make_context, certificate = ssl.create_default_context, self.relay.certificate
+        for owner, name, value in (
+                (client.ssl, "create_default_context", lambda: make_context(cafile=certificate)),
+                (client, "LIVELY_SECONDS", 0.3), (client, "QUIET_SECONDS", 0.3), (client, "UNLOCK_SECONDS", 0.1),
+                (client, "MEET_SECONDS", 0.2), (client, "NO_MAILBOX_SECONDS", 0.5)):
+            fake = patch.object(owner, name, value)
+            fake.start()
+            self.addCleanup(fake.stop)
+        super().setUp()
+
+    @staticmethod
+    def private_key(_start):
+        """The relay does not forget, so each test has people of its own."""
+        return client.secrets.token_hex(32)
+
+    def waiting(self):
+        """What the relay keeps for the two."""
+        return sorted(path for person in (self.first, self.second) for path in self.relay.messages.glob(person.identity + "*.msg"))
+
+    def use_relay(self, person):
+        person.take({"do": "servers", "relay": self.relay.address, "turn": "127.0.0.1"})
+
+    def leave(self, person):
+        person.close()
+        self.pump()
+
+    def come_back(self, person, looks_at=None, quiet=False):
+        """The same person after a restart of the phone: only the keyring is left."""
+        person = self.person(person.store, quiet)
+        self.use_relay(person)
+        if looks_at:
+            self.wait_for(lambda: person.identity)
+            person.look_at(looks_at)
+        return person
+
+
+for inherited in [name for name in dir(DirectMessagingTest) if name.startswith("test_")]:
+    setattr(WithRelay, inherited, None)  # They are not repeated.
+
+
+needs_relay = unittest.skipUnless(
+    TRANSPORT.is_file() and shutil.which("java") and shutil.which("javac") and shutil.which("openssl"),
+    "needs the transport, a JDK and openssl")
+
+
+@needs_relay
+class MailboxTest(WithRelay):
+    def known_to_each_other(self):
+        first_key, second_key = self.save_contacts()
+        for person in (self.first, self.second):
+            self.use_relay(person)
+        self.wait_for(lambda: self.first.postbox.named and self.second.postbox.named)
+        self.assertEqual(self.first.state()["mailbox"], "ready")
+        return first_key, second_key
+
+    def test_a_message_reaches_someone_who_is_away_although_nobody_is_ever_there_together(self):
+        first_key, second_key = self.known_to_each_other()
+        self.leave(self.second)
+        self.send(self.first, "Meet me at the bridge")
+        self.wait_for(lambda: self.first.messages() == "You (sent): Meet me at the bridge\n")
+        self.assertEqual(self.first.status, "")
+        item, = self.waiting()
+        self.assertNotIn(b"bridge", item.read_bytes())
+        self.leave(self.first)
+
+        # It is still known to be sent after a restart, and is not left there twice.
+        self.first = self.come_back(self.first, second_key)
+        self.wait_for(lambda: self.first.messages() == "You (sent): Meet me at the bridge\n")
+        self.leave(self.first)
+
+        self.second = self.come_back(self.second)
+        self.wait_for(lambda: self.second.notices)
+        self.assertEqual(self.second.notices, [("Remus", "New message from First")])
+        self.assertEqual(self.second.unread[first_key], 1)
+        self.assertEqual([item["text"] for item in self.second.store.history(first_key)], ["Meet me at the bridge"])
+        # Now the receipt waits instead.
+        self.wait_for(lambda: self.waiting() and self.waiting() != [item])
+        self.wait_for(lambda: not self.second.store.pending_messages(first_key)[0])
+        self.leave(self.second)
+
+        self.first = self.come_back(self.first, second_key)
+        self.wait_for(lambda: self.first.messages() == "You (delivered): Meet me at the bridge\n")
+        self.wait_for(lambda: not self.waiting())
+        self.assertEqual(self.first.store.pending_messages()[0], [])
+
+    def test_a_message_is_shown_once_although_it_comes_again_and_both_ways(self):
+        first_key, second_key = self.known_to_each_other()
+        puts = []
+        ask = self.first.postbox.ask
+
+        def count(relay, operation, **fields):
+            puts.append(operation)
+            return ask(relay, operation, **fields)
+        # The receipts are lost for a while, so the message is left at the relay again and again.
+        with patch.object(client, "MAILBOX_RETRY_MS", 0), patch.object(self.first.postbox, "ask", count), \
+                patch.object(self.first.store, "acknowledge_message", lambda *_: False):
+            self.send(self.first, "Once")
+            self.wait_for(lambda: puts.count("put") >= 4)
+        self.connect()
+        self.wait_for(lambda: self.first.messages() == "You (delivered): Once\n")
+        self.send(self.second, "Twice?")
+        self.wait_for(lambda: "Contact: Twice?" in self.first.messages())
+        self.wait_for(lambda: not self.waiting() and not self.first.store.pending_messages()[0])
+        self.assertEqual([item["text"] for item in self.second.store.history(first_key)], ["Once", "Twice?"])
+        self.assertEqual(self.second.messages(), "Contact: Once\nYou (delivered): Twice?\n")
+
+    def test_many_messages_arrive_in_order(self):
+        first_key, _ = self.known_to_each_other()
+        self.leave(self.second)
+        texts = [f"Message {number}" for number in range(6)]
+        for text in texts:
+            self.send(self.first, text)
+        self.wait_for(lambda: len(self.waiting()) == len(texts))
+        self.second = self.come_back(self.second)
+        self.wait_for(lambda: len(self.second.store.history(first_key)) == len(texts))
+        self.assertEqual([item["text"] for item in self.second.store.history(first_key)], texts)
+        self.wait_for(lambda: self.first.messages() == "".join(f"You (delivered): {text}\n" for text in texts))
+        self.wait_for(lambda: not self.waiting())
+
+    def test_someone_who_has_not_saved_us_gets_nothing_until_they_do(self):
+        first_key, second_key = self.first.identity, self.second.identity
+        self.first.save_contact("Second", second_key)
+        self.first.look_at(second_key)
+        for person in (self.first, self.second):
+            self.use_relay(person)
+        self.send(self.first, "Hello")
+        self.wait_for(lambda: self.first.state()["contacts"][0]["unlisted"])
+        self.assertEqual(self.first.messages(), "You (queued): Hello\n")
+        self.assertEqual(self.waiting(), [])
+        self.second.save_contact("First", first_key)
+        self.wait_for(lambda: self.second.postbox.named == [first_key])
+        self.first.postbox.later.clear()  # It would wait for half a minute.
+        self.wait_for(lambda: self.first.messages() == "You (delivered): Hello\n")
+        self.assertFalse(self.first.state()["contacts"][0]["unlisted"])
+
+    def test_a_locked_keyring_is_left_alone_until_something_else_opens_it(self):
+        first_key, second_key = self.known_to_each_other()
+        self.leave(self.second)
+        self.send(self.first, "Good morning")
+        self.wait_for(lambda: self.waiting())
+        store = self.second.store
+        store.is_locked = True
+        read = []
+        state = store._load_state
+        with patch.object(store, "_load_state", lambda: read.append(1) or state()):
+            self.second = self.come_back(self.second, quiet=True)
+            self.wait_for(lambda: self.second.ready)
+            time.sleep(0.5)
+            self.pump()
+            self.assertEqual((self.second.locked, self.second.identity, read), (True, "", []))
+            self.assertEqual(self.second.happened("state")[-1]["status"], "")
+            store.is_locked = False
+            self.wait_for(lambda: self.second.notices)
+            self.assertEqual(self.second.identity, second_key)
+            # If it is locked again, nothing asks for it either.
+            store.is_locked = True
+            asked = store.asked
+            self.wait_for(lambda: store.asked >= asked + 2)  # Whatever went on has ended.
+            read.clear()
+            self.wait_for(lambda: store.asked >= asked + 5)
+            self.assertEqual(read, [])
+
+    def test_what_android_leaves_there(self):
+        first_key, second_key = self.known_to_each_other()
+        self.second.look_at()
+        now = int(time.time() * 1000)
+
+        def leave(kind, data, created=now):
+            item_id = client.secrets.token_hex(16)
+            payload = struct.pack(">IB16sQH", client.OFFLINE_PAYLOAD_MAGIC, kind, bytes.fromhex(item_id), created, len(data))
+            sealed = self.first.run_transport_action(
+                "seal_offline", recipient_key=second_key, plaintext=(payload + data).hex())
+            answer = self.first.postbox.ask(
+                self.first.postbox.relay, "put", recipient=second_key, id=item_id, ciphertext=sealed["ciphertext"])
+            self.assertEqual(answer["answer"], "done")
+
+        leave(client.OFFLINE_CALL_TYPE, b"")
+        leave(client.OFFLINE_CALL_CANCEL_TYPE, bytes(16))
+        leave(client.OFFLINE_MESSAGE_TYPE, b"Too old", now - client.MESSAGE_RETENTION_MS)
+        leave(99, b"From a later version")
+        leave(client.OFFLINE_MESSAGE_TYPE, b"Hello")
+        self.wait_for(lambda: self.second.store.history(first_key))
+        self.wait_for(lambda: len(self.waiting()) == 1)  # Only what a later version may read.
+        self.assertEqual([item["text"] for item in self.second.store.history(first_key)], ["Hello"])
+        call, message = self.second.notices
+        self.assertIn("First tried to call you, ", call[1])
+        self.assertEqual(message, ("Remus", "New message from First"))
+
+
+@needs_relay
+class RelayWithoutMailboxTest(WithRelay):
+    """What Tabula's own relay is so far."""
+    MAILBOX = False
+
+    def test_the_contacts_are_not_told_and_messages_go_when_both_are_there(self):
+        first_key, second_key = self.save_contacts()
+        asked = []
+        ask = self.first.postbox.ask
+        with patch.object(self.first.postbox, "ask", lambda relay, what, **fields: asked.append(what) or ask(relay, what, **fields)):
+            for person in (self.first, self.second):
+                self.use_relay(person)
+            self.wait_for(lambda: self.first.state()["mailbox"] == "none")
+            self.wait_for(lambda: len(asked) >= 2)  # It may have got one meanwhile.
+            self.send(self.first, "Wait for me")
+            self.assertIn("Connect to deliver it", self.first.status)
+        self.assertEqual(set(asked), {"fetch"})
+        self.assertEqual(self.first.messages(), "You (queued): Wait for me\n")
+
+        relay = {"do": "relay", "address": self.relay.address, "turn": "127.0.0.1"}
+        self.first.take({**relay, "peer": second_key})
+        self.wait_for(lambda: self.first.process is not None)
+        self.second.take({**relay, "peer": first_key})
+        self.wait_for(lambda: self.first.messages() == "You (delivered): Wait for me\n")
+
+        # A connection that is lost comes back, also after a restart.
+        self.first.process.kill()
+        self.wait_for(lambda: self.first.process is None)
+        self.assertEqual(self.first.state()["session"]["again"], True)
+        self.wait_for(lambda: self.first.connected and self.second.connected)
+        self.wait_for(lambda: "meeting" in self.second.store.others.get("delivery", ""))
+        self.leave(self.second)
+        self.second = self.come_back(self.second, first_key)
+        self.wait_for(lambda: self.first.connected and self.second.connected and self.second.contact_version)
+        self.send(self.second, "I am back")
+        self.wait_for(lambda: "Contact: I am back" in self.first.messages())
+
+        # Until someone ends it.
+        for person in (self.first, self.second):
+            person.take({"do": "end"})
+        self.wait_for(lambda: self.first.process is None and self.second.process is None)
+        time.sleep(0.5)
+        self.pump()
+        self.assertIsNone(self.first.state()["session"])
+        self.assertIsNone(self.first.process)
+
+    def test_another_connection_takes_the_place_of_one_that_waits(self):
+        first_key, second_key = self.save_contacts()
+        self.first.store.save_contact("Third", "12" * 32)
+        self.first.refresh_contacts()
+        relay = {"do": "relay", "address": self.relay.address, "turn": "127.0.0.1"}
+        self.first.take({**relay, "peer": "12" * 32})
+        self.wait_for(lambda: self.first.process is not None)
+        self.first.take({**relay, "peer": second_key})
+        self.wait_for(lambda: self.first.peer == second_key)
+        self.first.take({"do": "listen", "peer": second_key, "address": "127.0.0.1:0"})
+        self.wait_for(lambda: self.first.listening_address is not None)
+        self.assertIsNone(self.first.meeting)
+        self.join()
+        self.wait_for(lambda: self.first.connected and self.second.connected)
+        self.first.take({**relay, "peer": "12" * 32})
+        self.assertIn("There is a connection already", self.first.status)
 
 
 if __name__ == "__main__":

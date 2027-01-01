@@ -47,8 +47,11 @@ SWIPE = 80
 # These say who sent a link to whom, and the page does not need them.
 TRACKING = re.compile(r"utm_\w+|fbclid|gclid|gclsrc|dclid|gbraid|wbraid|msclkid|yclid|twclid|ttclid|igshid|"
                       r"mc_eid|mkt_tok|_hsenc|_hsmi|vero_id|oly_enc_id|oly_anon_id|s_cid", re.IGNORECASE)
-# Other apps open these. The last one brings a sign-in back to GNOME Online Accounts.
-ELSEWHERE = ("mailto", "tel", "sms", "goa-oauth2")
+# Other apps open these.
+ELSEWHERE = ("mailto", "tel", "sms")
+# An address like this brings a sign-in back to Settings. The code in it is a secret: it goes to the shell
+# and nowhere else.
+SIGNED_IN = re.compile(r"com\.googleusercontent\.apps\.[\w-]+", re.IGNORECASE)
 # Where https is rare, and nobody between here and there.
 LOCAL_PATTERNS = [
     "^http://[^./]+[/:]", "^http://[^/]+\\.local[/:]", "^http://[^/]+\\.home\\.arpa[/:]",
@@ -500,9 +503,13 @@ class Page:
         action = decision.get_navigation_action()
         uri = action.get_request().get_uri()
         scheme = uri.partition(":")[0].lower()
+        if SIGNED_IN.fullmatch(scheme):
+            decision.ignore()
+            tell("signed_in", page=self.number, uri=uri)
+            return True
         if scheme in ELSEWHERE:
             decision.ignore()
-            if action.is_user_gesture() or scheme == "goa-oauth2":
+            if action.is_user_gesture():
                 try:
                     Gio.AppInfo.launch_default_for_uri(uri, None)
                 except GLib.Error as error:
@@ -994,6 +1001,10 @@ class Beacon:
         # These do not need the web.
         if what == "settings":
             self.settings(request)
+            return
+        if what == "zone":
+            # Pages that are opened from now on have it.
+            os.environ["TZ"] = request["zone"]
             return
         if what == "place":
             self.place(request.get("bounds"))
