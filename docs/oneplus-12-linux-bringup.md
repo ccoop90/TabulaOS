@@ -4325,6 +4325,13 @@ Since 2026-12-31 the keyboard is Tabula's own (`src/keyboard/`). Before that it 
 [Onboard](https://launchpad.net/onboard), which the sections below still name where they
 tell what was tested then. A phone that still has Onboard can lose it.
 
+Its first version read a drawn word only when the finger set off at once. A finger that
+rested on the first letter for a quarter of a second and then went slowly got the long
+press's other characters instead: "hello there we going home" became "-5 we &-" on the phone.
+Now a finger on its way does not count as resting, a word begins after 30 units (of a key's
+48) instead of 42, and a finger that leaves the other characters draws after all. The same
+slow strokes, sent through the touchscreen's device, then gave all five words.
+
 The shell starts itself a second time, as `mobile-os-shell --keyboard FOLDER`, so that
 typing goes on while the shell draws, and a fault in one does not end the other. They talk in
 lines of JSON over the standard input and output. The shell tells the kind of the field,

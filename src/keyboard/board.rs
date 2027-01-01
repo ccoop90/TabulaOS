@@ -17,7 +17,13 @@ const REPEAT_WORDS: Duration = Duration::from_millis(190);
 const WORDS_AFTER: u32 = 22;
 const FRAME: Duration = Duration::from_millis(16);
 /// A finger that has gone this far draws a word.
-const DRAWS: f32 = 42.0;
+const DRAWS: f32 = 30.0;
+/// A finger that was down so shortly and went no further has tapped after all.
+const SLIPS: (Duration, f32) = (Duration::from_millis(120), 42.0);
+/// A finger that goes further than this is on its way: it does not rest on its key.
+const RESTS: f32 = 6.0;
+/// A finger that is so far from the characters over its key wanted to draw.
+const LEAVES: f32 = 36.0;
 /// Of a finger's way on the space bar for each letter that the cursor goes.
 const CURSOR: f32 = 11.0;
 const WORD_ERASE: f32 = 34.0;
@@ -141,6 +147,9 @@ struct Finger {
     id: u64,
     start: Point,
     at: Point,
+    down: Instant,
+    /// Where it rests, and since when.
+    rest: Point,
     since: Instant,
     way: Vec<Point>,
     on: On,
@@ -419,7 +428,7 @@ impl Board {
             On::Nothing => doing = Doing::Done,
             _ => {}
         }
-        self.fingers.push(Finger { id, start: at, at, since: now, way: vec![at], on, doing });
+        self.fingers.push(Finger { id, start: at, at, down: now, rest: at, since: now, way: vec![at], on, doing });
     }
 
     fn go(&mut self, id: u64, at: Point, now: Instant) {
@@ -438,6 +447,9 @@ impl Board {
         match &mut finger.doing {
             Doing::Tap => {
                 finger.way.push(at);
+                if (at.0 - finger.rest.0).hypot(at.1 - finger.rest.1) > RESTS && now < finger.since + HOLD {
+                    (finger.rest, finger.since) = (at, now);
+                }
                 match act {
                     Some(Act::Letter(_)) if draws => {
                         if far > DRAWS {
@@ -468,6 +480,13 @@ impl Board {
                 }
             }
             Doing::Choose { texts, place, left, wide, .. } => {
+                finger.way.push(at);
+                let right = *left + *wide * texts.len() as f32;
+                let below = matches!(finger.on, On::Key(key) if at.1 > key.area.y + key.area.h + LEAVES);
+                if matches!(act, Some(Act::Letter(_))) && draws && (at.0 < *left - LEAVES || at.0 > right + LEAVES || below) {
+                    finger.doing = Doing::Draw;
+                    return;
+                }
                 *place = (((at.0 - *left) / *wide).max(0.0) as usize).min(texts.len() - 1);
             }
             Doing::Cursor(last) => {
@@ -505,7 +524,11 @@ impl Board {
     fn end(&mut self, id: u64, at: Point, now: Instant) {
         self.go(id, at, now);
         let Some(place) = self.fingers.iter().position(|finger| finger.id == id) else { return };
-        let finger = self.fingers.remove(place);
+        let mut finger = self.fingers.remove(place);
+        let far = |way: &[Point]| way.iter().any(|at| (at.0 - finger.start.0).hypot(at.1 - finger.start.1) > SLIPS.1);
+        if finger.doing == Doing::Draw && now < finger.down + SLIPS.0 && !far(&finger.way) {
+            finger.doing = Doing::Tap;
+        }
         match finger.doing {
             Doing::Tap => match finger.on {
                 On::Key(key) => self.press(key, finger.start, now),
@@ -671,7 +694,7 @@ impl Board {
             match (&finger.doing, &finger.on) {
                 (Doing::Tap, on) => {
                     let long = if matches!(on, On::Offer(_)) { HOLD_LONGER } else { HOLD };
-                    if now < finger.since + long || (finger.at.0 - finger.start.0).hypot(finger.at.1 - finger.start.1) > DRAWS * 0.6 {
+                    if now < finger.since + long || (finger.at.0 - finger.start.0).hypot(finger.at.1 - finger.start.1) > DRAWS {
                         continue;
                     }
                     let (texts, area) = match on {
@@ -1338,6 +1361,106 @@ mod tests {
         assert_eq!(hand.text, "Hwllo");
         hand.tap(Act::Space);
         assert_eq!(hand.text, "Hello ");
+    }
+
+    /// Draws a word as a hand does: it waits and creeps before it sets off, slows down at each
+    /// letter, misses it, cuts the corner and trembles. `slow` is the time for the width of a key.
+    fn glide(hand: &mut Hand, word: &str, waits: u64, slow: f32, slip: f32, seed: &mut u32) {
+        let mut chance = || {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (*seed >> 8) as f32 / (1 << 23) as f32 - 1.0
+        };
+        let corners: Vec<Point> = word
+            .chars()
+            .map(|letter| hand.middle(Act::Letter(letter)))
+            .map(|(x, y)| (x + chance() * slip * KEY, y + chance() * slip * KEY))
+            .collect();
+        let mut way = Vec::new();
+        let mut from = corners[0];
+        for step in 0..waits / 8 {
+            way.push((from.0 + step as f32 * 0.25, from.1));
+        }
+        from = way.last().copied().unwrap_or(from);
+        for &to in &corners[1..] {
+            let far = (to.0 - from.0).hypot(to.1 - from.1);
+            let steps = ((60.0 + slow * far / KEY) / 8.0).max(2.0) as usize;
+            for step in 1..=steps {
+                let time = step as f32 / steps as f32;
+                let share = time * time * time * (10.0 - 15.0 * time + 6.0 * time * time);
+                way.push((from.0 + (to.0 - from.0) * share, from.1 + (to.1 - from.1) * share));
+            }
+            from = to;
+        }
+        for place in 3..way.len().saturating_sub(3) {
+            let near = &way[place - 3..place + 4];
+            way[place] = (near.iter().map(|at| at.0).sum::<f32>() / 7.0, near.iter().map(|at| at.1).sum::<f32>() / 7.0);
+        }
+        for (place, at) in way.iter().enumerate() {
+            let at = (at.0 + chance() * 0.5, at.1 + chance() * 0.5);
+            hand.now += Duration::from_millis(8);
+            hand.board.touch(1, if place == 0 { Phase::Begin } else { Phase::Move }, at, hand.now);
+            hand.board.tick(hand.now);
+        }
+        hand.board.touch(1, Phase::End, *way.last().unwrap(), hand.now);
+        hand.apply();
+        hand.now += Duration::from_millis(300);
+    }
+
+    #[test]
+    fn a_hesitant_finger_can_draw_too() {
+        let mut seed = 7;
+        for height in ["low", "normal", "tall"] {
+            for (waits, slow) in [(0, 40.0), (0, 120.0), (100, 80.0), (200, 100.0), (250, 200.0)] {
+                let (mut right, mut all) = (0, 0);
+                let mut wrong = Vec::new();
+                for text in ["we are going to the store", "please call me when you get home", "what time is dinner tonight",
+                             "see you there in ten minutes", "was the weather good today", "that sounds great thanks"] {
+                    let mut hand = Hand::new(Kind::Text);
+                    hand.board.settings = Settings::from_value(&serde_json::json!({"height": height}));
+                    hand.board.lay_out();
+                    for word in text.split(' ') {
+                        glide(&mut hand, word, waits, slow, 0.25, &mut seed);
+                    }
+                    for (meant, got) in text.split(' ').zip(hand.text.split(' ').chain(std::iter::repeat("-"))) {
+                        all += 1;
+                        if got.to_lowercase() == meant {
+                            right += 1;
+                        } else {
+                            wrong.push(format!("{meant}: {got}"));
+                        }
+                    }
+                }
+                println!("{height}, waits {waits} ms, {slow} ms a key: {right} of {all} {wrong:?}");
+                assert!(right + 2 >= all);
+            }
+        }
+    }
+
+    #[test]
+    fn a_finger_that_leaves_the_other_characters_draws() {
+        let mut hand = Hand::new(Kind::Text);
+        let way: Vec<Point> = "hello".chars().map(|letter| hand.middle(Act::Letter(letter))).collect();
+        hand.touch(1, Phase::Begin, way[0]);
+        hand.waits(500);
+        assert!(matches!(hand.board.fingers[0].doing, Doing::Choose { .. }));
+        for pair in way.windows(2) {
+            for step in 1..=12 {
+                let part = step as f32 / 12.0;
+                hand.touch(1, Phase::Move, (pair[0].0 + (pair[1].0 - pair[0].0) * part, pair[0].1 + (pair[1].1 - pair[0].1) * part));
+            }
+        }
+        hand.touch(1, Phase::End, way[4]);
+        assert_eq!(hand.text, "Hello");
+    }
+
+    #[test]
+    fn a_quick_slip_is_still_a_tap() {
+        let mut hand = Hand::new(Kind::Text);
+        let (x, y) = hand.middle(Act::Letter('h'));
+        hand.touch(1, Phase::Begin, (x, y));
+        hand.touch(1, Phase::Move, (x + 20.0, y));
+        hand.touch(1, Phase::End, (x + 36.0, y));
+        assert_eq!(hand.text, "H");
     }
 
     /// Types a text with fingers that miss the middle of a key by `scatter` keys, and returns how
