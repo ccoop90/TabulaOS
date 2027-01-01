@@ -24,7 +24,7 @@ slot, and that is where TabulaOS is. It can destroy TabulaOS and your files in i
 - [OS specification sheet](docs/mobile-os-spec-sheet.md)
 - [OnePlus 12 bring-up and safety gates](docs/oneplus-12-linux-bringup.md)
 
-## What works on the OnePlus 12 (2026-12-30)
+## What works on the OnePlus 12 (2026-12-31)
 
 | Part | State |
 | --- | --- |
@@ -33,7 +33,7 @@ slot, and that is where TabulaOS is. It can destroy TabulaOS and your files in i
 | Speaker, music, volume keys | Work |
 | Calls with sound, and texts | Work over LTE. Tried with one carrier |
 | Mobile data, the ringing tone, alarms, lighting a dark screen for a call or an alarm, switching off | Written, not tried on the phone yet |
-| Cameras | The front camera and the main back camera gave photos and videos in a trial by hand, with Android's driver and camera service in a sealed corner of Tabula. The service that gives them to Vision runs on the phone, and both cameras have come on through it. Vision's own camera page is not confirmed there yet. See [the cameras](docs/oneplus-12-linux-bringup.md#the-cameras) |
+| Cameras | The front camera and the main back camera work in Vision, with Android's driver and camera service in a sealed corner of Tabula. Videos have sound, in step with the picture. See [the cameras](docs/oneplus-12-linux-bringup.md#the-cameras) |
 | Headphones, Bluetooth, NFC, positioning | Not tried yet |
 | Standby, screen lock, encryption of the storage | Missing |
 
@@ -576,7 +576,7 @@ On Ubuntu/Mint, install the Home clients with:
 sudo apt-get install thunar gnome-maps gnote gnome-calculator \
   epiphany-browser evolution-data-server gnome-online-accounts \
   gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
-  gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+  gir1.2-gst-plugins-base-1.0 gstreamer1.0-x gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
   gstreamer1.0-plugins-ugly gstreamer1.0-libav \
   gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
 ```

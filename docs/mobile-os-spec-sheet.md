@@ -3,7 +3,7 @@
 **Status:** Development prototype. It runs natively on its developer's OnePlus 12, but is
 not ready for a phone that somebody needs.
 
-**Snapshot:** 2026-12-29.
+**Snapshot:** 2026-12-31.
 
 TabulaOS is a portrait-oriented Linux phone OS. Its shell is built in Rust with Makepad.
 It has its own apps for calls, texts, email, contacts, photos, videos, the camera and
@@ -21,7 +21,7 @@ works on the OnePlus 12.
 | Userspace | Native Linux; no Android framework, Android apps, or Android system services |
 | Phone rootfs | Ubuntu 24.04 packages, started by TabulaOS's own `/init` (`os/oneplus12/native-init.c`) instead of systemd. `build-rootfs.sh` makes a Debian trixie archive with systemd, which has not run on the phone |
 | Kernel | Android-derived 6.1 kernel with the phone's own driver modules |
-| Display session | X11 with Openbox for the contained native apps and Onboard keyboard, 1440 x 3168 at 90 Hz on the phone, drawn by the processor (Mesa llvmpipe). Cage-only Wayland does not support this integration |
+| Display session | X11 with Openbox for the contained native apps and Onboard keyboard, 1440 x 3168 at 90 Hz on the phone, drawn by the processor (Mesa llvmpipe), and only where something has changed. Cage-only Wayland does not support this integration |
 | Audio and connectivity services | PulseAudio, NetworkManager and ModemManager work on the phone. BlueZ has not been tried there |
 | Test environment | ARM64 QEMU virtual phone, exercised at 448 x 1000; emulated hardware is not evidence of physical-phone compatibility |
 
@@ -181,10 +181,9 @@ and removed with their picture.
 **Camera:** Vision takes photos into `Pictures/Camera` and records videos with sound into
 `Videos/Camera`. It uses the cameras that a phone's own camera service offers, and
 otherwise any camera that GStreamer finds through libcamera or V4L2. It stops when
-another page or app takes the screen, and completes a recording first. This passed with
-pretended cameras and sound only. **On the OnePlus 12 two cameras gave photos and videos
-in a trial by hand, and both have come on through the service that gives them to Vision;
-Vision's own camera page is not confirmed on the phone yet**
+another page or app takes the screen, and completes a recording first. Vision's service
+shows what the camera sees in a window of its own over the page, so the shell does not have
+to paint it. **On the OnePlus 12 the front camera and the main back camera work in Vision**
 (see [the cameras](oneplus-12-linux-bringup.md#the-cameras)). There is no flash, focus,
 zoom or exposure control.
 
@@ -215,7 +214,7 @@ zoom or exposure control.
 | Start | After three starts that did not reach Home, the phone goes to its bootloader instead of trying again. With a boot image from 2026-12-29 or later, which has not run on the phone yet, it does so also after three crashes soon after Home, and it checks its file system at every start |
 | Drivers | The phone's own kernel modules, firmware and calibration files, which are not in this repository |
 | Protection of the phone | The partitions with its identity are read-only while the modem runs. The loudspeakers do not play without the amplifiers' feedback. Sound or the modem is left out of the next start if it crashed the phone |
-| Cameras | Android's own driver and camera service, read from slot B. The service runs in a sealed corner: its own file tree and processes, no network, no modem, only the camera devices, few privileges, and none of the files that the phone maker's drivers put into `/proc`. Ran on the phone in this form with both cameras |
+| Cameras | Android's own driver and camera service, read from slot B. The service runs in a sealed corner: its own file tree and processes, no network, no modem, only the camera devices, few privileges, and none of the files that the phone maker's drivers put into `/proc`. Both cameras work in Vision |
 | Missing | A driver for the graphics chip, open drivers for the cameras, standby, a screen lock, encryption of the storage, and an updater |
 
 See [OnePlus 12 Linux bring-up](oneplus-12-linux-bringup.md) for detailed

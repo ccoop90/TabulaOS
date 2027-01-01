@@ -3585,6 +3585,7 @@ Problems seen on the phone, and what fixed them:
 | Wi-Fi login times out | wpa_supplicant 2.10 expects the driver's login type in the other byte order | `wpa-oneplus12.c` |
 | No Wi-Fi device | This phone's driver reads `wlan/WCNSS_qcom_cfg.ini`, not Qualcomm's usual path. It also asks the modem, which is not started, for the Wi-Fi address. | `wifi-address.c`, `native-hardware.sh`, `tabula-network.conf` |
 | Most apps do not open | Home tiles ignored any tap longer than half a second, and each frame took over a second. Slight movement also turned a tap into a scroll. | `src/main.rs`; `button.rs` and `scroll_bar.rs` in `makepad/widgets/core/src` |
+| Buttons ignore the finger for a while, and then work again | Seen on 2026-12-31. The screen bends around its sides, where the hand that holds the phone touches it. X11 gives programs without touch support only the first finger, so with one resting there no tap reached the shell: 0 of 30 in a test with touches sent through the touchscreen device | `touch-oneplus12.c` keeps back a finger that lands on the outer 2.7 mm until it moves, which is a swipe, or soon leaves, which is a tap. One that stays is never passed on: 100 of 100 taps then arrived. The owner has not tried it yet |
 | Apps draw line by line | Xorg waited for the panel after every batch of drawing | `xorg-oneplus12.c` sends pictures from its own thread |
 
 The kernel refuses atomic display changes to programs whose name starts with an
@@ -3701,6 +3702,12 @@ anything. The bundle holds what cannot be in this repository:
   calibration. It refuses to play without the amplifiers' voltage and current
   feedback, which the speaker protection needs. `call.c` belongs to the same program;
   see [the sound of calls](#the-sound-of-calls).
+- `record.c`, in the same program too, gives Vision the sound for its videos. Whoever connects
+  to `/run/tabula-audio/microphone` gets what two microphones hear, in packets of 20 ms with
+  the time of their first sample. The microphones are on only while somebody is connected. A
+  call ends a recording's sound, and none begins during a call. PulseAudio has no microphone on
+  this phone. The videos of the test runs on 2026-12-31 had sound from beginning to end, and the
+  owner confirmed that evening that it is in step with the picture, and that calls still work.
 - `fastrpc-downstream.c` connects the open FastRPC library to the vendor kernel.
 - `audio_pkt_dlkm` must load with gprbus `drivers_autoprobe` off and be bound once.
   Unbinding it loses the DSP's replies until the phone restarts.
@@ -3940,6 +3947,41 @@ Not there yet, or not tried:
 - The proximity sensor. The screen stays on at the ear, so a cheek can press a button.
 - Headphones and Bluetooth in a call, and callers who hide their number.
 
+### Drawing with the processor
+
+No driver for the graphics chip runs on Tabula, so Mesa paints with the processor (llvmpipe). A
+whole screen has 4.6 million pixels, and until 2026-12-31 all of them were painted and copied for
+every change, even when only a button lit up. That made the buttons of every app slow to respond.
+Slow processor speeds were not the cause: all cores run at full speed all the time.
+
+- **Only what has changed is painted** (`makepad/platform/src/os/linux/repaint.rs`). A window
+  remembers what its last picture was painted from. If its buffer still holds that picture
+  (`EGL_EXT_buffer_age`), the next one paints only the parts where something else is drawn now.
+  In every case of doubt the window is painted whole, as it always is with `MAKEPAD_PAINT_WHOLE=1`.
+- **Pictures reach the X server through shared memory** (`os/oneplus12/shm-oneplus12.c`). Mesa,
+  cairo and GStreamer use System V shared memory for that, which Android's kernel does not have,
+  so every picture of 18 MB went through a socket: 10.4 ms each. The library, which
+  `native-session.sh` loads into the programs of the desktop, gives them memory in a file without
+  a name, and gives the X server the file: 2.2 ms. Where the kernel has such memory of its own,
+  the library leaves the work to it.
+- **The shaders do less for each pixel.** Values that are the same for a whole rectangle are not
+  worked out anew for each of its pixels (`flat` in `shader_glsl.rs`), invisible backgrounds are
+  gone, and the large clock is kept as a picture.
+- **The camera's preview is not painted by the shell at all.** To enlarge thirty pictures a second
+  took the shell 2.8 of the eight cores, about 3.5 with all the rest. After two minutes the
+  processor had 92 to 96 degrees Celsius, and the sensor nearest to the skin 51. So Vision's
+  service opens a window within the shell's, over the empty place on the page, and GStreamer
+  enlarges the pictures and copies them there (`Finder` in `scripts/vision-service.py`). That
+  takes 0.8 of a core with everything that the camera needs, at the same thirty pictures: 56 to 68
+  degrees after two minutes, and 38 at the skin. The window asks for no touches, so the shell gets
+  them. It goes the moment the page does. Without X11 the shell paints the preview as before.
+
+Measured on the phone on 2026-12-31 with simulated touches: a button of the camera page begins to
+change 1 to 3 ms after the finger comes down, and the page has its new look 6 to 17 ms after the
+finger lifts. Before, the pictures of the preview kept it waiting.
+
+A video that is played in Vision still goes through the shell's painting.
+
 ### Text with thousands of different characters
 
 Makepad keeps the pictures of characters in one store, which holds about 5,300 of them at
@@ -3960,9 +4002,9 @@ Courier draws only the part of a long email or text that is on the screen (`piec
 **The front camera and the main camera on the back gave photos and videos on 2026-12-30, in a
 trial by hand. The parts that give them to the Vision app are on the phone since that day. The
 first opening of the camera in Vision restarted the phone, and so did the second: a helper of
-udev had opened a camera device while its driver was loading. That is repaired, and both
-cameras have since come on through the installed service, with a test program in Vision's
-place. Vision's own camera page is not confirmed on the phone yet.**
+udev had opened a camera device while its driver was loading. That is repaired, and since
+2026-12-31 the owner uses both cameras in Vision: "camera works". It was slow, and its videos had
+no sound. What was done about both has been measured on the phone, and waits for the owner's word.**
 
 No open driver knows this phone's camera sensors and its image processor. Android's driver and
 Android's camera service do, so Tabula uses both as the phone's own Android has them, read from
@@ -3995,18 +4037,25 @@ At the first request after a start of the phone, `camera-steps` does this:
    modem have finished starting, loads the four drivers and waits for the stabilizer check to
    end (see the rules below). They stay loaded until the phone restarts.
 
-At every request, `stream` makes sure that the cameras' devices are still root's alone and then
-runs the corner until Vision lets go of the camera, and `release` detaches the partitions again.
+At a request, `corner` makes sure that the cameras' devices are still root's alone and starts the
+corner. `tabula-camera serve` runs in it and takes one request for a camera after the other.
+Vision lets go of a camera by closing its end of the pipe: `tabula-camera` then closes the camera.
 
-Vision lets go by closing its end of the pipe: `tabula-camera` then closes the camera, and the
-corner ends by itself. When a call begins or the phone is switched off, `stream` is asked to end
+Android's camera service needs some seconds to start, so **the corner stays for five minutes after
+its last camera**. No camera is on meanwhile. The other camera, or the same one again, then shows
+its first picture after a quarter to a third of a second. Before that use, `look` sees again
+that the devices are root's alone and that the kernel has reported no fault. When Vision opens, it
+asks for the corner ahead (`{"do": "prepare"}`), which starts only if the drivers are loaded
+already. After the five minutes the corner ends, and `release` detaches the partitions again.
+
+When a call begins or the phone is switched off, `corner` is asked to end
 (TERM). It asks `tabula-camera` to close the camera, and ends the corner itself only if that is
 still there ten seconds later. Such a request can come twice at almost the same moment: when the
 phone is switched off, its start program asks every program, and the service asks its step. The
 shell (dash) then gives the command that is just ending, in what it does about the first
 request, the exit status from before that request. A test that held looked failed that way, and
 the step never asked anything of its corner: about once in ten thousand times on a PC, with two
-requests one right after the other. So what `stream` does about a request decides nothing by an
+requests one right after the other. So what `corner` does about a request decides nothing by an
 exit status (`case` in place of `[ ... ] ||`), and `test-camera-steps.py` sends the second
 request at a chosen moment: before each command of what the step does about the first.
 
@@ -4047,8 +4096,10 @@ request at a chosen moment: before each command of what the step does about the 
 - `persist.vendor.camera.disableCVPDriver=1`. Otherwise a step of the preview for motion analysis
   opens `/dev/cvp`, whose driver Tabula does not load, and every frame comes back as an error.
 - `persist.vendor.camera.enableNCSService=0`. Otherwise the service tries for 36 seconds at each
-  start to reach the phone's motion sensors over QRTR. With it, the service answers about four
-  seconds after its start.
+  start to reach the phone's motion sensors over QRTR.
+- The service asks a helper on the sensor processor for its list of cameras. The corner keeps that
+  processor away, and the helper's library waited two seconds before it said that there is no such
+  helper. `preload.c` says so at once.
 - The phone maker's configuration says how faces are found in the preview. For every camera but
   the front one that is a kind that runs on the compute processor, which Tabula leaves off: the
   service ended itself at the first frame of a back camera ("BITML init failed, fatal!"). So the
@@ -4058,10 +4109,11 @@ request at a chosen moment: before each command of what the step does about the 
 - The objects that the service calls back must carry the mark of Android's vendor half
   (`-DBINDER_STABILITY_SUPPORT` and `include/android/binder_stability.h`). Without it every call
   back is refused.
-- The service takes a request only at the pace of its frames, and never holds as many as it says
-  it can. `tabula-camera` sends one, looks at the pictures that have come, and sends the next.
-- The service ends itself when its caller has gone ("abort the provider"). That is its way, so
-  the corner is started for each use of a camera and ends with it.
+- The service takes a request only at the pace of its frames, and lets the caller wait until then.
+  `tabula-camera` sends the requests from a thread of their own. When one thread did both, finished
+  pictures waited behind the next request, two then came at once, and one of them was lost.
+- The service ends itself when its caller has gone ("abort the provider"). So `tabula-camera` stays
+  as long as the corner does.
 - Android's camera libraries name three of the phone maker's entries in `/proc`. `cam_kern_fb`
   is the camera driver's: they report faults there, to a program that Tabula does not run. In the
   corner it is the null device, which takes what is written and gives nothing back, as the real
@@ -4074,17 +4126,17 @@ into every program of the corner, gives them out after those of Android's `build
 | File | Purpose |
 | --- | --- |
 | `tabula-android.c` | The launcher. `mount` attaches the partitions of slot B, `drivers` and `firmware` load driver modules from there and let the kernel find firmware files, `run` runs a program in the corner, and `release` detaches everything |
-| `preload.c` | Stands in for what a running Android offers its programs: the properties, SELinux and the log |
+| `preload.c` | Stands in for what a running Android offers its programs: the properties, SELinux, the log and the answer about the helper above |
 | `proc-kept.h` | The entries of `/proc` that the corner keeps |
 | `seal.c` | Tries from inside what the corner must refuse, and says "seal: holds" only if everything was refused. None of its attempts could change anything if one were allowed |
-| `tabula-camera.cpp` | Our camera program. `list` says the cameras, `frames` takes some and says what they hold, and `stream` writes frames until its reader leaves or it is asked to stop. It never uses the flash |
+| `tabula-camera.cpp` | Our camera program. `list` says the cameras, `frames` takes some and says what they hold, `stream` writes frames until its reader leaves or it is asked to stop, and `serve` stays for one camera after the other. It never uses the flash |
 | `corner-start.sh` | Runs in the corner: starts Android's services, then our program |
 | `properties` | The three settings above |
 | `android-files.sha256` | The checksums of the 25 files of Android |
-| `camera-steps.sh` | The steps `check`, `drivers`, `stream` and `release` |
+| `camera-steps.sh` | The steps `check`, `drivers`, `corner`, `look` and `release` |
 | `86-tabula-camera.rules` | A udev rule that keeps the cameras' devices root's alone from the moment they appear |
 | `60-persistent-v4l.rules` | Holds no rule. In `/etc/udev/rules.d` it takes the place of udev's own file of that name, whose helper opens every new video device |
-| `camera-service.py` | The service for Vision. It runs the steps, hands over the pipe, and switches the camera off |
+| `camera-service.py` | The service for Vision. It runs the steps, hands over the pipe, switches the camera off, and ends the corner when nobody has used it for five minutes |
 | `build-camera.sh` | Builds the bundle on a PC with Android's NDK. Its head says what else it needs |
 | `install-camera.sh` | Installs all of it from the bundle (`TABULA_CAMERA=/path/to/bundle` for `install-native.sh`). It loads no driver and starts nothing |
 
@@ -4210,16 +4262,30 @@ started, for the back camera, as Vision's service does.
 - An hour later the same program asked for the front camera, with the drivers still loaded:
   thirty frames again, the first one 5.5 seconds after the request, and no fault of the kernel.
 
+**Quicker, on 2026-12-31.** That morning the owner used the camera page and found it slow to load
+and slow to switch, and its videos silent. Each change since then had a supervised run on the phone
+before it was left for use there, with Vision's service and on Vision's page, and none of them had
+a fault of the kernel. The test's photos and videos were deleted unseen.
+
+| From the request to the first picture | Before | Now |
+| --- | --- | --- |
+| First camera after a start of the phone | 11.8 s | 5.5 and 6.6 s |
+| The other camera, or the page again within five minutes | 7.6 s | 0.23 to 0.34 s |
+
+- The preview shows an even thirty pictures a second, where it was 18 to 23.
+- In the last run's videos all pictures lie 27 to 40 ms apart, with sound from beginning to end.
+- A picture is 39 to 58 ms old when `tabula-camera` hands it on. The recording moves its sound by
+  50 ms so that lips and words agree, and the owner finds that they do.
+- The corner ended by itself five minutes after the last camera.
+
 What has not run on the phone:
 
-- Vision's own camera page: the picture on the screen, a photo and a video from there. In the
-  runs above a test program stood in Vision's place.
 - A request in the first two minutes after a start, when `drivers` waits for sound and the
   modem. The word about a stabilizer check that has not ended. The note at an ordinary restart
   while the drivers load. The camera going off when a call begins. These passed their tests on
   a PC with stand-ins.
 - The four other cameras, a photo in the sensor's full size (a photo is a frame of the stream),
-  sound in a video, and what a camera that is on does to a call.
+  and what a camera that is on does to a call.
 
 Not there: focus by touch, zoom, the flash and a choice of exposure.
 
