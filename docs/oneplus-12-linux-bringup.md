@@ -2393,6 +2393,10 @@ talks to the service itself over QRTR, with `qmi.py` of the modem's helpers. Wha
   Compass sets 4 again when it stops.
 - After that the engine came on and reported every second. Indoors it listed 38 satellites and heard three
   of them at 22 to 30 dB-Hz. A position needs four.
+
+X11's pointer follows only the first finger. For two-finger zoom, Compass opens a second connection to the
+X server while its map is shown and listens to XInput's raw touch events (`src/compass/pinch.rs`).
+
 GNOME Contacts is no longer installed. A phone that still has it also keeps
 `/usr/local/share/dbus-1/services/org.gnome.Contacts.service`, whose request is
 now refused, so nothing can open it outside the shell.

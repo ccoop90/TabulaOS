@@ -37,13 +37,14 @@ pub enum Turn {
     Ferry,
     /// A stop on the way, by its number.
     Stop(u8),
+    Arrive,
     ArriveLeft,
     ArriveRight,
 }
 
 impl Turn {
     pub fn arrives(self) -> bool {
-        matches!(self, Turn::ArriveLeft | Turn::ArriveRight)
+        matches!(self, Turn::Arrive | Turn::ArriveLeft | Turn::ArriveRight)
     }
 }
 
@@ -960,7 +961,7 @@ impl World {
 }
 
 /// Which part of a route uses the roads of another one.
-fn shared_part(known: &Route, other: &Route) -> f64 {
+pub fn shared_part(known: &Route, other: &Route) -> f64 {
     let roads: std::collections::HashSet<RoadId> = known.roads.iter().map(|(_, road)| *road).collect();
     let ends = other.roads.iter().skip(1).map(|(at, _)| *at).chain([other.length()]);
     let same: f64 = other.roads.iter().zip(ends).filter(|((_, road), _)| roads.contains(road)).map(|((at, _), end)| end - at).sum();
@@ -968,7 +969,7 @@ fn shared_part(known: &Route, other: &Route) -> f64 {
 }
 
 /// Puts a leg behind the legs before it. Where they meet is stop number `stop`.
-fn joined(mut route: Route, leg: Route, stop: u8) -> Route {
+pub fn joined(mut route: Route, leg: Route, stop: u8) -> Route {
     let (metres, seconds) = (route.length(), route.time());
     if let Some(end) = route.steps.last_mut() {
         end.turn = Turn::Stop(stop);

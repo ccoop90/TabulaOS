@@ -229,8 +229,26 @@ site and a few real ones. On the OnePlus 12 a page that the phone served to itse
 pictures scrolled at 35 to 47 pictures a second. Real sites, touch and signing in to online
 accounts through Beacon are not verified there.
 
-**Maps and directions:** Compass needs a map on the phone first; none is installed. It lists the
-regions that Geofabrik cuts out of OpenStreetMap, fetches the data of the chosen one, checks it
+**Maps and directions:** Compass opens on a live map, at the user's position once it is known, and until
+then where the map was last or at the part of the world that the clock is set to. Nothing has to be
+downloaded first. With **LIVE MAP AND SEARCH** on, as it is at first, it asks these servers, and none
+needs an account or a key:
+
+| Server | For | What it learns |
+|---|---|---|
+| OpenFreeMap | the map, in vector tiles | which part is looked at |
+| Photon (komoot) | search, and the address of a spot | the words, and roughly where the map is |
+| Overpass | kinds of places, opening hours, telephone | the place that is tapped, or where is searched |
+| Valhalla (FOSSGIS) | ways by car, bicycle and on foot, speed limits | where a way begins, stops and ends |
+| Transitous | public transport, only when TRANSIT is chosen | the beginning, the end and the time, and this project's address |
+
+Each of them also sees the internet address. They are free services that ask for fair use, so Compass
+asks Valhalla at most once in 1.1 seconds, sends only the last of several quick searches, and keeps up to
+250 MB of the map for 20 days. Before TabulaOS is given to more people, it needs servers of its own or
+contracts. With the switch off, or without a connection, Compass uses the regions on the phone and the
+parts of the live map that were seen before. FORGET THE PARTS I LOOKED AT deletes those.
+
+**Regions for offline use** are made on the phone. Compass lists the regions that Geofabrik cuts out of OpenStreetMap, fetches the data of the chosen one, checks it
 against its published MD5 sum, makes the map from it, and deletes the download. On a PC with two
 cores, 12 MB of a dense city took 1.3 seconds and became 9 MB; an artificial 144 MB took 21 seconds.
 Making a map needs about nine times the download in memory, so a region that the free memory
@@ -248,16 +266,16 @@ go on from one map into the next. Up to three are offered. A way can have nine s
 into the best order as the crow flies, and avoid tolls, motorways and ferries. While a way is
 followed, the map turns with the user, turns are announced in English, and lanes, exit numbers, the
 speed and its limit are shown where the data has them. A new way is found four seconds after the user
-has left the old one. This goes on behind other apps, and Home's slate shows the next turn. X11
-passes on one finger only, so there is no pinch: a double tap, a double tap with a slide, and two
-buttons zoom.
+has left the old one. This goes on behind other apps, and Home's slate shows the next turn. Two fingers
+zoom and move the map; X11's pointer follows only one, so Compass listens to the touches itself while the
+map is shown. A double tap, a double tap with a slide, and two buttons zoom too. Distances are in
+miles where the clock's zone says so, until the user chooses.
 
 **Live traffic** is off until the user enters a key of their own for TomTom. Then TomTom gets the ways
 by car that are looked at, and every four minutes the rest of the one that is driven with up to two
 others. Compass shows where it is slow, looks for a way around it, and offers a faster one if it saves
 two minutes. The key lies in `compass/compass.json`, which only the user can read. **Public transport**
-is off until the user turns it on. Then Transitous gets the beginning, the end and the time of each
-journey that is asked for, and the place whose departures are. Its policy wants open-source,
+comes from Transitous, for each journey or place whose departures are asked for. Its policy wants open-source,
 non-commercial projects that publish their code under an open licence; TabulaOS has assigned none
 to its own code yet, so until then this is for light testing only. It also wants to be asked before
 more than about 720 journeys a day.
@@ -267,9 +285,10 @@ buses and trains, and no colour of traffic on roads beside the way.
 
 The position comes from the modem's satellite receiver through ModemManager, once a second, and
 only while the map is on screen or a way is being followed. Other programs are not told of it, and the modem
-locks the receiver again when Compass stops. While it is open, the network still may not use it. No position, way or search is written to the disk or a log, and but for the two services
-above, none leaves the phone; what was searched for is forgotten when Compass is left.
-`compass/compass.json` in the shell's data folder keeps the saved places, the settings and the key. Geofabrik learns which region is fetched, and when.
+locks the receiver again when Compass stops. While it is open, the network still may not use it. No position, way or search is written to the disk or a log, and but for the
+services above, none leaves the phone; what was searched for is forgotten when Compass is left.
+`compass/compass.json` in the shell's data folder keeps the saved places, the settings, the key, and to
+about a kilometre where the map was last. `compass/tiles` holds the parts of the live map. Geofabrik learns which region is fetched, and when.
 
 Building, painting, searching, finding the way and guidance passed on a PC with real data of
 Utrecht, Monaco, Baltimore, Andorra and Liechtenstein and a pretended receiver and library. Of 200 ways through Utrecht, 198 were the same after the city was cut

@@ -27,12 +27,22 @@ kinds! {
     CITY = 64; SMALL_CITY = 65; VILLAGE = 66; SUBURB = 67; HAMLET = 68; PEAK = 69;
     STATION = 70; HOSPITAL = 71; FUEL = 72; CHARGING = 73; PHARMACY = 74; POLICE = 75; PARKING = 76;
     HOTEL = 77; FOOD = 78; SHOP = 79; MONEY = 80; SIGHT = 81; SCHOOL = 82; TOILET = 83; CAMP = 84;
-    GREEN = 85; OTHER = 86;
+    GREEN = 85; OTHER = 86; LAKE = 87; AIRPORT = 88; STOP = 89; HOUSE = 90; COUNTRY = 91; STATE = 92;
     STREET_NAME = 100;
 }
 
 pub fn is_settlement(kind: u8) -> bool {
-    (CITY..=HAMLET).contains(&kind)
+    (CITY..=HAMLET).contains(&kind) || matches!(kind, COUNTRY | STATE)
+}
+
+/// Which names come first if there is not room for all.
+pub fn order(kind: u8) -> u8 {
+    match kind {
+        COUNTRY => 0,
+        STATE => 1,
+        AIRPORT | LAKE => PEAK,
+        kind => kind,
+    }
 }
 
 /// What a kind is called on the screen.
@@ -60,6 +70,12 @@ pub fn name_of(kind: u8) -> &'static str {
         TOILET => "Toilet",
         CAMP => "Camp site",
         GREEN => "Park",
+        LAKE => "Water",
+        AIRPORT => "Airport",
+        STOP => "Stop",
+        HOUSE => "Address",
+        COUNTRY => "Country",
+        STATE => "Region",
         STREET_NAME => "Street",
         _ => "Place",
     }

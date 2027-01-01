@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests scripts/compass-service.py against a pretended map library and a pretended modem."""
 from email.utils import formatdate
+import gzip
 import hashlib
 import http.server
 import importlib.util
@@ -144,6 +145,59 @@ class Live(http.server.BaseHTTPRequestHandler):
                  "realTime": True, "headsign": "Harbour", "routeShortName": "4", "routeColor": "0055AA", "duration": 300,
                  "intermediateStops": [{}, {}], "legGeometry": line,
                  "alerts": [{"headerText": "Lift broken", "descriptionText": "x"}, {"headerText": "Lift broken"}]}]}]})
+
+
+class World(http.server.BaseHTTPRequestHandler):
+    """What the service needs of the servers for the live map, places and ways."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def setup(self):
+        super().setup()
+        self.server.lines += 1
+
+    def answer(self, value, code=200):
+        body = value if isinstance(value, bytes) else json.dumps(value).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        server, parts = self.server, urllib.parse.urlsplit(self.path)
+        query = dict(urllib.parse.parse_qsl(parts.query))
+        server.asked.append((parts.path, query, None, self.headers["User-Agent"]))
+        if server.broken:
+            return self.answer({}, 503)
+        if parts.path == "/planet":
+            return self.answer({"tiles": [f"{server.base}/{server.week}/{{z}}/{{x}}/{{y}}.pbf"]})
+        if parts.path.endswith(".pbf"):
+            week, _, _, y = parts.path[1:].split("/")
+            if week != server.week:
+                return self.answer({}, 404)
+            time.sleep(server.pause)
+            return self.answer(b"plain" if y == "1.pbf" else gzip.compress(parts.path.encode()))
+        place = {"properties": {"name": query.get("q", "House")}, "geometry": {"coordinates": [9.5, 47.0]}}
+        self.answer({"features": [place]})
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        server = self.server
+        server.asked.append((self.path, {}, body, self.headers["User-Agent"]))
+        if self.path == "/tags":
+            question = dict(urllib.parse.parse_qsl(body))["data"]
+            near = [{"type": "node", "lat": 47.0 + step / 1000, "lon": 9.5, "tags": {"name": f"{step}"}} for step in (3, 1, 2)]
+            if '["name"=' in question:
+                return self.answer({"elements": [{"tags": {"name": "x"}}, {"tags": {"name": "x", "phone": "+1"}}]})
+            return self.answer({"elements": near * 4 if "around:8000" in question or ",47.1" in question else near[:1]})
+        if self.path == "/trace_attributes":
+            return self.answer({"edges": [{"begin_shape_index": 0, "speed_limit": 50}, {"begin_shape_index": 4, "speed_limit": 50},
+                                          {"begin_shape_index": 9, "speed_limit": 255}, {"begin_shape_index": 11}]})
+        if json.loads(body).get("costing") == "bicycle":
+            return self.answer({"error_code": 442, "error": "No path could be found for input"}, 400)
+        self.answer({"trip": {"legs": []}})
 
 
 class Library(http.server.ThreadingHTTPServer):
@@ -423,6 +477,122 @@ class LiveTest(ServiceTest):
         self.assertEqual((one["line"], one["late"], one["track"], one["live"]), ("4", 4, "2", True))
 
 
+class WorldTest(ServiceTest):
+    def setUp(self):
+        super().setUp()
+        self.world = http.server.ThreadingHTTPServer(("127.0.0.1", 0), World)
+        self.world.daemon_threads = True
+        self.world.asked, self.world.broken, self.world.week, self.world.pause, self.world.lines = [], False, "week1", 0, 0
+        self.world.base = base = f"http://127.0.0.1:{self.world.server_port}"
+        threading.Thread(target=self.world.serve_forever, daemon=True).start()
+        self.addCleanup(self.world.server_close)
+        self.addCleanup(self.world.shutdown)
+        self.servers = {"TABULA_COMPASS_TILES": base + "/planet", "TABULA_COMPASS_PLACES": base,
+                        "TABULA_COMPASS_TAGS": base + "/tags", "TABULA_COMPASS_WAYS": base}
+
+    def word(self, action, **more):
+        self.ask(action, **more)
+        word = self.wait("word")
+        self.assertEqual((word["do"], word["id"]), (action, more["id"]))
+        return word
+
+    def tile(self, *place):
+        level, x, y = place
+        return self.maps / "tiles" / str(level) / str(x) / f"{y}.mvt"
+
+    def until(self, ready):
+        end = time.monotonic() + WAIT
+        while not ready():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.01)
+
+    def test_tiles_are_fetched_once_and_kept(self):
+        self.start(**self.servers)
+        tiles = [[3, x, y] for x in range(5) for y in range(5)]
+        self.ask("tiles", tiles=tiles)
+        self.assertTrue(self.wait("online")["is"])
+        self.wait("tiles")
+        self.until(lambda: all(self.tile(*tile).exists() for tile in tiles))
+        self.assertEqual(gzip.decompress(self.tile(3, 2, 3).read_bytes()), b"/week1/3/2/3.pbf")
+        self.assertEqual(gzip.decompress(self.tile(3, 2, 1).read_bytes()), b"plain")
+        self.assertLessEqual(self.world.lines, 7)
+        self.assertEqual({agent for *_, agent in self.world.asked}, {"TabulaCompass/1.0"})
+        before = len(self.world.asked)
+        self.assertEqual(before, 26)
+        # What is there is not asked for, unless it is old. Nonsense is not asked for at all.
+        os.utime(self.tile(3, 0, 0), (1, 1))
+        self.ask("tiles", tiles=[[3, 9, 0]])
+        self.ask("tiles", tiles=tiles)
+        self.until(lambda: self.tile(3, 0, 0).stat().st_mtime > 1)
+        self.assertEqual(len(self.world.asked), before + 1)
+        # A new week's world has a new address.
+        self.world.week = "week2"
+        self.ask("tiles", tiles=[[4, 1, 2]])
+        self.until(self.tile(4, 1, 2).exists)
+        self.assertIn(b"week2", gzip.decompress(self.tile(4, 1, 2).read_bytes()))
+        self.ask("forget")
+        self.until(lambda: not (self.maps / "tiles").exists())
+
+    def test_only_the_last_list_counts_and_a_lost_connection_is_told(self):
+        self.world.pause = 0.05
+        self.start(**self.servers)
+        self.ask("tiles", tiles=[[9, x, 7] for x in range(300)])
+        self.wait("tiles")
+        self.ask("tiles", tiles=[[10, 5, 5]])
+        self.until(self.tile(10, 5, 5).exists)
+        self.assertLess(len(self.world.asked), 60)
+        self.world.shutdown()
+        self.world.server_close()
+        self.ask("find", id=1, words="castle", at=[47.0, 9.5])
+        self.assertFalse(self.wait("online", lambda event: not event["is"])["is"])
+        self.assertEqual(self.wait("word")["message"], "There is no connection.")
+
+    def test_the_oldest_tiles_go(self):
+        self.start(TABULA_COMPASS_TILE_ROOM="300", **self.servers)
+        old = self.tile(1, 0, 0)
+        old.parent.mkdir(parents=True)
+        for number in range(6):
+            file = old.with_name(f"{number}.mvt")
+            file.write_bytes(b"x" * 100)
+            os.utime(file, (number + 1, number + 1))
+        compass.TILE_ROOM, room = 300, compass.TILE_ROOM
+        self.addCleanup(setattr, compass, "TILE_ROOM", room)
+        tiles = compass.Tiles.__new__(compass.Tiles)
+        tiles.folder = self.maps / "tiles"
+        tiles.tidy()
+        self.assertEqual(sorted(file.name for file in old.parent.iterdir()), ["4.mvt", "5.mvt"])
+
+    def test_places_are_found(self):
+        self.start(**self.servers)
+        # Only the last of several quick questions is asked.
+        for number, words in enumerate(["ca", "cas", "castle"]):
+            self.ask("find", id=number, words=words, at=[47.02, 9.51])
+        word = self.wait("word")
+        self.assertEqual((word["id"], word["words"], word["places"][0]["properties"]["name"]), (2, "castle", "castle"))
+        query = [query for path, query, *_ in self.world.asked if path == "/api/"]
+        self.assertEqual([(one["q"], one["lat"]) for one in query], [("castle", "47.02")])
+        self.assertEqual(self.word("here", id=5, at=[47.0, 9.5])["place"]["properties"]["name"], "House")
+        # Around a spot it looks farther away if there is too little, and the nearest come first.
+        found = self.word("kind", id=6, kind="fuel", at=[47.0, 9.5])["places"]
+        self.assertEqual([one["tags"]["name"] for one in found], ["1"] * 4 + ["2"] * 4 + ["3"] * 4)
+        self.assertEqual(len(self.word("kind", id=7, kind="food", along=[[47.0, 9.5], [47.1, 9.5]])["places"]), 12)
+        self.assertEqual(self.word("facts", id=8, name='The "Inn"', at=[47.0, 9.5])["tags"]["phone"], "+1")
+        question = urllib.parse.parse_qs(self.world.asked[-1][2])["data"][0]
+        self.assertIn('["name"="The \\"Inn\\""]', question)
+        self.assertIn("message", self.word("kind", id=9, kind="nothing", at=[47.0, 9.5]))
+
+    def test_ways_and_signs_are_asked_at_the_servers_pace(self):
+        self.start(**self.servers)
+        begun = time.monotonic()
+        self.assertEqual(self.word("ways", id=1, question={"costing": "auto"})["answer"], {"trip": {"legs": []}})
+        self.assertEqual(self.word("ways", id=2, question={"costing": "bicycle"})["code"], 442)
+        limits = self.word("limits", id=3, parts=[[7, "abc"]])
+        self.assertGreater(time.monotonic() - begun, 2 * compass.PAUSE - 0.1)
+        self.assertEqual((limits["first"], limits["limits"]), (7, [[0, 50], [9, 0]]))
+        self.world.broken = True
+        self.assertIn("busy", self.word("find", id=4, words="x", at=[47.0, 9.5])["message"])
+
+
 class SentenceTest(unittest.TestCase):
     def test_only_whole_sentences_with_a_fix_count(self):
         good = sentence("GNGGA,1,3351.0,S,15112.6,W,1,05,,1,M,1,M,,")
@@ -600,6 +770,7 @@ for name in dir(ServiceTest):
     if name.startswith("test_"):
         setattr(ModemTest, name, None)
         setattr(LiveTest, name, None)
+        setattr(WorldTest, name, None)
 
 if __name__ == "__main__":
     unittest.main()

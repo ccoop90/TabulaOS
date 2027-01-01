@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Tabula Compass's service: gets maps, asks the modem where the phone is, and speaks. If the user
-has turned them on, it also asks for live traffic and for public transport.
+"""Tabula Compass's service: gets the live map, places and ways from servers, asks the modem where
+the phone is, and speaks. It also gets whole regions for use without a connection.
 
 Usage: compass-service.py FOLDER SHELL
 
-Maps are made on the phone, by the shell itself, from the OpenStreetMap extracts that Geofabrik
-offers. FOLDER keeps them as `<region>.map`. The shell writes one JSON object per line to standard
+Tiles of the live map (OpenFreeMap) are kept in FOLDER/tiles. Places come from Photon and Overpass,
+ways from FOSSGIS' Valhalla, all with the data of OpenStreetMap. Maps of whole regions are made on the
+phone, by the shell itself, from the extracts that Geofabrik offers. FOLDER keeps them as `<region>.map`. The shell writes one JSON object per line to standard
 input and reads the same from standard output.
 
 A position goes to the shell: not to a file, not to the log, and other programs are not
-told of it. Live traffic (TomTom) gets the way that it is asked about, and public transport
-(Transitous) where a journey begins and ends. Nothing is sent to either unless the shell asks.
+told of it. A server learns only what the shell asks it for. Live traffic (TomTom) gets the way that it
+is asked about, and public transport (Transitous) where a journey begins and ends.
 """
+import collections
 import contextlib
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import gzip
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -43,6 +47,10 @@ RECEIVER = os.environ.get("TABULA_COMPASS_NMEA")
 MODEM = os.environ.get("TABULA_MODEM", "/usr/local/lib/tabula-modem/bin")
 TRAFFIC = os.environ.get("TABULA_COMPASS_TRAFFIC", "https://api.tomtom.com")
 TRANSIT = os.environ.get("TABULA_COMPASS_TRANSIT", "https://api.transitous.org")
+TILES = os.environ.get("TABULA_COMPASS_TILES", "https://tiles.openfreemap.org/planet")
+PLACES = os.environ.get("TABULA_COMPASS_PLACES", "https://photon.komoot.io")
+TAGS = os.environ.get("TABULA_COMPASS_TAGS", "https://overpass-api.de/api/interpreter")
+WAYS = os.environ.get("TABULA_COMPASS_WAYS", "https://valhalla1.openstreetmap.de")
 AGENT = {"User-Agent": "TabulaCompass/1.0"}
 # Only Transitous wants to know whom to write to.
 CONTACT = {"User-Agent": "TabulaCompass/1.0 (+https://github.com/ccoop90/TabulaOS)"}
@@ -59,6 +67,21 @@ RESERVE = 500_000_000
 MEMORY = 9.5
 REGION = re.compile(r"[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)*")
 RESULTS = 60
+# So much of the live map is kept, and until when.
+TILE_ROOM = int(os.environ.get("TABULA_COMPASS_TILE_ROOM", 250_000_000))
+TILE_AGE = 20 * 24 * 60 * 60
+MAX_TILE = 8 * 1024 * 1024
+LOADERS = 6
+# Letters that are typed quickly one after the other are one question.
+TYPING = 0.25
+# The server for ways takes one question a second from each user.
+PAUSE = 1.1
+KINDS = {
+    "fuel": '["amenity"="fuel"]', "charging": '["amenity"="charging_station"]',
+    "food": '["amenity"~"^(restaurant|cafe|fast_food|bar|pub|ice_cream|biergarten|food_court)$"]',
+    "parking": '["amenity"="parking"]', "shop": '["shop"]["shop"!~"^(no|vacant)$"]',
+    "cash": '["amenity"~"^(bank|atm|bureau_de_change)$"]', "pharmacy": '["amenity"="pharmacy"]',
+    "toilet": '["amenity"="toilets"]'}
 
 
 class Problem(Exception):
@@ -399,6 +422,187 @@ class Maps:
             raise Problem("The map could not be made from this data.")
 
 
+# The live map
+
+class Tiles:
+    """Fetches the tiles that the map lacks. Only the last list of them counts."""
+
+    def __init__(self, folder, emit):
+        self.folder, self.emit = folder, emit
+        self.lock = threading.Lock()
+        self.wake = threading.Condition(self.lock)
+        self.wanted, self.busy = collections.deque(), set()
+        self.came = threading.Event()
+        self.pattern = None
+        self.connected = None
+        self.fetched = 0
+        self.asking = threading.Lock()
+        self.near = threading.local()
+        for _ in range(LOADERS):
+            threading.Thread(target=self.run, daemon=True).start()
+        threading.Thread(target=self.tell, daemon=True).start()
+        threading.Thread(target=self.tidy, daemon=True).start()
+
+    def file(self, tile):
+        level, x, y = tile
+        return self.folder / str(level) / str(x) / f"{y}.mvt"
+
+    def want(self, tiles):
+        good = []
+        for level, x, y in tiles:
+            if not (isinstance(level, int) and 0 <= level <= 14 and 0 <= x < 1 << level and 0 <= y < 1 << level):
+                raise ValueError("no such tile")
+            good.append((level, x, y))
+        with self.lock:
+            self.wanted = collections.deque(tile for tile in good if tile not in self.busy)
+            self.wake.notify_all()
+
+    def reached(self, connected):
+        with self.lock:
+            changed, self.connected = self.connected != connected, connected
+        if changed:
+            self.emit({"event": "online", "is": connected})
+
+    def run(self):
+        while True:
+            with self.lock:
+                while not self.wanted:
+                    self.wake.wait()
+                tile = self.wanted.popleft()
+                self.busy.add(tile)
+            try:
+                self.load(tile)
+                self.came.set()
+                self.reached(True)
+            except (OSError, http.client.HTTPException) as error:
+                # The address would show the place.
+                log(f"a tile did not come: {type(error).__name__}")
+                self.near.line = None
+                if isinstance(error, http.client.HTTPException) or not isinstance(error, Refused):
+                    with self.lock:
+                        # The others would not come either. The shell asks again in a while.
+                        self.wanted.clear()
+                    self.reached(False)
+            except (KeyError, TypeError, ValueError, Problem) as error:
+                log(f"a tile did not come: {type(error).__name__}")
+            finally:
+                with self.lock:
+                    self.busy.discard(tile)
+
+    def load(self, tile):
+        path = self.file(tile)
+        with contextlib.suppress(FileNotFoundError):
+            if time.time() - path.stat().st_mtime < TILE_AGE:
+                return
+        for again in False, True:
+            address = self.address(again)
+            for name, number in zip(("{z}", "{x}", "{y}"), tile):
+                address = address.replace(name, str(number))
+            status, data = self.get(address)
+            # The address of the world changes every week, and old ones go.
+            if status != 404 or again:
+                break
+        if status in (204, 404):
+            data = gzip.compress(b"")
+        elif status != 200:
+            raise Refused(f"the server of the map answered {status}")
+        elif not data.startswith(b"\x1f\x8b"):
+            data = gzip.compress(data, 1)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(f"{path.name}.{threading.get_ident()}")
+        try:
+            part.write_bytes(data)
+            part.replace(path)
+        finally:
+            part.unlink(missing_ok=True)
+        with self.lock:
+            self.fetched += 1
+            full = self.fetched % 300 == 0
+        if full:
+            self.tidy()
+
+    def address(self, again):
+        """Where the tiles of this week's world are."""
+        path = self.folder / "planet.json"
+        before = self.pattern
+        with self.asking:
+            # Another thread may have asked in the meantime.
+            if again and self.pattern == before:
+                self.pattern = None
+                path.unlink(missing_ok=True)
+            if not self.pattern:
+                kept = read(path)
+                if not 0 <= time.time() - kept.get("when", 0) < 24 * 60 * 60:
+                    try:
+                        pattern = json.loads(fetch(TILES, MAX_ANSWER))["tiles"][0]
+                        if not pattern.startswith(("https://", "http://")):
+                            raise ValueError(pattern)
+                        kept = {"when": time.time(), "tiles": pattern}
+                        self.folder.mkdir(parents=True, exist_ok=True)
+                        write(path, kept)
+                    except OSError:
+                        if not kept.get("tiles"):
+                            raise
+                self.pattern = kept["tiles"]
+            return self.pattern
+
+    def get(self, address):
+        """Asks over a connection that stays, as there are many tiles and each is small."""
+        parts = urllib.parse.urlsplit(address)
+        for again in False, True:
+            line = getattr(self.near, "line", None)
+            fresh = not line or line[0] != (parts.scheme, parts.netloc)
+            if fresh:
+                kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+                line = self.near.line = (parts.scheme, parts.netloc), kind(parts.netloc, timeout=15)
+            try:
+                line[1].request("GET", parts.path, headers={**AGENT, "Accept-Encoding": "gzip"})
+                answer = line[1].getresponse()
+                data = answer.read(MAX_TILE + 1)
+                if len(data) > MAX_TILE:
+                    raise Problem("A tile is too large.")
+                return answer.status, data
+            except (OSError, http.client.HTTPException):
+                line[1].close()
+                self.near.line = None
+                # The server closes a line that nobody has used for a while.
+                if fresh or again:
+                    raise
+
+    def tell(self):
+        """Says that tiles have come, but not for each of them."""
+        while True:
+            self.came.wait()
+            time.sleep(0.12)
+            self.came.clear()
+            self.emit({"event": "tiles"})
+
+    def tidy(self):
+        """Lets the oldest tiles go if there are too many."""
+        files = []
+        for path in self.folder.glob("*/*/*"):
+            with contextlib.suppress(OSError):
+                file = path.stat()
+                files.append((file.st_mtime, file.st_size, path))
+        room = sum(size for _, size, _ in files)
+        if room <= TILE_ROOM:
+            return
+        for _, size, path in sorted(files):
+            path.unlink(missing_ok=True)
+            room -= size
+            if room <= TILE_ROOM * 0.8:
+                break
+
+    def forget(self):
+        with self.lock:
+            self.wanted.clear()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+class Refused(OSError):
+    """The server is there, but it does not give this."""
+
+
 # What only a connection knows
 
 def asked(url, body=None, agent=AGENT):
@@ -548,6 +752,171 @@ def departures(place):
                 "live": bool(one.get("realTime")), "cancelled": bool(one.get("cancelled") or one.get("tripCancelled")),
                 "track": here.get("track") or "", "stop": here["name"]})
     return result
+
+
+# Places and ways
+
+def degrees_of(place):
+    lat, lon = (float(number) for number in place)
+    if not (abs(lat) <= 90 and abs(lon) <= 180):
+        raise ValueError("no place on earth")
+    return lat, lon
+
+
+def find(words, at):
+    lat, lon = degrees_of(at)
+    query = {"q": words, "lat": lat, "lon": lon, "zoom": 12, "location_bias_scale": 0.3, "limit": 20, "lang": "en"}
+    return asked(f"{PLACES}/api/?{urllib.parse.urlencode(query)}")["features"]
+
+
+def address_of(at):
+    lat, lon = degrees_of(at)
+    query = {"lat": lat, "lon": lon, "radius": 0.2, "limit": 1, "lang": "en"}
+    return next(iter(asked(f"{PLACES}/reverse?{urllib.parse.urlencode(query)}")["features"]), None)
+
+
+def tagged(question):
+    """What OpenStreetMap itself says, from Overpass."""
+    data = urllib.parse.urlencode({"data": f"[out:json][timeout:20];{question}"}).encode()
+    with urllib.request.urlopen(urllib.request.Request(TAGS, data=data, headers=AGENT), timeout=TIMEOUT) as answer:
+        text = answer.read(MAX_ANSWER + 1)
+    if len(text) > MAX_ANSWER:
+        raise Problem("The answer is too long.")
+    return json.loads(text)["elements"]
+
+
+def of_kind(kind, at, along):
+    """Places of a kind, beside a line or around a spot: near first, and farther away if there are few."""
+    tags = KINDS[kind]
+    if along:
+        line = ",".join(f"{lat:.5f},{lon:.5f}" for lat, lon in map(degrees_of, along))
+        return tagged(f"nwr(around:600,{line}){tags};out center tags 300;")
+    lat, lon = degrees_of(at)
+    found = []
+    for reach in 1500, 8000, 40000:
+        found = tagged(f"nwr(around:{reach},{lat:.5f},{lon:.5f}){tags};out center tags 400;")
+        if len(found) >= 8:
+            break
+    # Only the nearest are of use.
+    where = lambda one: (one.get("center") or one)
+    found = [one for one in found if "lat" in where(one)]
+    found.sort(key=lambda one: metres((lat, lon), (where(one)["lat"], where(one)["lon"])))
+    return found[:RESULTS]
+
+
+def facts_of(name, at):
+    lat, lon = degrees_of(at)
+    word = name.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+    found = tagged(f'nwr(around:60,{lat:.5f},{lon:.5f})["name"="{word}"];out tags 5;')
+    # The one that says the most, if a shop is there twice.
+    return max((one.get("tags", {}) for one in found), key=len, default={})
+
+
+def signs(part):
+    """Speed signs along a part of a way: points of its line, and kilometres per hour from there."""
+    first, line = part
+    answer = asked(f"{WAYS}/trace_attributes", {
+        "encoded_polyline": line, "costing": "auto", "shape_match": "walk_or_snap", "units": "kilometers",
+        "filters": {"action": "include", "attributes": ["edge.speed_limit", "edge.begin_shape_index"]}})
+    found = []
+    for edge in answer["edges"]:
+        speed = edge.get("speed_limit")
+        speed = speed if isinstance(speed, (int, float)) and speed < 250 else 0
+        if not found or found[-1][1] != speed:
+            found.append([edge["begin_shape_index"], speed])
+    return first, found
+
+
+class Pace:
+    """Keeps to the pace that a server wants, whoever asks it."""
+
+    def __init__(self, pause):
+        self.pause, self.next, self.lock = pause, 0.0, threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            now = time.monotonic()
+            turn = max(now, self.next)
+            self.next = turn + self.pause
+        time.sleep(turn - now)
+
+
+class Asker:
+    """Asks one server for the shell. What was asked before the last question does not count any more."""
+
+    def __init__(self, emit, reached, wait=0.0, pace=None):
+        self.emit, self.reached = emit, reached
+        self.wait, self.pace = wait, pace or Pace(0)
+        self.questions = queue.Queue()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            request = self.questions.get()
+            if self.wait:
+                # More letters may follow.
+                with contextlib.suppress(queue.Empty):
+                    while True:
+                        request = self.questions.get(timeout=self.wait)
+            while not self.questions.empty():
+                request = self.questions.get()
+            self.answer(request)
+
+    def answer(self, request):
+        word = {"event": "word", "do": request["do"], "id": request.get("id")}
+        try:
+            for part in self.handle(request):
+                self.emit({**word, **part})
+                if not self.questions.empty():
+                    return
+            self.reached(True)
+            return
+        except urllib.error.HTTPError as error:
+            with error, contextlib.suppress(OSError):
+                text = error.read(4000)
+            code = None
+            if request["do"] == "ways":
+                with contextlib.suppress(ValueError, TypeError, AttributeError, UnboundLocalError):
+                    code = json.loads(text).get("error_code")
+            # The address would show what was asked.
+            log(f"{request['do']}: the server answered {error.code}")
+            self.reached(True)
+            if code:
+                word["code"] = code
+            else:
+                word["message"] = "The server is busy. Try again in a minute." if error.code in (429, 502, 503, 504) \
+                    else f"The server answered {error.code}."
+        except (OSError, http.client.HTTPException) as error:
+            log(f"{request['do']}: {type(error).__name__}")
+            word["message"] = "There is no connection."
+            self.reached(False)
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError, Problem) as error:
+            log(f"{request['do']}: the answer cannot be read: {type(error).__name__}")
+            word["message"] = "The answer cannot be read."
+        if request["do"] == "find":
+            word["words"] = request["words"]
+        self.emit(word)
+
+    def handle(self, request):
+        action = request["do"]
+        self.pace.wait()
+        if action == "find":
+            words = str(request["words"])
+            yield {"words": words, "places": find(words, request["at"])}
+        elif action == "here":
+            yield {"place": address_of(request["at"])}
+        elif action == "kind":
+            yield {"places": of_kind(request["kind"], request.get("at"), request.get("along"))}
+        elif action == "facts":
+            yield {"tags": facts_of(str(request["name"]), request["at"])}
+        elif action == "ways":
+            yield {"answer": asked(f"{WAYS}/route", request["question"])}
+        else:
+            for number, part in enumerate(request["parts"]):
+                if number:
+                    self.pace.wait()
+                first, found = signs(part)
+                yield {"first": first, "limits": found}
 
 
 # The position
@@ -904,6 +1273,15 @@ class Service:
         # The library can be slow, and nobody should wait for it to hear the next turn.
         self.errands = queue.Queue()
         threading.Thread(target=self.run_errands, daemon=True).start()
+        self.tiles = Tiles(folder / "tiles", self.emit)
+        reached = self.tiles.reached
+        # Each server has its own line, so that a slow one does not hold up the others. Speed signs
+        # must not push a question for a way aside, so they wait in another line.
+        pace = Pace(PAUSE)
+        self.askers = {
+            "find": Asker(self.emit, reached, wait=TYPING), "here": Asker(self.emit, reached), "kind": Asker(self.emit, reached),
+            "facts": Asker(self.emit, reached),
+            "ways": Asker(self.emit, reached, pace=pace), "limits": Asker(self.emit, reached, pace=pace)}
         self.live = queue.Queue()
         threading.Thread(target=self.run_live, daemon=True).start()
 
@@ -1004,6 +1382,12 @@ class Service:
             self.voice.words.put(str(request["words"]))
         elif action in ("library", "look", "get", "pause", "delete"):
             self.errands.put(request)
+        elif action == "tiles":
+            self.tiles.want(request["tiles"])
+        elif action == "forget":
+            self.tiles.forget()
+        elif action in self.askers:
+            self.askers[action].questions.put(request)
         elif action in ("price", "transit", "board"):
             self.live.put(request)
         else:

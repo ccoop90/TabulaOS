@@ -2,8 +2,11 @@
 
 use super::kinds::*;
 use super::region::{Feature, Region, Spot, STEPS};
+use super::tiles::{self, NAME_ONLY};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
@@ -19,7 +22,7 @@ pub struct View {
     pub turn: f64,
 }
 
-pub const LEAST_ZOOM: f64 = 4.0;
+pub const LEAST_ZOOM: f64 = 3.0;
 pub const MOST_ZOOM: f64 = 19.0;
 
 impl View {
@@ -66,6 +69,8 @@ pub struct Job {
     /// Pixels for each point.
     pub density: f64,
     pub light: bool,
+    /// Whether the live map is painted, or the maps that were made on the phone.
+    pub live: bool,
     /// What is drawn over the roads, one on the other.
     pub lines: Arc<Vec<Line>>,
 }
@@ -110,6 +115,8 @@ pub struct Picture {
     pub height: usize,
     /// One number for each pixel, as Makepad's textures take it.
     pub pixels: Vec<u32>,
+    /// Live tiles that are missing or old, the one in the middle first.
+    pub wanted: Vec<tiles::Key>,
 }
 
 struct Look {
@@ -326,10 +333,38 @@ impl Taken {
     }
 }
 
+/// The map that a tile is from, or `LIVE`, and its place.
 type TileKey = (usize, u8, u32, u32);
 
-pub struct Painter {
+/// The number that the live map has beside those on the phone.
+const LIVE: usize = usize::MAX;
+/// Live tiles that are older than this are fetched again. Until then the old ones are good.
+const OLD: Duration = Duration::from_secs(21 * 24 * 60 * 60);
+/// With more names than this, the live map begins anew.
+const MOST_NAMES: usize = 150_000;
+
+/// The names on all maps.
+#[derive(Clone, Default)]
+struct Names {
     regions: Arc<Vec<Region>>,
+    live: Arc<Vec<String>>,
+}
+
+impl Names {
+    fn text(&self, map: usize, name: u32) -> &str {
+        match map {
+            LIVE => self.live.get(name as usize).map_or("", String::as_str),
+            map => self.regions[map].text(name),
+        }
+    }
+}
+
+pub struct Painter {
+    names: Names,
+    /// Where the live names are in `names`.
+    known: HashMap<String, u32>,
+    /// Where the live tiles are kept.
+    folder: PathBuf,
     tiles: HashMap<TileKey, (Arc<Vec<Feature>>, u64)>,
     clock: u64,
     words: Type,
@@ -342,7 +377,8 @@ const KEPT: usize = 220;
 #[derive(Default)]
 struct Found {
     shapes: Vec<(u8, Shape)>,
-    points: Vec<(u8, (f32, f32), usize, u32)>,
+    /// Kind, place, map, name, and how important it is within its kind.
+    points: Vec<(u8, (f32, f32), usize, u32, u32)>,
     lines: Vec<Named>,
 }
 
@@ -362,11 +398,38 @@ fn level_for(zoom: f64) -> u8 {
     }
 }
 
+/// The columns and rows of the tiles that a view touches.
+fn touched(job: &Job, level: u8) -> Vec<(u32, u32)> {
+    let (wide, high) = (job.size.0 / 2.0, job.size.1 / 2.0);
+    let corners = [(-wide, -high), (wide, -high), (-wide, high), (wide, high)].map(|corner| job.view.place(corner));
+    let count = f64::from(1u32 << level);
+    let range = |values: [f64; 4]| {
+        let (least, most) = values.iter().fold((f64::MAX, f64::MIN), |(a, b), value| (a.min(*value), b.max(*value)));
+        let tile = |part: f64| (part * count).floor().clamp(0.0, count - 1.0) as u32;
+        tile(least)..=tile(most)
+    };
+    let (columns, rows) = (range(corners.map(|corner| corner.0)), range(corners.map(|corner| corner.1)));
+    columns.flat_map(|x| rows.clone().map(move |y| (x, y))).collect()
+}
+
 impl Painter {
-    pub fn new(regions: Arc<Vec<Region>>) -> Self {
+    pub fn new(regions: Arc<Vec<Region>>, folder: PathBuf) -> Self {
         const SEMIBOLD: &[u8] = include_bytes!("../../makepad/widgets/resources/IBMPlexSans-SemiBold.ttf");
         const REST: &[u8] = include_bytes!("../../makepad/widgets/resources/NotoSans-Regular.ttf");
-        Self { regions, tiles: HashMap::new(), clock: 0, words: Type::new(&[SEMIBOLD, REST]) }
+        Self {
+            names: Names { regions, live: Arc::default() },
+            known: HashMap::new(),
+            folder,
+            tiles: HashMap::new(),
+            clock: 0,
+            words: Type::new(&[SEMIBOLD, REST]),
+        }
+    }
+
+    /// Takes other maps, and keeps what is there of the live one.
+    pub fn set_regions(&mut self, regions: Arc<Vec<Region>>) {
+        self.names.regions = regions;
+        self.tiles.retain(|(map, ..), _| *map == LIVE);
     }
 
     pub fn paint(&mut self, job: &Job) -> Option<Picture> {
@@ -376,7 +439,7 @@ impl Painter {
             return None;
         }
         let look = if job.light { &LIGHT } else { &DARK };
-        let tiles = self.load(job, threads);
+        let (tiles, wanted) = if job.live { self.load_live(job, threads) } else { (self.load(job, threads), Vec::new()) };
         let found = spread(&tiles, threads, |(key, features)| find(job, *key, features, (width as f32, height as f32)));
         let mut by_kind: Vec<Vec<&Shape>> = (0..64).map(|_| Vec::new()).collect();
         for (kind, shape) in found.iter().flat_map(|found| &found.shapes) {
@@ -470,28 +533,18 @@ impl Painter {
         for band in painted {
             pixels.extend(band?);
         }
-        Some(Picture { view: job.view, size: job.size, width: width as usize, height: height as usize, pixels })
+        Some(Picture { view: job.view, size: job.size, width: width as usize, height: height as usize, pixels, wanted })
     }
 
     /// The tiles that the view touches.
     fn load(&mut self, job: &Job, threads: usize) -> Vec<(TileKey, Arc<Vec<Feature>>)> {
         self.clock += 1;
         let level = level_for(job.view.zoom);
-        let (wide, high) = (job.size.0 / 2.0, job.size.1 / 2.0);
-        let corners = [(-wide, -high), (wide, -high), (-wide, high), (wide, high)].map(|corner| job.view.place(corner));
-        let count = f64::from(1u32 << level);
-        let range = |values: [f64; 4]| {
-            let (least, most) = values.iter().fold((f64::MAX, f64::MIN), |(a, b), value| (a.min(*value), b.max(*value)));
-            let tile = |part: f64| (part * count).floor().clamp(0.0, count - 1.0) as u32;
-            tile(least)..=tile(most)
-        };
-        let (columns, rows) = (range(corners.map(|corner| corner.0)), range(corners.map(|corner| corner.1)));
-        let mut keys: Vec<TileKey> = Vec::new();
-        for place in 0..self.regions.len() {
-            keys.extend(columns.clone().flat_map(|x| rows.clone().map(move |y| (place, level, x, y))));
-        }
+        let places = touched(job, level);
+        let keys: Vec<TileKey> =
+            (0..self.names.regions.len()).flat_map(|map| places.iter().map(move |(x, y)| (map, level, *x, *y))).collect();
         let missing: Vec<TileKey> = keys.iter().copied().filter(|key| !self.tiles.contains_key(key)).collect();
-        let regions = &self.regions;
+        let regions = &self.names.regions;
         let read = spread(&missing, threads, |(place, level, x, y)| {
             let bytes = regions[*place].tile(*level, *x, *y);
             Arc::new(bytes.map_or_else(Vec::new, |bytes| Feature::read_all(&bytes)))
@@ -499,13 +552,106 @@ impl Painter {
         for (key, tile) in missing.into_iter().zip(read) {
             self.tiles.insert(key, (tile, 0));
         }
+        self.use_tiles(&keys)
+    }
+
+    /// The live tiles that the view touches. Until one is there, the next larger one that is there
+    /// stands in for it.
+    fn load_live(&mut self, job: &Job, threads: usize) -> (Vec<(TileKey, Arc<Vec<Feature>>)>, Vec<tiles::Key>) {
+        self.clock += 1;
+        if self.known.len() > MOST_NAMES {
+            self.known.clear();
+            self.names.live = Arc::default();
+            self.tiles.retain(|(map, ..), _| *map != LIVE);
+        }
+        let level = tiles::level_for(job.view.zoom);
+        let keys: Vec<TileKey> = touched(job, level).into_iter().map(|(x, y)| (LIVE, level, x, y)).collect();
+        let mut wanted = self.read_live(&keys, threads);
+        let missing: Vec<TileKey> = keys.iter().copied().filter(|key| !self.tiles.contains_key(key)).collect();
+        let mut stand_ins = Vec::new();
+        for key in missing {
+            let (_, level, x, y) = key;
+            for up in 1..=level {
+                let larger = (LIVE, level - up, x >> up, y >> up);
+                if !self.tiles.contains_key(&larger) {
+                    self.read_live(&[larger], 1);
+                }
+                if let Some((tile, last)) = self.tiles.get_mut(&larger) {
+                    *last = self.clock;
+                    stand_ins.push((key, Arc::new(tiles::part_of(tile, (larger.1, larger.2, larger.3), (level, x, y)))));
+                    break;
+                }
+            }
+        }
+        let mut used = self.use_tiles(&keys);
+        used.extend(stand_ins);
+        let count = f64::from(1u32 << level);
+        let far = |key: &tiles::Key| {
+            ((f64::from(key.1) + 0.5) / count - job.view.x).hypot((f64::from(key.2) + 0.5) / count - job.view.y)
+        };
+        wanted.sort_by(|a, b| far(a).total_cmp(&far(b)));
+        (used, wanted)
+    }
+
+    /// Reads those live tiles that are kept as files. Returns those that have to be fetched.
+    fn read_live(&mut self, keys: &[TileKey], threads: usize) -> Vec<tiles::Key> {
+        let missing: Vec<TileKey> = keys.iter().copied().filter(|key| !self.tiles.contains_key(key)).collect();
+        let folder = &self.folder;
+        let read = spread(&missing, threads, |(_, level, x, y)| {
+            let path = tiles::path(folder, (*level, *x, *y));
+            let old = std::fs::metadata(&path).and_then(|file| file.modified()).is_ok_and(|time| time.elapsed().is_ok_and(|age| age > OLD));
+            let tile = std::fs::read(&path).ok().and_then(|bytes| {
+                let tile = tiles::read(&bytes);
+                if tile.is_none() {
+                    // A damaged one would never be fetched again.
+                    let _ = std::fs::remove_file(&path);
+                }
+                tile
+            });
+            (tile, old)
+        });
+        let mut wanted = Vec::new();
+        for (key, (tile, old)) in missing.into_iter().zip(read) {
+            if tile.is_none() || old {
+                wanted.push((key.1, key.2, key.3));
+            }
+            let Some(mut tile) = tile else {
+                continue;
+            };
+            let live = Arc::make_mut(&mut self.names.live);
+            let places: Vec<u32> = tile
+                .texts
+                .into_iter()
+                .map(|text| {
+                    if let Some(place) = self.known.get(&text) {
+                        return *place;
+                    }
+                    live.push(text.clone());
+                    self.known.insert(text, live.len() as u32 - 1);
+                    live.len() as u32 - 1
+                })
+                .collect();
+            for feature in &mut tile.features {
+                let place = |place: u32| places.get(place as usize).copied().unwrap_or(0);
+                feature.name = place(feature.name);
+                // For a point, this is how important it is.
+                if feature.kind & !NAME_ONLY <= LAST_LINE {
+                    feature.number = place(feature.number);
+                }
+            }
+            self.tiles.insert(key, (Arc::new(tile.features), 0));
+        }
+        wanted
+    }
+
+    fn use_tiles(&mut self, keys: &[TileKey]) -> Vec<(TileKey, Arc<Vec<Feature>>)> {
         let clock = self.clock;
         let used: Vec<_> = keys
-            .into_iter()
+            .iter()
             .filter_map(|key| {
-                let (tile, last) = self.tiles.get_mut(&key)?;
+                let (tile, last) = self.tiles.get_mut(key)?;
                 *last = clock;
-                (!tile.is_empty()).then(|| (key, tile.clone()))
+                (!tile.is_empty()).then(|| (*key, tile.clone()))
             })
             .collect();
         if self.tiles.len() > KEPT.max(used.len() * 2) {
@@ -520,12 +666,12 @@ impl Painter {
     fn labels(&mut self, job: &Job, look: &Look, found: &[Found], size: (f32, f32)) -> Vec<Label> {
         let density = job.density as f32;
         let zoom = job.view.zoom;
-        let regions = self.regions.clone();
+        let names = self.names.clone();
         let mut labels = Vec::new();
         let mut taken = Taken::default();
         let mut points: Vec<_> = found.iter().flat_map(|found| &found.points).collect();
         points.retain(|(kind, ..)| zoom >= shown_from(*kind));
-        points.sort_by_key(|(kind, at, region, name)| (*kind, *region, *name, at.0 as i32, at.1 as i32));
+        points.sort_by_key(|(kind, at, region, name, rank)| (order(*kind), *rank, *region, *name, at.0 as i32, at.1 as i32));
         let mut seen: HashMap<(u32, u32), Vec<(f32, f32)>> = HashMap::new();
         // The same name again, from another map or in the next tile.
         let mut again = |region: usize, name: u32, at: (f32, f32), far: f32| {
@@ -536,10 +682,12 @@ impl Painter {
             }
             near
         };
-        for (kind, at, region, name) in points.iter().filter(|point| is_settlement(point.0)) {
-            let words = regions[*region].text(*name);
+        for (kind, at, region, name, _) in points.iter().filter(|point| is_settlement(point.0)) {
+            let words = names.text(*region, *name);
             let (height, colour) = match *kind {
-                CITY => (16.5, look.text),
+                COUNTRY => (16.0, look.text),
+                STATE => (12.0, look.quiet),
+                CITY => (if zoom < 7.0 { 13.5 } else { 16.5 }, look.text),
                 SMALL_CITY => (14.0, look.text),
                 VILLAGE => (12.5, look.text),
                 _ => (11.5, look.quiet),
@@ -552,7 +700,7 @@ impl Painter {
         let mut lines: Vec<&Named> = found.iter().flat_map(|found| &found.lines).collect();
         lines.sort_by(|a, b| b.kind.cmp(&a.kind).then(extent(&b.points).total_cmp(&extent(&a.points))));
         for line in lines.iter().filter(|line| line.number > 0 && line.kind >= SECONDARY && zoom >= if line.kind >= TRUNK { 8.5 } else { 11.0 }) {
-            let words = regions[line.region].text(line.number).split(" / ").next().unwrap_or("");
+            let words = names.text(line.region, line.number).split([';', '/']).next().unwrap_or("").trim();
             let Some((at, _)) = along(&line.points, extent(&line.points) / 2.0) else {
                 continue;
             };
@@ -575,7 +723,7 @@ impl Painter {
             let wet = line.kind <= RIVER;
             let height = if line.kind >= TERTIARY { 11.0 } else { 10.0 } * if zoom > 17.0 { 1.12 } else { 1.0 };
             let middle = along(&line.points, extent(&line.points) / 2.0).map_or((0.0, 0.0), |(at, _)| at);
-            let words = regions[line.region].text(line.name);
+            let words = names.text(line.region, line.name);
             let colour = if wet { look.water_text } else if line.kind >= STREET { look.text } else { look.quiet };
             if let Some(label) = self.curved(words, &line.points, height * density, colour, &mut taken, size, density, || {
                 again(line.region, line.name, middle, 230.0 * density)
@@ -583,16 +731,20 @@ impl Painter {
                 labels.push(label);
             }
         }
-        for (kind, at, region, name) in points.iter().filter(|point| !is_settlement(point.0)) {
-            let words = regions[*region].text(*name);
+        for (kind, at, region, name, _) in points.iter().filter(|point| !is_settlement(point.0)) {
+            let words = names.text(*region, *name);
             let words = if words.is_empty() { name_of(*kind) } else { words };
             let radius = 2.6 * density;
             let dot = [at.0 - radius * 1.5, at.1 - radius * 1.5, at.0 + radius * 1.5, at.1 + radius * 1.5];
             if !taken.free(&[dot]) || again(*region, name.wrapping_add(u32::from(*kind) << 26), *at, 40.0 * density) {
                 continue;
             }
-            let colour = if *kind == GREEN { if look.light { 0x4d7a3c } else { 0x7f9f83 } } else { look.quiet };
-            if *kind == GREEN {
+            let colour = match *kind {
+                GREEN => if look.light { 0x4d7a3c } else { 0x7f9f83 },
+                LAKE => look.water_text,
+                _ => look.quiet,
+            };
+            if matches!(*kind, GREEN | LAKE | HOUSE) {
                 labels.extend(self.level(words, *at, 10.5 * density, colour, &mut taken, size, density));
                 continue;
             }
@@ -749,8 +901,13 @@ fn width_of_route(zoom: f64) -> f64 {
 /// From which zoom on a point is shown.
 pub fn shown_from(kind: u8) -> f64 {
     match kind {
-        CITY => 4.0,
+        COUNTRY | LAKE => 3.0,
+        STATE => 5.0,
+        CITY => 3.5,
         SMALL_CITY => 7.5,
+        AIRPORT => 10.0,
+        STOP => 16.8,
+        HOUSE => 17.6,
         VILLAGE => 10.0,
         SUBURB => 11.5,
         HAMLET => 12.5,
@@ -841,10 +998,10 @@ fn find(job: &Job, (region, level, tile_x, tile_y): TileKey, features: &[Feature
     let mut builders: Vec<Option<PathBuilder>> = (0..64).map(|_| None).collect();
     let mut found = Found::default();
     for feature in features {
-        let kind = feature.kind;
+        let (kind, drawn) = (feature.kind & !NAME_ONLY, feature.kind & NAME_ONLY == 0);
         if kind > LAST_LINE {
             if let Some(at) = feature.parts.first().and_then(|part| part.first()) {
-                found.points.push((kind, to(*at), region, feature.name));
+                found.points.push((kind, to(*at), region, feature.name, feature.number));
             }
             continue;
         }
@@ -852,7 +1009,7 @@ fn find(job: &Job, (region, level, tile_x, tile_y): TileKey, features: &[Feature
         if is_area && kind == BUILDING && zoom < 14.6 || !is_area && width_of(kind, zoom).is_none() {
             continue;
         }
-        let builder = builders[usize::from(kind)].get_or_insert_with(PathBuilder::new);
+        let mut builder = drawn.then(|| builders[usize::from(kind)].get_or_insert_with(PathBuilder::new));
         for part in &feature.parts {
             let mut points: Vec<(f32, f32)> = Vec::with_capacity(part.len());
             let (mut least, mut most) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
@@ -877,11 +1034,14 @@ fn find(job: &Job, (region, level, tile_x, tile_y): TileKey, features: &[Feature
             let Some((first, rest)) = points.split_first() else {
                 continue;
             };
-            builder.move_to(first.0, first.1);
-            rest.iter().for_each(|point| builder.line_to(point.0, point.1));
-            if is_area {
-                builder.close();
-            } else if feature.name > 0 || feature.number > 0 {
+            if let Some(builder) = &mut builder {
+                builder.move_to(first.0, first.1);
+                rest.iter().for_each(|point| builder.line_to(point.0, point.1));
+                if is_area {
+                    builder.close();
+                }
+            }
+            if !is_area && (feature.name > 0 || feature.number > 0) {
                 found.lines.push(Named { kind, points, region, name: feature.name, number: feature.number });
             }
         }
@@ -932,7 +1092,7 @@ mod tests {
     use super::*;
 
     fn job(view: View) -> Job {
-        Job { view, size: (300.0, 400.0), density: 1.0, light: false, lines: Arc::default() }
+        Job { view, size: (300.0, 400.0), density: 1.0, light: false, live: false, lines: Arc::default() }
     }
 
     #[test]
@@ -959,7 +1119,7 @@ mod tests {
         }
         writer.way(900, &[901, 902, 903, 904, 901], &[("natural", "water")]);
         let map = made("paint", &mut writer);
-        let mut painter = Painter::new(map.0.clone());
+        let mut painter = Painter::new(map.0.clone(), PathBuf::new());
         let mut job = job(View::at(spot(1.5, 1.5), 17.0));
         let picture = painter.paint(&job).unwrap();
         assert_eq!((picture.width, picture.height, picture.pixels.len()), (300, 400, 120_000));
@@ -978,8 +1138,63 @@ mod tests {
     }
 
     #[test]
+    fn the_live_map_is_painted_and_its_gaps_are_told() {
+        use super::super::tiles::tests::layer;
+        let folder = std::env::temp_dir().join(format!("compass-live-{}", std::process::id()));
+        let mut painter = Painter::new(Arc::default(), folder.clone());
+        // In the middle of a tile of the finest level.
+        let middle = Spot::from_world((8580.0 + 0.5) / 16384.0, (5737.0 + 0.5) / 16384.0);
+        let job = Job { live: true, ..job(View::at(middle, 17.0)) };
+        let nothing = painter.paint(&job).unwrap();
+        assert!(nothing.wanted.contains(&(14, 8580, 5737)) && nothing.pixels.iter().all(|pixel| pixel & 0xffffff == DARK.ground));
+        let put = |key: tiles::Key, bytes: &[u8]| {
+            let path = tiles::path(&folder, key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let all: &[(i64, i64)] = &[(0, 0), (4096, 0), (4096, 4096), (0, 4096)];
+        // A larger tile stands in, and the right one is still wanted.
+        put((12, 2145, 1434), &layer("water", &[(3, &[("class", "lake")], &[all])]));
+        let coarse = painter.paint(&job).unwrap();
+        assert_eq!((coarse.pixels[200 * 300 + 150] & 0xffffff, coarse.wanted.len()), (DARK.area(WATER), nothing.wanted.len()));
+        put((14, 8580, 5737), &layer("landcover", &[(3, &[("class", "wood")], &[all])]));
+        let fine = painter.paint(&job).unwrap();
+        assert_eq!(fine.pixels[200 * 300 + 150] & 0xffffff, DARK.area(WOOD));
+        assert_eq!(fine.wanted.len(), nothing.wanted.len() - 1);
+        // What cannot be read is thrown away, so that it comes again.
+        let damaged = (14, 8580, 5736);
+        put(damaged, &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]);
+        let mut north = job.clone();
+        north.view.y -= 1.0 / 16384.0;
+        assert!(painter.paint(&north).unwrap().wanted.contains(&damaged) && !tiles::path(&folder, damaged).exists());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// `COMPASS_TILES=folder COMPASS_VIEWS=… cargo test --release -- --ignored the_real_live_map_is_painted`
+    #[test]
+    #[ignore = "needs tiles of the live map"]
+    fn the_real_live_map_is_painted() {
+        let folder = std::env::var_os("COMPASS_TILES").expect("COMPASS_TILES names no folder");
+        let mut painter = Painter::new(Arc::default(), folder.into());
+        for (number, view) in std::env::var("COMPASS_VIEWS").unwrap().split_whitespace().enumerate() {
+            let parts: Vec<f64> = view.split(',').map(|part| part.parse().unwrap()).collect();
+            let view = View { turn: parts[3], ..View::at(Spot::from_degrees(parts[0], parts[1]), parts[2]) };
+            let job = Job { view, size: (624.0, 1040.0), density: 2.25, light: parts.len() > 4, live: true, lines: Arc::default() };
+            for _ in 0..2 {
+                let begun = std::time::Instant::now();
+                let picture = painter.paint(&job).unwrap();
+                println!("{number}: {:.0} ms, wanted {:?}", begun.elapsed().as_secs_f64() * 1000.0, picture.wanted);
+                let bytes: Vec<u8> = picture.pixels.iter().flat_map(|pixel| pixel.to_be_bytes()[1..].to_vec()).collect();
+                let mut file = format!("P6 {} {} 255\n", picture.width, picture.height).into_bytes();
+                file.extend(bytes);
+                std::fs::write(std::env::temp_dir().join(format!("compass-live-{number}.ppm")), file).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn names_are_whole_and_never_lie_on_each_other() {
-        let mut painter = Painter::new(Arc::new(Vec::new()));
+        let mut painter = Painter::new(Arc::new(Vec::new()), PathBuf::new());
         let mut taken = Taken::default();
         let size = (400.0, 400.0);
         assert!(painter.level("Zürich", (200.0, 200.0), 14.0, 0, &mut taken, size, 1.0).is_some());
@@ -999,13 +1214,13 @@ mod tests {
     #[ignore = "needs a real map"]
     fn a_real_map_is_painted() {
         let path = std::env::var_os("COMPASS_MAP").expect("COMPASS_MAP names no map");
-        let mut painter = Painter::new(Arc::new(vec![Region::open(path.as_ref()).unwrap()]));
+        let mut painter = Painter::new(Arc::new(vec![Region::open(path.as_ref()).unwrap()]), PathBuf::new());
         let views = std::env::var("COMPASS_VIEWS").unwrap();
         for (number, view) in views.split_whitespace().enumerate() {
             let parts: Vec<f64> = view.split(',').map(|part| part.parse().unwrap()).collect();
             let view = View { turn: parts[3], ..View::at(Spot::from_degrees(parts[0], parts[1]), parts[2]) };
             let light = parts.len() > 4;
-            let job = Job { view, size: (540.0, 900.0), density: 2.0, light, lines: Arc::default() };
+            let job = Job { view, size: (540.0, 900.0), density: 2.0, light, live: false, lines: Arc::default() };
             for _ in 0..2 {
                 let begun = std::time::Instant::now();
                 let picture = painter.paint(&job).unwrap();

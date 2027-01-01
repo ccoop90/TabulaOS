@@ -1,11 +1,14 @@
 //! The map on screen: a painted picture that slides under the finger until the next one is ready.
 
 use super::draw::{Job, Line, Painter, Picture, View, LEAST_ZOOM, MOST_ZOOM};
+use super::pinch::Listener;
 use super::region::{Bounds, Region, Spot};
+use super::tiles;
 use crate::list::{Pointer, TAP_DISTANCE};
 use crate::vision::grid::DrawPicture;
 use crate::vision::stills::free;
 use makepad_widgets::*;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
@@ -157,6 +160,19 @@ pub struct CompassMap {
     /// What is on the map has changed since the last picture was asked for.
     #[rust]
     changed: bool,
+    /// Whether the live map is shown, and the tiles of it that were missing in the last picture.
+    #[rust]
+    live: bool,
+    #[rust]
+    wanted: Option<Vec<tiles::Key>>,
+    /// Two fingers: how far apart they were, where their middle was, and what was shown then.
+    #[rust]
+    pinch: Option<(f64, (f64, f64), View)>,
+    #[rust]
+    fingers: Option<Listener>,
+    /// Pixels for each point.
+    #[rust(1.0)]
+    density: f64,
     #[rust]
     light: bool,
     #[rust]
@@ -173,13 +189,13 @@ pub struct CompassMap {
     tap_timer: Timer,
 }
 
-fn paint(orders: Receiver<Order>, pictures: Sender<Picture>) {
-    let mut painter = Painter::new(Arc::default());
+fn paint(folder: PathBuf, orders: Receiver<Order>, pictures: Sender<Picture>) {
+    let mut painter = Painter::new(Arc::default(), folder);
     while let Ok(mut order) = orders.recv() {
         let mut job = None;
         loop {
             match order {
-                Order::Regions(regions) => painter = Painter::new(regions),
+                Order::Regions(regions) => painter.set_regions(regions),
                 // Only the last view counts.
                 Order::Paint(next) => job = Some(next),
             }
@@ -198,13 +214,14 @@ fn paint(orders: Receiver<Order>, pictures: Sender<Picture>) {
 }
 
 impl CompassMap {
-    pub fn set_regions(&mut self, cx: &mut Cx, regions: Arc<Vec<Region>>) -> Result<(), String> {
+    /// Takes the maps that are on the phone. The tiles of the live one are kept in `folder`.
+    pub fn set_regions(&mut self, cx: &mut Cx, regions: Arc<Vec<Region>>, folder: PathBuf) -> Result<(), String> {
         if self.orders.is_none() {
             let (orders, receiver) = mpsc::channel();
             let (sender, pictures) = mpsc::channel();
             std::thread::Builder::new()
                 .name("compass-painter".to_string())
-                .spawn(move || paint(receiver, sender))
+                .spawn(move || paint(folder, receiver, sender))
                 .map_err(|error| format!("The map cannot be painted: {error}"))?;
             self.orders = Some(orders);
             self.pictures = Some(pictures);
@@ -224,6 +241,32 @@ impl CompassMap {
     fn change(&mut self, cx: &mut Cx) {
         self.changed = true;
         self.area.redraw(cx);
+    }
+
+    pub fn set_live(&mut self, cx: &mut Cx, live: bool) {
+        if self.live != live {
+            self.live = live;
+            self.change(cx);
+        }
+    }
+
+    /// Tiles have come.
+    pub fn look_again(&mut self, cx: &mut Cx) {
+        if self.live {
+            self.change(cx);
+        }
+    }
+
+    /// The tiles that the last picture lacked. Told once for each picture.
+    pub fn take_wanted(&mut self) -> Option<Vec<tiles::Key>> {
+        self.wanted.take()
+    }
+
+    /// Shows a part of the world at once, before anything else is known.
+    pub fn begin_at(&mut self, cx: &mut Cx, spot: Spot, zoom: f64) {
+        self.aim = None;
+        self.view = View { zoom: zoom.clamp(LEAST_ZOOM, MOST_ZOOM), turn: 0.0, ..self.view }.aimed(spot, 0.0);
+        self.change(cx);
     }
 
     pub fn set_light(&mut self, cx: &mut Cx, light: bool) {
@@ -313,8 +356,42 @@ impl CompassMap {
             free(cx, &shown.texture);
         }
         self.finger = Finger::Up;
+        (self.pinch, self.fingers) = (None, None);
         self.tap_timer = Timer::empty();
         self.changed = true;
+    }
+
+    /// Follows two fingers, which zoom and move the map. Returns true if they have begun to.
+    pub fn follow_fingers(&mut self, cx: &mut Cx) -> bool {
+        if self.fingers.is_none() {
+            self.fingers = Listener::start();
+        }
+        let fingers = self.fingers.as_ref().map(Listener::fingers).unwrap_or_default();
+        let [a, b] = fingers[..] else {
+            if self.pinch.take().is_some() {
+                self.area.redraw(cx);
+            }
+            return false;
+        };
+        let rect = self.rect(cx);
+        let point = |at: (f64, f64)| dvec2(at.0 / self.density, at.1 / self.density);
+        let (a, b) = (point(a), point(b));
+        let middle = (a + b) * 0.5 - rect.pos - rect.size * 0.5;
+        let (apart, middle) = ((a - b).length().max(24.0), (middle.x, middle.y));
+        let Some((before, start, view)) = self.pinch else {
+            if !rect.contains(a) || !rect.contains(b) {
+                return false;
+            }
+            self.pinch = Some((apart, middle, self.view));
+            // What the first finger was about to do does not count any more.
+            (self.finger, self.aim, self.last_tap) = (Finger::Up, None, None);
+            self.tap_timer = Timer::empty();
+            return true;
+        };
+        let view = View { turn: self.view.turn, ..view };
+        self.view = view.zoomed(view.zoom + (apart / before).log2(), start).panned(dvec2(middle.0 - start.0, middle.1 - start.1));
+        self.area.redraw(cx);
+        false
     }
 
     pub fn follow(&mut self, cx: &mut Cx, pointer: Pointer, free: impl FnOnce(&mut Cx, Vec2d) -> bool) -> Option<MapAction> {
@@ -399,13 +476,20 @@ impl CompassMap {
         None
     }
 
+    /// Stops listening to the touchscreen while no map is shown.
+    pub fn forget_fingers(&mut self) -> bool {
+        (self.pinch, self.fingers) = (None, None);
+        false
+    }
+
     /// Takes a picture that the painter has finished.
     pub fn take_picture(&mut self, cx: &mut Cx) {
         let Some(picture) = self.pictures.as_ref().and_then(|pictures| pictures.try_iter().last()) else {
             return;
         };
         self.waiting = false;
-        let Picture { view, size, width, height, mut pixels } = picture;
+        let Picture { view, size, width, height, mut pixels, wanted } = picture;
+        self.wanted = Some(wanted);
         if self.view.turn != view.turn {
             let now = View { turn: view.turn, ..self.view };
             self.view = self.aim.map_or(now, |(spot, below)| now.aimed(spot, below));
@@ -432,7 +516,7 @@ impl CompassMap {
         if self.waiting || self.orders.is_none() || screen.x < 1.0 || screen.y < 1.0 {
             return;
         }
-        let moving = !matches!(self.finger, Finger::Up);
+        let moving = self.pinch.is_some() || !matches!(self.finger, Finger::Up);
         let good = self.shown.as_ref().is_some_and(|shown| {
             let (x, y) = self.view.offset((shown.view.x, shown.view.y));
             let sharp = (shown.view.zoom - self.view.zoom).abs() < if moving { 0.45 } else { 0.01 };
@@ -451,7 +535,7 @@ impl CompassMap {
         let view = self.aim.map_or(view, |(spot, below)| view.aimed(spot, below));
         self.changed = false;
         self.waiting = true;
-        self.send(Order::Paint(Job { view, size, density, light: self.light, lines: self.lines.clone() }));
+        self.send(Order::Paint(Job { view, size, density, light: self.light, live: self.live, lines: self.lines.clone() }));
     }
 }
 
@@ -460,6 +544,7 @@ impl Widget for CompassMap {
         cx.begin_turtle(walk, self.layout);
         let screen = cx.turtle().rect();
         let density = cx.current_dpi_factor();
+        self.density = density;
         if let Some(bounds) = self.fitting.take() {
             self.fit_now(bounds, screen.size);
         }

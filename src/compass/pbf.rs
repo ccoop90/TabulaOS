@@ -18,22 +18,22 @@ fn damaged(what: &str) -> io::Error {
 
 /// Protocol Buffers, as far as these files use them.
 #[derive(Clone, Copy)]
-struct Message<'a>(&'a [u8]);
+pub struct Message<'a>(pub &'a [u8]);
 
-enum Value<'a> {
+pub enum Value<'a> {
     Number(u64),
     Bytes(&'a [u8]),
 }
 
 impl<'a> Value<'a> {
-    fn number(&self) -> u64 {
+    pub fn number(&self) -> u64 {
         match self {
             Value::Number(number) => *number,
             Value::Bytes(_) => 0,
         }
     }
 
-    fn bytes(&self) -> &'a [u8] {
+    pub fn bytes(&self) -> &'a [u8] {
         match self {
             Value::Number(_) => &[],
             Value::Bytes(bytes) => bytes,
@@ -54,7 +54,7 @@ fn varint(bytes: &mut &[u8]) -> Option<u64> {
     None
 }
 
-fn signed(number: u64) -> i64 {
+pub fn signed(number: u64) -> i64 {
     (number >> 1) as i64 ^ -((number & 1) as i64)
 }
 
@@ -86,7 +86,7 @@ impl<'a> Iterator for Message<'a> {
 
 /// Numbers that are packed one after the other.
 #[derive(Clone, Copy, Default)]
-struct Packed<'a>(&'a [u8]);
+pub struct Packed<'a>(pub &'a [u8]);
 
 impl Iterator for Packed<'_> {
     type Item = u64;
@@ -102,6 +102,12 @@ pub struct Tags<'a> {
 }
 
 impl<'a> Tags<'a> {
+    /// Names and values in turn.
+    pub fn of(strings: &'a [&'a [u8]]) -> Self {
+        let pairs = (0..strings.len() as u32 / 2).map(|pair| (pair * 2, pair * 2 + 1)).collect();
+        Self { strings, pairs }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pairs.is_empty()
     }

@@ -59,11 +59,12 @@ included in this source repository.
   shows the pages with WebKitGTK, and `scripts/beacon-filters.py` turns filter lists into
   WebKit's rules. `scripts/beacon/` holds Mozilla's Readability 0.6.0 (Apache License 2.0),
   unchanged.
-- `src/compass/`: Tabula Compass, for maps and directions without a connection. It makes
-  its maps from OpenStreetMap's data, paints them, searches them and finds the way. Its
-  service, `scripts/compass-service.py`, fetches that data from Geofabrik, asks
-  the modem for the position and speaks the directions with eSpeak NG. If the user turns
-  them on, it asks TomTom for live traffic and Transitous for public transport.
+- `src/compass/`: Tabula Compass, for maps and directions. It opens on a live map of the
+  world; search, opening hours, ways and public transport come live too. Regions can be
+  put on the phone to do the same without a connection. It paints both kinds of map itself. Its
+  service, `scripts/compass-service.py`, asks the servers (OpenFreeMap, Photon, Overpass,
+  Valhalla at FOSSGIS, Transitous), fetches regions from Geofabrik, asks the modem for the
+  position and speaks the directions with eSpeak NG. Live traffic by TomTom needs a key.
 - `src/keyboard/`: the on-screen keyboard, with corrections, next words, glide typing and
   emoji. `english.zst` is made by `os/keyboard/make-words.py` from the English word list of
   Android's LatinIME (Apache License 2.0), counts of neighbouring words in the sentences of
@@ -613,6 +614,10 @@ reads the pages of a real pack.
 
 `TABULA_COMPASS_LIBRARY` replaces the address of Geofabrik's list of regions, and
 `TABULA_COMPASS_TRAFFIC` and `TABULA_COMPASS_TRANSIT` those of TomTom's and Transitous' servers.
+`TABULA_COMPASS_TILES`, `TABULA_COMPASS_PLACES`, `TABULA_COMPASS_TAGS` and `TABULA_COMPASS_WAYS`
+do so for the live map, Photon, Overpass and Valhalla; `TABULA_COMPASS_TILE_ROOM` is how many bytes
+of the live map stay on the phone. With `COMPASS_TILES` naming a folder of its tiles and
+`COMPASS_VIEWS`, the ignored test `the_real_live_map_is_painted` paints it.
 `TABULA_COMPASS_NMEA` names a file or pipe with the sentences of a satellite receiver, for a
 machine without a modem. `mobile-os-shell --build-map DATA.osm.pbf OUT.map NAME` makes a map
 without the app. `COMPASS_MAP=file.map cargo test --release --bin mobile-os-shell -- --ignored --nocapture a_real_map_has_ways`

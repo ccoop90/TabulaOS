@@ -4,8 +4,8 @@ use super::region::{Spot, STEPS};
 
 /// Shapes go this many steps beyond a tile, so that no seam is seen between two of them.
 const BESIDE: f64 = 24.0;
-const LOW: f64 = -BESIDE;
-const HIGH: f64 = STEPS + BESIDE;
+pub const LOW: f64 = -BESIDE;
+pub const HIGH: f64 = STEPS + BESIDE;
 
 pub type Point = (f64, f64);
 
@@ -100,6 +100,25 @@ pub fn cut_ring(ring: &[Point], tiles: (u32, u32, u32, u32), mut found: impl FnM
             }
         }
     }
+}
+
+/// The part of a ring that lies in one tile.
+pub fn ring_in_tile(ring: &[Point]) -> Vec<Point> {
+    let column = cut(&cut(ring, |point| point.0 - LOW), |point| HIGH - point.0);
+    cut(&cut(&column, |point| point.1 - LOW), |point| HIGH - point.1)
+}
+
+/// How far a point is from a line.
+pub fn distance(at: Point, line: &[(i32, i32)]) -> f64 {
+    let wide = |point: (i32, i32)| (f64::from(point.0), f64::from(point.1));
+    let far = |pair: &[(i32, i32)]| {
+        let (a, b) = (wide(pair[0]), wide(pair[1]));
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = dx * dx + dy * dy;
+        let share = if length > 0.0 { (((at.0 - a.0) * dx + (at.1 - a.1) * dy) / length).clamp(0.0, 1.0) } else { 0.0 };
+        (at.0 - a.0 - dx * share).hypot(at.1 - a.1 - dy * share)
+    };
+    line.windows(2).map(far).fold(f64::MAX, f64::min)
 }
 
 /// The part of a line from one point to the next that lies in a tile.

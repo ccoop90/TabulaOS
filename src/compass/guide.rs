@@ -267,6 +267,7 @@ pub fn short(step: &Step) -> String {
         Turn::Merge => "merge".to_string(),
         Turn::Ferry => "take the ferry".to_string(),
         Turn::Stop(_) => "you reach your stop".to_string(),
+        Turn::Arrive => "you arrive".to_string(),
         Turn::ArriveLeft => "you arrive, on the left".to_string(),
         Turn::ArriveRight => "you arrive, on the right".to_string(),
     }
@@ -293,6 +294,7 @@ pub fn sentence(step: &Step) -> String {
 /// The same as a line of a list.
 pub fn line(step: &Step) -> String {
     match step.turn {
+        Turn::Arrive => "Arrive".to_string(),
         Turn::ArriveLeft => "Arrive, on the left".to_string(),
         Turn::ArriveRight => "Arrive, on the right".to_string(),
         Turn::Stop(_) => "Your stop".to_string(),

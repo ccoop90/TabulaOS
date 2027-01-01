@@ -1798,7 +1798,7 @@ script_mod! {
                                         show_bg: true
                                         draw_bg +: {surface: uniform(ShellBg) pixel: fn() {return self.surface}}
                                         Label{
-                                            width: Fit height: Fit text: "© OpenStreetMap contributors"
+                                            width: Fit height: Fit text: "© OpenMapTiles  © OpenStreetMap contributors"
                                             draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 8}}
                                         }
                                     }
@@ -1918,21 +1918,24 @@ script_mod! {
                                 visible: false
                                 width: Fill height: Fill flow: Down spacing: 4
                                 padding: Inset{top: 8 bottom: 8}
-                                compass_maps := SlateControl{height: 48 text: "MAPS ON THIS PHONE"}
+                                compass_online := SlateControl{height: 48 text: "LIVE MAP AND SEARCH: ON"}
+                                compass_maps := SlateControl{height: 48 text: "REGIONS FOR OFFLINE USE"}
                                 compass_parked := SlateControl{height: 48 text: "I PARKED HERE"}
                                 compass_traffic := SlateControl{height: 48 text: "LIVE TRAFFIC: OFF"}
-                                compass_transit := SlateControl{height: 48 text: "PUBLIC TRANSPORT: OFF"}
                                 compass_units := SlateControl{height: 48 text: "DISTANCES: KILOMETRES"}
                                 compass_voice := SlateControl{height: 48 text: "SPOKEN DIRECTIONS: ON"}
                                 compass_light := SlateControl{height: 48 text: "MAP: DARK"}
                                 compass_north := SlateControl{height: 48 text: "ON THE WAY: AHEAD IS UP"}
+                                compass_forget := SlateControl{height: 48 text: "FORGET THE PARTS I LOOKED AT"}
                                 Label{
                                     width: Fill height: Fit padding: Inset{top: 12} max_lines: 20
-                                    text: "Compass never writes down where you are, where you were or what you searched for. The satellites are asked only while the map is on screen or a way is being followed. Only the places that you save are kept, on this phone.
+                                    text: "The live map asks servers, as any map app does. OpenFreeMap learns which part of the map you look at, Photon what you search for and roughly where, Overpass which place you tap, FOSSGIS where a way begins and ends, and Transitous the same for a journey by public transport. They also see your internet address, and Transitous gets the address of this project, as its volunteers ask for a contact. Live traffic is off until you enter a key, and then tells TomTom the way that you drive.
 
-Live traffic tells TomTom the way that you drive, and public transport tells Transitous where a journey begins and ends. Both are off until you turn them on.
+Parts of the map that you have seen stay on this phone, so that they are there without a connection. Your exact position and what you searched for are never written down.
 
-Map data © OpenStreetMap contributors, under the Open Database License. Timetables: transitous.org/sources. Traffic © TomTom."
+With LIVE MAP AND SEARCH off, nobody is asked, and Compass uses only the regions that you have downloaded.
+
+Map data © OpenStreetMap contributors, under the Open Database License; mistakes can be mended at openstreetmap.org/fixthemap. Map: openfreemap.org, © OpenMapTiles. Ways: Valhalla at FOSSGIS. Search: Photon by komoot. Timetables: transitous.org/sources. Traffic © TomTom."
                                     draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
                                 }
                             }
@@ -2324,7 +2327,7 @@ Map data © OpenStreetMap contributors, under the Open Database License. Timetab
                                         }
                                     }
                                     View{width: Fill height: 132 flow: Overlay
-                                        slate_compass := PassiveSlate{width: Fill height: Fill text: "COMPASS\nMaps offline"}
+                                        slate_compass := PassiveSlate{width: Fill height: Fill text: "COMPASS\nMaps and directions"}
                                         IconPlace{compass_icon := SlateIcon{width: 112 height: 112}}
                                     }
                                     vision_slate := View{width: Fill height: 180 flow: Overlay

@@ -1,11 +1,13 @@
-//! Tabula Compass: maps, places and the way there, without a connection.
+//! Tabula Compass: maps, places and the way there.
 //!
-//! A map is made on the phone from OpenStreetMap's data. The shell paints it, searches it and finds
-//! the way in it. `scripts/compass-service.py` fetches the data, asks the modem for the position and
-//! speaks. Where the user is or was, and what was searched for, is never written down.
+//! The map is live: its tiles, the places in it and the ways come from servers with the data of
+//! OpenStreetMap. `scripts/compass-service.py` asks them, and the modem for the position, and speaks.
+//! The shell paints the map. Without a connection, Compass goes on with the tiles that it has, and
+//! with maps of whole regions that the phone has made itself, if the user got any.
 //!
-//! Live traffic and public transport need a connection and tell a server about the way. Both are off
-//! until the user turns them on, and nothing else depends on them.
+//! The servers learn which part of the map is shown, what is searched for, and where a way begins
+//! and ends. The user can turn all of that off. What was searched for, and the exact position, is
+//! never written down: only the tiles that were seen, and roughly where the map was last.
 
 pub mod build;
 mod draw;
@@ -13,11 +15,14 @@ mod facts;
 mod guide;
 mod kinds;
 mod live;
+mod online;
 mod pbf;
+mod pinch;
 mod region;
 mod route;
 mod search;
 mod shape;
+mod tiles;
 pub mod view;
 
 use crate::door;
@@ -61,6 +66,8 @@ const OVER_MAP: [&[LiveId]; 6] = [
 const TRAFFIC_AGE: Duration = Duration::from_secs(4 * 60);
 /// Another way has to save so many seconds to be worth a word.
 const WORTH: f64 = 120.0;
+/// Tiles that did not come are asked for again after this.
+const TILES_AGAIN: Duration = Duration::from_secs(5);
 /// Times are chosen in steps of so many seconds.
 const TIME_STEP: i64 = 15 * 60;
 
@@ -199,14 +206,17 @@ enum Purpose {
     Check,
 }
 
+/// The line of a way, its metres, and from where on it counts.
+type Along = (Arc<Vec<Spot>>, Vec<f64>, f64);
+
 /// Work that takes too long for the shell's own thread.
 enum Job {
     Regions(Arc<Vec<Region>>),
     Search { words: String, near: Spot },
-    /// What is at a spot, no farther away than some metres.
-    Look { spot: Spot, reach: f64, zoom: f64 },
+    /// What is at a spot, no farther away than some metres. On the live map, the folder of its tiles.
+    Look { spot: Spot, reach: f64, zoom: f64, live: Option<PathBuf> },
     /// Places of a kind, near a spot or beside the rest of a way: its line, its metres, and from where on.
-    Kind { kind: u8, near: Spot, along: Option<(Arc<Vec<Spot>>, Vec<f64>, f64)> },
+    Kind { kind: u8, near: Spot, along: Option<Along> },
     /// What is known about a place whose facts are missing.
     Facts(Place),
     Ways { wish: Wish, purpose: Purpose },
@@ -217,6 +227,8 @@ enum Answer {
     Seen(Place),
     Kind { kind: u8, found: Vec<Beside> },
     Facts(Place),
+    /// The address of a spot that was tapped.
+    Address(Spot, Place),
     Ways { ways: Result<Vec<Route>, String>, mode: Mode, places: Vec<Spot>, purpose: Purpose },
 }
 
@@ -289,8 +301,27 @@ pub struct Compass {
     rivals: Vec<Choice>,
     offer: Option<(Choice, f64)>,
     refused: Option<Instant>,
+    /// Whether servers are asked. If not, only the maps on the phone count.
+    online: bool,
+    /// Whether they could be reached the last time.
+    connected: Option<bool>,
+    /// Where the map was last, roughly, and its zoom.
+    last_view: Option<(f64, f64, f64)>,
+    /// Tiles that the map lacks, and when they were asked for.
+    wanted_tiles: Vec<tiles::Key>,
+    tiles_asked: Option<Instant>,
+    tiles_came: bool,
+    /// The number of the last question to a server, and what the open ones were about.
+    question: u64,
+    ways_asked: Option<(u64, Wish, Purpose)>,
+    kind_asked: Option<(u64, u8, Spot, Option<Along>)>,
+    place_asked: Option<(u64, Place)>,
+    limits_asked: u64,
+    /// What servers have answered.
+    answered: Vec<Answer>,
+    /// The way is looked for as soon as the position is known.
+    when_here: bool,
     /// Public transport.
-    transit: bool,
     journeys: Vec<Journey>,
     journey: usize,
     board: Vec<Value>,
@@ -379,7 +410,19 @@ impl Default for Compass {
             rivals: Vec::new(),
             offer: None,
             refused: None,
-            transit: false,
+            online: true,
+            connected: None,
+            last_view: None,
+            wanted_tiles: Vec::new(),
+            tiles_asked: None,
+            tiles_came: false,
+            question: 0,
+            ways_asked: None,
+            kind_asked: None,
+            place_asked: None,
+            limits_asked: 0,
+            answered: Vec::new(),
+            when_here: false,
             journeys: Vec::new(),
             journey: 0,
             board: Vec::new(),
@@ -582,6 +625,65 @@ fn look(regions: &[Region], spot: Spot, reach: f64, zoom: f64) -> Place {
     Place { name, detail, kind: kinds::OTHER, spot, facts: Facts::default() }
 }
 
+/// The same on the live map.
+fn look_live(folder: &Path, spot: Spot, reach: f64, zoom: f64) -> Place {
+    let (x, y) = spot.tile(tiles::MOST_LEVEL);
+    let key = (tiles::MOST_LEVEL, x, y);
+    let tile = fs::read(tiles::path(folder, key)).ok().and_then(|bytes| tiles::read(&bytes));
+    let place = tile.and_then(|tile| tiles::look(&tile, key, spot, reach, zoom));
+    place.unwrap_or_else(|| Place {
+        name: "Chosen place".to_string(), detail: shown_degrees(spot), kind: kinds::OTHER, spot, facts: Facts::default(),
+    })
+}
+
+/// What a kind of place is called in a question to the service.
+fn word_for(kind: u8) -> &'static str {
+    match kind {
+        kinds::FUEL => "fuel",
+        kinds::CHARGING => "charging",
+        kinds::FOOD => "food",
+        kinds::PARKING => "parking",
+        kinds::SHOP => "shop",
+        kinds::MONEY => "cash",
+        kinds::PHARMACY => "pharmacy",
+        _ => "toilet",
+    }
+}
+
+/// The countries of the zone that the clock is set to, and its largest town.
+fn zone() -> Option<(String, Spot)> {
+    let zone = std::env::var("TZ").ok().filter(|zone| zone.contains('/')).or_else(|| {
+        let link = fs::read_link("/etc/localtime").ok()?;
+        link.to_str()?.split_once("zoneinfo/").map(|(_, zone)| zone.to_string())
+    })?;
+    let table = fs::read_to_string("/usr/share/zoneinfo/zone1970.tab").ok()?;
+    let row = table.lines().find(|row| !row.starts_with('#') && row.split('\t').nth(2) == Some(zone.as_str()))?;
+    let mut parts = row.split('\t');
+    Some((parts.next()?.to_string(), place_of_zone(parts.next()?)?))
+}
+
+/// "US" or "GB,GG,IM,JE": the largest country comes first.
+fn counts_in_miles(countries: &str) -> bool {
+    matches!(countries.split(',').next(), Some("US" | "GB" | "PR"))
+}
+
+/// What to show if Compass has never shown anything: the part of the world that the clock is set to.
+fn first_look() -> (Spot, f64) {
+    zone().map_or((Spot::from_degrees(25.0, 0.0), draw::LEAST_ZOOM), |(_, spot)| (spot, 6.0))
+}
+
+/// "+404251-0740023": degrees, minutes and perhaps seconds to the north and to the east.
+fn place_of_zone(text: &str) -> Option<Spot> {
+    let second = text.get(1..)?.find(['+', '-'])? + 1;
+    let degrees = |part: &str, whole: usize| {
+        let digits = part.get(1..)?;
+        let number = |from: usize, to: usize| digits.get(from..to).map_or(Some(0.0), |digits| digits.parse::<f64>().ok());
+        let value = digits.get(..whole)?.parse::<f64>().ok()? + number(whole, whole + 2)? / 60.0 + number(whole + 2, whole + 4)? / 3600.0;
+        Some(if part.starts_with('-') { -value } else { value })
+    };
+    Some(Spot::from_degrees(degrees(&text[..second], 2)?, degrees(&text[second..], 3)?))
+}
+
 fn think(jobs: Receiver<Job>, answers: Sender<Answer>) {
     let mut world = World::default();
     let mut later: Option<Job> = None;
@@ -604,7 +706,10 @@ fn think(jobs: Receiver<Job>, answers: Sender<Answer>) {
                 }
                 Answer::Found { words, places }
             }
-            Job::Look { spot, reach, zoom } => Answer::Seen(look(&world.regions, spot, reach, zoom)),
+            Job::Look { spot, reach, zoom, live } => Answer::Seen(match live {
+                Some(folder) => look_live(&folder, spot, reach, zoom),
+                None => look(&world.regions, spot, reach, zoom),
+            }),
             Job::Kind { kind, near, along } => {
                 let found = match along {
                     Some((spots, metres, from)) => search::beside(&world.regions, kind, &spots, &metres, from),
@@ -648,7 +753,7 @@ impl Compass {
                 format!("{}\n{}", guide::distance(guide.to_next(), self.metric), two_lines(&guide::line(guide.next()), 27))
             }
             Some(guide) => format!("COMPASS\n{} to go", guide::distance(guide.left(), self.metric)),
-            None => "COMPASS\nMaps offline".to_string(),
+            None => "COMPASS\nMaps and directions".to_string(),
         }
     }
 
@@ -656,8 +761,7 @@ impl Compass {
     pub fn load(&mut self, data: &Path) {
         self.folder = data.join("compass");
         self.loaded = true;
-        let place = ["LC_ALL", "LC_MEASUREMENT", "LANG"].into_iter().find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
-        self.metric = !place.is_some_and(|place| ["_US", "_GB", "_LR", "_MM"].iter().any(|country| place.contains(country)));
+        self.metric = !zone().is_some_and(|(countries, _)| counts_in_miles(&countries));
         let text = match fs::read_to_string(self.folder.join("compass.json")) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
@@ -676,7 +780,9 @@ impl Compass {
                 self.no_tolls = value["no_tolls"] == true;
                 self.no_motorways = value["no_motorways"] == true;
                 self.no_ferries = value["no_ferries"] == true;
-                self.transit = value["transit"] == true;
+                self.online = value["online"] != false;
+                let view = &value["view"];
+                self.last_view = view[0].as_f64().zip(view[1].as_f64()).zip(view[2].as_f64()).map(|((lat, lon), zoom)| (lat, lon, zoom));
                 self.key = value["key"].as_str().unwrap_or_default().to_string();
                 self.traffic = value["traffic"] == true && !self.key.is_empty();
             }
@@ -684,13 +790,13 @@ impl Compass {
         }
     }
 
-    /// Only what the user has saved, and the settings.
+    /// Only what the user has saved, the settings, and roughly where the map was.
     fn keep(&mut self) {
         let saved: Vec<Value> = self.saved.iter().map(as_value).collect();
         let value = json!({
             "saved": saved, "metric": self.metric, "voice": self.voice, "light": self.light, "north_up": self.north_up,
             "no_tolls": self.no_tolls, "no_motorways": self.no_motorways, "no_ferries": self.no_ferries,
-            "transit": self.transit, "traffic": self.traffic, "key": self.key,
+            "online": self.online, "view": self.last_view, "traffic": self.traffic, "key": self.key,
         });
         let part = self.folder.join("compass.part");
         let kept = fs::create_dir_all(&self.folder)
@@ -747,7 +853,7 @@ impl Compass {
     fn mind_position(&mut self) {
         // The pages of a way need it as much as the map does.
         let needed = self.screen.has_map() || self.screen == Screen::Search || self.goal.is_some();
-        let wanted = self.guide.is_some() || self.open && needed && !self.regions.is_empty();
+        let wanted = self.guide.is_some() || self.open && needed;
         if self.asked_position != Some(wanted) && (wanted || self.asked_position.is_some()) {
             self.asked_position = Some(wanted);
             self.ask(json!({"do": "position", "on": wanted}));
@@ -755,6 +861,162 @@ impl Compass {
                 self.here = None;
                 self.position_note.clear();
             }
+        }
+    }
+
+    // What servers know
+
+    /// Whether the map is drawn from live tiles. Without a connection, a map of the region is better.
+    fn has_live_map(&self, middle: Spot) -> bool {
+        self.online && (self.connected != Some(false) || !self.regions.iter().any(|region| region.bounds.has(middle)))
+    }
+
+    /// Whether a server is asked, or the maps on the phone.
+    fn asks_servers(&self) -> bool {
+        self.online && (self.connected != Some(false) || self.regions.is_empty())
+    }
+
+    /// Asks a server. Returns the number that its answer will have.
+    fn inquire(&mut self, mut request: Value) -> u64 {
+        self.question += 1;
+        request["id"] = json!(self.question);
+        self.ask(request);
+        self.question
+    }
+
+    fn tile_folder(&self) -> PathBuf {
+        self.folder.join("tiles")
+    }
+
+    fn ask_for_tiles(&mut self) {
+        self.tiles_asked = Some(Instant::now());
+        let request = json!({"do": "tiles", "tiles": self.wanted_tiles});
+        self.ask(request);
+    }
+
+    fn search(&mut self, words: String, near: Spot) {
+        if search::coordinates(&words).is_some() || !self.asks_servers() {
+            self.think(Job::Search { words, near });
+            return;
+        }
+        // What is near comes first, for which the neighbourhood is enough.
+        let (lat, lon) = near.degrees();
+        self.inquire(json!({"do": "find", "words": words, "at": [(lat * 100.0).round() / 100.0, (lon * 100.0).round() / 100.0]}));
+    }
+
+    fn search_kind(&mut self, kind: u8, near: Spot, along: Option<Along>) {
+        if !self.asks_servers() {
+            self.think(Job::Kind { kind, near, along });
+            return;
+        }
+        let mut request = json!({"do": "kind", "kind": word_for(kind)});
+        match &along {
+            Some((spots, metres, from)) => request["along"] = json!(online::rest_of(spots, metres, *from)),
+            None => request["at"] = json!(near.degrees()),
+        }
+        let number = self.inquire(request);
+        self.kind_asked = Some((number, kind, near, along));
+    }
+
+    /// Asks when a place is open and how to reach it, or which address a spot has.
+    fn ask_about(&mut self, place: &Place) {
+        if !self.asks_servers() || kinds::is_settlement(place.kind) || place.kind == STREET_NAME {
+            return;
+        }
+        let what = if place.kind == kinds::OTHER { "here" } else { "facts" };
+        let number = self.inquire(json!({"do": what, "name": place.name, "at": place.spot.degrees()}));
+        self.place_asked = Some((number, place.clone()));
+    }
+
+    /// The speed signs on the way that is followed come after it.
+    fn ask_limits(&mut self) {
+        let Some(guide) = self.guide.as_ref().filter(|guide| guide.route.mode == Mode::Car && guide.route.limits.is_empty()) else {
+            return;
+        };
+        if self.asks_servers() {
+            let parts = online::parts_for_limits(&guide.route);
+            self.limits_asked = self.inquire(json!({"do": "limits", "parts": parts}));
+        }
+    }
+
+    /// Takes an answer of a server, or that there is none.
+    fn take_word(&mut self, event: &Value) {
+        let id = event["id"].as_u64().unwrap_or(0);
+        let message = event["message"].as_str().map(str::to_string);
+        match event["do"].as_str().unwrap_or_default() {
+            "find" => {
+                let words = event["words"].as_str().unwrap_or_default().to_string();
+                if words != self.words.trim() {
+                    return;
+                }
+                if let Some(message) = message {
+                    self.searching = false;
+                    if self.regions.is_empty() {
+                        self.note = message;
+                    } else {
+                        let near = self.here.map_or(self.regions[0].bounds.middle(), |here| here.fix.spot);
+                        self.think(Job::Search { words, near });
+                    }
+                    return;
+                }
+                self.answered.push(Answer::Found { words, places: online::places(&event["places"]) });
+            }
+            "kind" => {
+                let Some((_, kind, near, along)) = self.kind_asked.take_if(|(number, ..)| *number == id) else {
+                    return;
+                };
+                if let Some(message) = message {
+                    if self.regions.is_empty() {
+                        self.searching = false;
+                        self.note = message;
+                    } else {
+                        self.think(Job::Kind { kind, near, along });
+                    }
+                    return;
+                }
+                let places = event["places"].as_array().into_iter().flatten().filter_map(|value| online::tagged_place(value, kind));
+                let found = match along {
+                    Some((spots, metres, from)) => online::beside(places.collect(), &spots, &metres, from),
+                    None => {
+                        let mut found: Vec<_> = places.map(|place| Beside { at: near.distance(place.spot), off: 0.0, place }).collect();
+                        found.sort_by(|a, b| a.at.total_cmp(&b.at));
+                        found
+                    }
+                };
+                self.answered.push(Answer::Kind { kind, found });
+            }
+            "facts" | "here" => {
+                let Some((_, place)) = self.place_asked.take_if(|(number, _)| *number == id) else {
+                    return;
+                };
+                if event["do"] == "facts" {
+                    self.answered.push(Answer::Facts(Place { facts: online::facts(&event["tags"]), ..place }));
+                } else if let Some(address) = online::address(&event["place"]) {
+                    self.answered.push(Answer::Address(place.spot, address));
+                }
+            }
+            "ways" => {
+                let Some((_, wish, purpose)) = self.ways_asked.take_if(|(number, ..)| *number == id) else {
+                    return;
+                };
+                let ways = match (message, event["code"].as_u64()) {
+                    (Some(_), _) if !self.regions.is_empty() => {
+                        self.think(Job::Ways { wish, purpose });
+                        return;
+                    }
+                    (Some(message), _) => Err(message),
+                    (None, Some(code)) => Err(online::refusal(code, wish.mode)),
+                    (None, None) => online::ways(&event["answer"], wish.mode),
+                };
+                self.answered.push(Answer::Ways { ways, mode: wish.mode, places: wish.places, purpose });
+            }
+            "limits" if id == self.limits_asked => {
+                let (first, metric) = (event["first"].as_u64().unwrap_or(0) as usize, self.metric);
+                if let Some(guide) = &mut self.guide {
+                    online::add_limits(&mut guide.route, first, &event["limits"], metric);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -786,6 +1048,10 @@ impl Compass {
                         self.note.clear();
                     }
                     self.position_note.clear();
+                    let waited = self.screen == Screen::Place && self.goal == self.place;
+                    if std::mem::take(&mut self.when_here) && waited {
+                        self.look_for_ways(Purpose::Plan);
+                    }
                     self.guide_on(&fix);
                 }
                 "position" => self.position_note = text("message"),
@@ -843,6 +1109,9 @@ impl Compass {
                     }
                 }
                 "price" | "journeys" | "board" | "silent" => {}
+                "tiles" => self.tiles_came = true,
+                "online" => self.connected = event["is"].as_bool(),
+                "word" => self.take_word(&event),
                 "metered" => {
                     self.costly = Some(event["request"].clone());
                     self.note = "This would use mobile data. Tap again to go on.".to_string();
@@ -855,6 +1124,9 @@ impl Compass {
         if stopped {
             self.progress = None;
             self.asked_position = None;
+            self.tiles_asked = None;
+            (self.searching, self.rerouting) = (false, false);
+            self.routing &= self.ways_asked.take().is_none();
             self.maps.iter_mut().for_each(|map| map.waiting = false);
         }
         changed
@@ -968,14 +1240,21 @@ impl Compass {
             self.origin()
         };
         let Some((from, heading)) = origin else {
-            self.note = "Your position is not known yet. To plan a way from somewhere else, tap that place on the map and \
-                         choose START HERE."
+            self.note = "Looking for your position. The way comes as soon as it is known, which is soonest outdoors. To begin \
+                         somewhere else, tap that place on the map and choose START HERE."
                 .to_string();
+            self.when_here = purpose == Purpose::Plan;
             return;
         };
         if let Some(wish) = self.wish(from, heading) {
             self.routing |= purpose == Purpose::Plan;
-            self.think(Job::Ways { wish, purpose });
+            if !self.asks_servers() {
+                self.think(Job::Ways { wish, purpose });
+                return;
+            }
+            // Nobody chooses while driving.
+            let number = self.inquire(json!({"do": "ways", "question": online::question(&wish, purpose != Purpose::Again)}));
+            self.ways_asked = Some((number, wish, purpose));
         }
     }
 
@@ -1047,7 +1326,7 @@ impl Compass {
         }
         // Now that it is known where the traffic stands, there may be a way around it. Asked once.
         let slow = self.way().and_then(|way| way.traffic.as_ref()).is_some_and(|traffic| traffic.delay > WORTH || traffic.closed());
-        if slow && self.priced.is_none() && !self.picked {
+        if slow && self.priced.is_none() && !self.picked && !self.asks_servers() {
             self.priced = Some((Instant::now(), 0.0));
             self.look_for_ways(Purpose::Detour);
         }
@@ -1084,6 +1363,7 @@ impl Compass {
             self.priced = Some((Instant::now(), 0.0));
             self.ways = vec![choice];
             self.chosen = 0;
+            self.ask_limits();
         }
     }
 
@@ -1112,7 +1392,7 @@ impl Compass {
         self.journeys.clear();
         self.journey = 0;
         self.screen = Screen::Transit;
-        if !self.transit {
+        if !self.online {
             return;
         }
         let Some((from, _)) = self.origin() else {
@@ -1135,7 +1415,7 @@ impl Compass {
         self.note.clear();
         self.board.clear();
         self.screen = Screen::Board;
-        let Some(place) = self.place.as_ref().filter(|_| self.transit).map(|place| place.spot.degrees()) else {
+        let Some(place) = self.place.as_ref().filter(|_| self.online).map(|place| place.spot.degrees()) else {
             return;
         };
         self.asked += 1;
@@ -1144,20 +1424,36 @@ impl Compass {
     }
 
     fn take_answers(&mut self, cx: &mut Cx, ui: &WidgetRef) -> bool {
-        let answers: Vec<_> = self.answers.iter().flat_map(|answers| answers.try_iter()).collect();
+        let mut answers = std::mem::take(&mut self.answered);
+        answers.extend(self.answers.iter().flat_map(|answers| answers.try_iter()));
         let changed = !answers.is_empty();
         for answer in answers {
             match answer {
                 Answer::Found { words, places } => {
                     if words == self.words.trim() {
                         self.searching = false;
-                        self.found = places;
+                        // What the user has saved comes first.
+                        let typed = search::fold(&words);
+                        let mut found: Vec<_> = self.saved.iter().filter(|place| search::fold(&place.name).starts_with(&typed)).cloned().collect();
+                        found.extend(places);
+                        self.found = found;
                     }
                 }
                 Answer::Seen(place) => {
                     if matches!(self.screen, Screen::Map | Screen::Place) {
+                        if place.facts == Facts::default() {
+                            self.ask_about(&place);
+                        }
                         self.place = Some(place);
                         self.screen = Screen::Place;
+                    }
+                }
+                Answer::Address(spot, address) => {
+                    if let Some(known) = self.place.as_mut().filter(|known| known.spot == spot && known.kind == kinds::OTHER) {
+                        // Only what nobody has named yet.
+                        if known.name == "Chosen place" || address.spot.distance(spot) < 60.0 && known.name.starts_with("Near ") || known.detail.is_empty() {
+                            (known.name, known.detail) = (address.name, address.detail);
+                        }
                     }
                 }
                 Answer::Kind { kind, found } => {
@@ -1197,6 +1493,7 @@ impl Compass {
                         if self.screen == Screen::Way {
                             self.screen = Screen::Drive;
                         }
+                        self.ask_limits();
                     }
                     Err(error) if self.stops.is_empty() => log!("mobile-os-shell: Compass: no other way: {error}"),
                     Err(error) => self.note = error,
@@ -1213,7 +1510,7 @@ impl Compass {
                 // One that is the same but for a corner is not another way.
                 let differs = |route: &Route| {
                     let other: Vec<_> = route.roads.iter().filter(|(_, road)| !roads.contains(road)).collect();
-                    other.len() > 2
+                    other.len() > 2 && route::shared_part(&guide.route, route) < 0.97
                 };
                 self.rivals = ways.unwrap_or_default().into_iter().filter(differs).take(2).map(Choice::new).collect();
                 self.priced = Some((Instant::now(), done));
@@ -1282,6 +1579,7 @@ impl Compass {
         (self.offer, self.refused, self.time) = (None, None, None);
         self.note.clear();
         self.say(greeting);
+        self.ask_limits();
     }
 
     fn end_drive(&mut self) {
@@ -1398,6 +1696,16 @@ impl Compass {
                 self.screen = Screen::Map;
             }
         }
+        let view = with_map(ui, cx, |map, _| (map.middle().degrees(), map.view().zoom)).filter(|_| self.placed);
+        if let Some(((lat, lon), zoom)) = view {
+            // Enough to begin there again, and not enough to tell a house.
+            let rough = |value: f64| (value * 100.0).round() / 100.0;
+            let view = Some((rough(lat), rough(lon), zoom.clamp(draw::LEAST_ZOOM, 13.0).round()));
+            if self.last_view != view {
+                self.last_view = view;
+                self.keep();
+            }
+        }
         with_map(ui, cx, |map, cx| map.rest(cx));
         self.mind_position();
     }
@@ -1503,7 +1811,10 @@ impl Compass {
     }
 
     fn middle(&self, cx: &mut Cx, ui: &WidgetRef) -> Spot {
-        self.here.map(|here| here.fix.spot).or_else(|| with_map(ui, cx, |map, _| map.middle())).unwrap_or_default()
+        let here = self.here.map(|here| here.fix.spot);
+        // Who looks at another town means that one.
+        let shown = with_map(ui, cx, |map, _| map.middle()).filter(|_| self.placed);
+        if self.following || self.guide.is_some() { here.or(shown) } else { shown.or(here) }.unwrap_or_default()
     }
 
     pub fn handle_actions(&mut self, cx: &mut Cx, ui: &WidgetRef, actions: &Actions) {
@@ -1524,7 +1835,7 @@ impl Compass {
                         self.found.clear();
                     } else {
                         let near = self.middle(cx, ui);
-                        self.think(Job::Search { words, near });
+                        self.search(words, near);
                     }
                 }
             }
@@ -1617,7 +1928,7 @@ impl Compass {
         };
         (self.beside_way, self.searching, self.screen) = (along.is_some(), true, Screen::Search);
         let near = self.middle(cx, ui);
-        self.think(Job::Kind { kind, near, along });
+        self.search_kind(kind, near, along);
     }
 
     /// The buttons on the card of a place.
@@ -1799,7 +2110,7 @@ impl Compass {
             (ids!(compass_voice), &mut self.voice),
             (ids!(compass_light), &mut self.light),
             (ids!(compass_north), &mut self.north_up),
-            (ids!(compass_transit), &mut self.transit),
+            (ids!(compass_online), &mut self.online),
         ] {
             if clicked(cx, id) {
                 *setting = !*setting;
@@ -1846,6 +2157,12 @@ impl Compass {
         if changed || avoid {
             self.keep();
         }
+        if clicked(cx, ids!(compass_forget)) {
+            self.ask(json!({"do": "forget"}));
+            self.last_view = None;
+            self.keep();
+            self.note = "Forgotten. Downloaded regions and saved places are still there.".to_string();
+        }
         if clicked(cx, ids!(compass_maps)) {
             self.screen = Screen::Maps;
         }
@@ -1855,7 +2172,7 @@ impl Compass {
         match self.screen.clone() {
             Screen::Map | Screen::Maps => self.browse(String::new()),
             Screen::Transit | Screen::Board => {
-                self.transit = true;
+                self.online = true;
                 self.keep();
                 if self.screen == Screen::Transit {
                     self.ask_transit();
@@ -1952,6 +2269,8 @@ impl Compass {
 
     fn show_place(&mut self, cx: &mut Cx, ui: &WidgetRef, place: Place) {
         let zoom = match place.kind {
+            kinds::COUNTRY => 5.0,
+            kinds::STATE => 7.5,
             kinds::CITY => 12.0,
             kinds::SMALL_CITY => 13.0,
             kinds::VILLAGE | kinds::SUBURB | kinds::HAMLET => 14.0,
@@ -1960,7 +2279,11 @@ impl Compass {
         with_map(ui, cx, |map, cx| map.go_to(cx, place.spot, zoom, 0.0, -60.0));
         (self.screen, self.following, self.placed) = (Screen::Place, false, true);
         if place.facts == Facts::default() && place.kind < STREET_NAME && !kinds::is_settlement(place.kind) {
-            self.think(Job::Facts(place.clone()));
+            if !self.asks_servers() {
+                self.think(Job::Facts(place.clone()));
+            } else if place.kind != kinds::OTHER {
+                self.ask_about(&place);
+            }
         }
         self.place = Some(place);
     }
@@ -2019,8 +2342,10 @@ impl Compass {
                 }
                 Some(MapAction::Tap { spot, reach, zoom }) if matches!(self.screen, Screen::Map | Screen::Place) => {
                     self.note.clear();
-                    if self.regions.iter().any(|region| region.bounds.has(spot)) {
-                        self.think(Job::Look { spot, reach, zoom });
+                    let live = self.has_live_map(spot);
+                    if live || self.regions.iter().any(|region| region.bounds.has(spot)) {
+                        let live = live.then(|| self.tile_folder());
+                        self.think(Job::Look { spot, reach, zoom, live });
                     } else if self.screen == Screen::Place {
                         self.place = None;
                         self.screen = Screen::Map;
@@ -2057,14 +2382,31 @@ impl Compass {
                     ui.text_input(cx, ids!(compass_words)).set_text(cx, &words);
                     let near = self.middle(cx, ui);
                     (self.words, self.searching, self.screen) = (words.clone(), true, Screen::Search);
-                    self.think(Job::Search { words, near });
+                    self.search(words, near);
                 }
             }
         }
         let mut changed = self.follow_service();
         changed |= self.take_answers(cx, ui);
         if self.open {
-            with_map(ui, cx, |map, cx| map.take_picture(cx));
+            let came = std::mem::take(&mut self.tiles_came);
+            let fingers = self.screen.has_map();
+            let (wanted, pinched) = with_map(ui, cx, |map, cx| {
+                map.take_picture(cx);
+                if came {
+                    map.look_again(cx);
+                }
+                let pinched = if fingers { map.follow_fingers(cx) } else { map.forget_fingers() };
+                (map.take_wanted(), pinched)
+            })
+            .unwrap_or_default();
+            if let Some(wanted) = wanted.filter(|wanted| *wanted != self.wanted_tiles) {
+                self.wanted_tiles = wanted;
+                self.ask_for_tiles();
+            }
+            if pinched {
+                (self.placed, self.following, changed) = (true, false, true);
+            }
             if changed {
                 self.show(cx, ui, Scroll::Keep);
             }
@@ -2090,6 +2432,9 @@ impl Compass {
             }
             self.mind_position();
             self.mind_traffic();
+            if self.open && !self.wanted_tiles.is_empty() && self.tiles_asked.is_none_or(|when| when.elapsed() >= TILES_AGAIN) {
+                self.ask_for_tiles();
+            }
             if self.open && self.here.is_some_and(|here| here.since.elapsed() >= STALE) {
                 self.show(cx, ui, Scroll::Keep);
             }
@@ -2283,14 +2628,21 @@ impl Compass {
     fn show_map(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         if !self.regions_known {
             self.regions_known = true;
-            let regions = self.regions.clone();
-            if let Some(Err(error)) = with_map(ui, cx, |map, cx| map.set_regions(cx, regions)) {
+            let (regions, folder) = (self.regions.clone(), self.tile_folder());
+            if let Some(Err(error)) = with_map(ui, cx, |map, cx| map.set_regions(cx, regions, folder)) {
                 self.note = error;
             }
         }
-        if !self.placed && !self.regions.is_empty() {
-            // The first look: all of the first map, until the position is known.
-            self.show_bounds = Some(self.regions[0].bounds);
+        if !self.placed {
+            // The first look, until the position is known: where the map was last, or all of the first one.
+            let (spot, zoom) = match self.last_view {
+                Some((lat, lon, zoom)) => (Spot::from_degrees(lat, lon), zoom),
+                None => first_look(),
+            };
+            with_map(ui, cx, |map, cx| map.begin_at(cx, spot, zoom));
+            if self.last_view.is_none() && !self.regions.is_empty() {
+                self.show_bounds = Some(self.regions[0].bounds);
+            }
             (self.placed, self.following) = (true, true);
         }
         if let Some(bounds) = self.show_bounds.take() {
@@ -2325,7 +2677,9 @@ impl Compass {
         let (following, light) = (self.following, self.light);
         let speed = self.here.map_or(0.0, |here| here.fix.speed);
         let to_next = guide.map_or(f64::MAX, Guide::to_next);
+        let live = with_map(ui, cx, |map, _| map.middle()).is_some_and(|middle| self.has_live_map(middle));
         with_map(ui, cx, |map, cx| {
+            map.set_live(cx, live);
             map.set_light(cx, light);
             map.set_lines(cx, lines);
             map.set_marker(cx, marker);
@@ -2363,7 +2717,7 @@ impl Compass {
             self.clear_words(cx, ui);
         }
         let has_map = self.screen.has_map();
-        let none = self.regions.is_empty() && self.maps_known;
+        let none = self.regions.is_empty() && self.maps_known && !self.online;
         if has_map && !none {
             self.show_map(cx, ui);
         }
@@ -2377,19 +2731,16 @@ impl Compass {
         let local = |id: &str| self.maps.iter().find(|map| map.id == id).cloned();
         let empty = match &screen {
             _ if has_map && none && !self.is_busy() => {
-                "Compass works without a connection, so it needs a map on the phone first.\n\nChoose your region. Its data comes \
-                 from OpenStreetMap once, and the phone makes the map from it. After that, Compass asks nobody anything: not \
-                 where things are, not how to get there, and it tells nobody where you are."
+                "Compass is set to work without a connection, so it needs a map on the phone.\n\nChoose your region. Its data comes \
+                 from OpenStreetMap once, and the phone makes the map from it. Or turn on LIVE MAP AND SEARCH under MORE."
                     .to_string()
             }
             _ if has_map && none => {
                 let busy = self.maps.iter().find(|map| map.waiting);
                 busy.map_or(String::new(), |map| format!("{}\n{}", map.name, self.state_of(map)))
             }
-            Screen::Transit | Screen::Board if !self.transit => {
-                "Timetables change every day, so public transport needs a connection.\n\nCompass asks Transitous, a free service \
-                 that volunteers run with the open data of transport companies. It learns where the journey begins and ends, and \
-                 when, each time that you ask. Everything else goes on without a connection."
+            Screen::Transit | Screen::Board if !self.online => {
+                "Timetables change every day, so public transport needs a connection, and Compass is set to work without one."
                     .to_string()
             }
             Screen::Transit if rows.is_empty() && self.waiting_live => "Asking for journeys…".to_string(),
@@ -2406,14 +2757,16 @@ impl Compass {
             }
             Screen::Search if self.searching && rows.is_empty() => String::new(),
             Screen::Search if rows.is_empty() && self.kind.is_some() => {
-                if self.beside_way { "There is none beside the rest of the way." } else { "There is none on your maps." }.to_string()
+                if self.beside_way { "There is none beside the rest of the way." } else { "There is none near here." }.to_string()
             }
             Screen::Search if rows.is_empty() && self.words.trim().is_empty() => {
                 "Type a place, a street with a number, “pharmacy”, or coordinates.\n\nPlaces that you save are listed here. What \
                  you search for is not kept."
                     .to_string()
             }
-            Screen::Search if rows.is_empty() && !self.searching => "Nothing on your maps has this name.".to_string(),
+            // The note above says why.
+            Screen::Search if rows.is_empty() && !self.note.is_empty() => String::new(),
+            Screen::Search if rows.is_empty() && !self.searching => "Nothing was found.".to_string(),
             Screen::Maps if rows.is_empty() => "There is no map on the phone yet.".to_string(),
             Screen::Library(within) if rows.is_empty() => match &self.offers_of {
                 Some(page) if page.within == *within && page.words == self.words.trim() => "No region has this name.".to_string(),
@@ -2445,7 +2798,7 @@ impl Compass {
         let main = match &screen {
             Screen::Map | Screen::Place | Screen::Way | Screen::Drive if none && !self.is_busy() => "CHOOSE A MAP".to_string(),
             Screen::Maps => "ADD A MAP".to_string(),
-            Screen::Transit | Screen::Board if !self.transit => "TURN ON PUBLIC TRANSPORT".to_string(),
+            Screen::Transit | Screen::Board if !self.online => "GO ONLINE".to_string(),
             Screen::Key if self.key.is_empty() => "GO ON WITHOUT".to_string(),
             Screen::Key => "USE THIS KEY".to_string(),
             Screen::Stops => "ADD A STOP".to_string(),
@@ -2491,11 +2844,15 @@ impl Compass {
         let planning = card && (screen == Screen::Way || screen == Screen::Place && !self.adding && guide.is_none() && self.guide.is_none());
         let can_stop = card && screen == Screen::Place && (self.adding || self.guide.is_some());
         let facts = self.place.as_ref().filter(|_| card && screen == Screen::Place).map(|place| place.facts.clone()).unwrap_or_default();
-        let station = screen == Screen::Place && self.place.as_ref().is_some_and(|place| place.kind == kinds::STATION);
+        let station = screen == Screen::Place && self.place.as_ref().is_some_and(|place| matches!(place.kind, kinds::STATION | kinds::STOP));
         let typing_kinds = screen == Screen::Search && self.words.trim().is_empty();
+        let kinds = typing_kinds || on_map && screen == Screen::Map;
         let note = match (&self.note, guide) {
             (note, _) if !note.is_empty() => note.clone(),
             (_, Some(_)) if self.here.is_none() => "Waiting for the satellites…".to_string(),
+            _ if on_map && self.online && self.connected == Some(false) && !self.wanted_tiles.is_empty() => {
+                "There is no connection, so parts of the map are missing.".to_string()
+            }
             _ => String::new(),
         };
         let region = match &screen {
@@ -2510,12 +2867,12 @@ impl Compass {
         visible(ids!(compass_banner), guide.is_some());
         visible(ids!(compass_card), card);
         visible(ids!(compass_modes), planning);
-        visible(ids!(compass_kinds), typing_kinds);
+        visible(ids!(compass_kinds), kinds);
         visible(ids!(compass_kinds_more), typing_kinds);
         visible(ids!(compass_ways), card && screen == Screen::Way && self.ways.len() > 1);
         visible(ids!(compass_offer), card && guide.is_some() && self.offer.is_some());
         visible(ids!(compass_journey_actions), card && screen == Screen::Journey);
-        visible(ids!(compass_time), screen == Screen::Options || screen == Screen::Transit && self.transit);
+        visible(ids!(compass_time), screen == Screen::Options || screen == Screen::Transit && self.online);
         visible(ids!(compass_options), screen == Screen::Options);
         visible(ids!(compass_stop_actions), screen == Screen::Stops && !self.stops.is_empty());
         visible(ids!(compass_order), screen == Screen::Stops && self.stops.len() > 1);
@@ -2667,7 +3024,7 @@ impl Compass {
         text(cx, ids!(compass_tolls), &onoff("AVOID TOLLS", self.no_tolls));
         text(cx, ids!(compass_motorways), &onoff("AVOID MOTORWAYS", self.no_motorways));
         text(cx, ids!(compass_ferries), &onoff("AVOID FERRIES", self.no_ferries));
-        text(cx, ids!(compass_transit), &onoff("PUBLIC TRANSPORT", self.transit));
+        text(cx, ids!(compass_online), &onoff("LIVE MAP AND SEARCH", self.online));
         text(cx, ids!(compass_traffic), &onoff("LIVE TRAFFIC", self.traffic));
         text(cx, ids!(compass_north), if self.north_up { "ON THE WAY: NORTH IS UP" } else { "ON THE WAY: AHEAD IS UP" });
         text(cx, ids!(compass_units), if self.metric { "DISTANCES: KILOMETRES" } else { "DISTANCES: MILES" });
@@ -2701,7 +3058,7 @@ fn bend_of(turn: Turn) -> f32 {
         Turn::Left => -2.0,
         Turn::SlightLeft | Turn::KeepLeft | Turn::ExitLeft => -1.0,
         Turn::Roundabout(_) => 8.0,
-        Turn::ArriveLeft | Turn::ArriveRight | Turn::Stop(_) => 9.0,
+        Turn::Arrive | Turn::ArriveLeft | Turn::ArriveRight | Turn::Stop(_) => 9.0,
     }
 }
 
@@ -2716,6 +3073,35 @@ mod tests {
         assert_eq!(two_lines("At the roundabout, take the 2nd exit onto Herrengasse", 27), "At the roundabout, take the\n2nd exit onto Herrengasse");
         assert_eq!(two_lines("Fürst-Franz-Josef-Straße-Ünter", 27), "Fürst-Franz-Josef-Straße-Ün\nter");
         assert_eq!(two_lines("Keep left onto Some Road With A Very Long Name Indeed", 20), "Keep left onto Some\nRoad With A Very Lo…");
+    }
+
+    #[test]
+    fn the_first_look_is_at_the_clocks_part_of_the_world() {
+        let near = |text: &str, lat: f64, lon: f64| place_of_zone(text).unwrap().distance(Spot::from_degrees(lat, lon)) < 2_000.0;
+        assert!(near("+404251-0740023", 40.714, -74.006) && near("+5130-00007", 51.5, -0.117) && near("-3352+15113", -33.867, 151.217));
+        for wrong in ["", "+", "+40", "+4a42-07400", "x"] {
+            assert!(place_of_zone(wrong).is_none(), "{wrong}");
+        }
+        assert!(counts_in_miles("US") && counts_in_miles("GB,GG,IM,JE") && !counts_in_miles("CH,DE,LI") && !counts_in_miles("CA,BS"));
+    }
+
+    #[test]
+    fn answers_of_servers_count_only_while_they_are_wanted() {
+        let mut compass = Compass { words: "castle".to_string(), searching: true, ..Compass::default() };
+        let place = json!({"properties": {"name": "Castle", "osm_key": "historic", "osm_value": "castle"}, "geometry": {"coordinates": [9.5, 47.0]}});
+        compass.take_word(&json!({"do": "find", "id": 1, "words": "cas", "places": [place]}));
+        assert!(compass.answered.is_empty() && compass.searching);
+        compass.take_word(&json!({"do": "find", "id": 2, "words": "castle", "places": [place]}));
+        assert!(matches!(&compass.answered[..], [Answer::Found { places, .. }] if places[0].name == "Castle"));
+        compass.take_word(&json!({"do": "find", "id": 3, "words": "castle", "message": "There is no connection."}));
+        assert_eq!((compass.searching, compass.note.as_str()), (false, "There is no connection."));
+        let wish = Wish { places: vec![spot(1.0, 1.0), spot(2.0, 2.0)], ..Wish::default() };
+        compass.ways_asked = Some((7, wish, Purpose::Plan));
+        compass.take_word(&json!({"do": "ways", "id": 6, "code": 442}));
+        assert_eq!(compass.answered.len(), 1);
+        compass.take_word(&json!({"do": "ways", "id": 7, "code": 442}));
+        assert!(matches!(&compass.answered[1], Answer::Ways { ways: Err(error), .. } if error == "No road leads there by car."));
+        assert!(compass.ways_asked.is_none());
     }
 
     #[test]
@@ -2760,6 +3146,8 @@ mod tests {
         compass.goal = compass.place.clone();
         compass.stops.push(Place { name: "Shelter".to_string(), ..place.clone() });
         (compass.metric, compass.light) = (false, true);
+        compass.last_view = Some((52.09, 5.12, 13.0));
+        compass.online = false;
         compass.keep();
         let files: Vec<_> = fs::read_dir(data.join("compass")).unwrap().map(|file| file.unwrap().file_name()).collect();
         assert_eq!(files, ["compass.json"]);
@@ -2768,7 +3156,8 @@ mod tests {
         let mut again = Compass::default();
         again.load(&data);
         fs::remove_dir_all(&data).unwrap();
-        assert!(!again.metric && again.voice && again.light);
+        assert!(!again.metric && again.voice && again.light && !again.online);
+        assert_eq!(again.last_view, Some((52.09, 5.12, 13.0)));
         assert_eq!(again.saved[0].name, "Home");
         assert!(again.saved[0].spot.distance(place.spot) < 0.1);
     }
