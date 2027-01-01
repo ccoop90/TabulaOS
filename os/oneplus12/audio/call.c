@@ -21,8 +21,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 #include "sound.h"
@@ -31,14 +29,11 @@
 #define VOICE_LINE 0x11c05000
 
 /* Keys and values from the phone's own calibration database. */
-#define KEY_STREAM_RX 0xa1000000
 #define KEY_DEVICE_PP_TX 0xad000000
 #define KEY_STREAM_PP_RX 0xaf000000
-#define KEY_STREAM_TX 0xb1000000
 #define KEY_VOICE_LINE 0xb3000000
 #define STREAM_CALL_RX 0xa1000010
 #define DEVICE_EARPIECE 0xa2000004
-#define DEVICE_SPEAKER_MICS 0xa3000001
 #define DEVICE_EARPIECE_MICS 0xa3000004
 #define DEVICE_PP_CALL_RX 0xac000005
 #define DEVICE_PP_TWO_MICS 0xad000009
@@ -84,7 +79,7 @@ static struct chain hear = {
 };
 static struct chain talk = {
     .name = "microphones",
-    .link_name = "CODEC_DMA-LPAIF_RXTX-TX-3",
+    .link_name = MICROPHONES,
     .session = 103,
     .direction = TX,
     .format = AGM_FORMAT_PCM_S16_LE,
@@ -93,7 +88,7 @@ static struct chain talk = {
 };
 
 /* The way of the two microphones through the codec, and what these controls are at
- * without a call. */
+ * while nobody listens. */
 static const struct { const char *name, *on, *off; } switches[] = {
     {"TX_AIF1_CAP Mixer DEC0", "1", "0"},
     {"TX DEC0 MUX", "SWR_MIC", "MSM_DMIC"},
@@ -123,7 +118,18 @@ bool in_call(void) {
     return hear.handle != 0;
 }
 
-/* The two microphones change places between the earpiece and the loudspeakers. */
+int set_microphones(struct mixer *mixer, bool on, bool speaker) {
+    int result = 0;
+
+    for (size_t i = 0; i < sizeof(switches) / sizeof(switches[0]); i++)
+        result |= set_control(mixer, switches[i].name, on ? switches[i].on : switches[i].off);
+    result |= set_control(mixer, "TX SMIC MUX0",
+                          !on ? "ZERO" : speaker ? "SWR_MIC9" : "SWR_MIC4");
+    result |= set_control(mixer, "TX SMIC MUX1",
+                          !on ? "ZERO" : speaker ? "SWR_MIC4" : "SWR_MIC9");
+    return result;
+}
+
 static int set_route(bool call, bool speaker) {
     struct mixer *mixer = mixer_open(0);
     int result;
@@ -132,12 +138,7 @@ static int set_route(bool call, bool speaker) {
         return check(-ENODEV, "sound card", "opening the mixer");
     result = set_control(mixer, "TFA_CHIP_SELECTOR", call && !speaker ? "1" : "3");
     result |= set_control(mixer, "TFA Profile", call && !speaker ? "receiver" : "speaker");
-    for (size_t i = 0; i < sizeof(switches) / sizeof(switches[0]); i++)
-        result |= set_control(mixer, switches[i].name, call ? switches[i].on : switches[i].off);
-    result |= set_control(mixer, "TX SMIC MUX0",
-                          !call ? "ZERO" : speaker ? "SWR_MIC9" : "SWR_MIC4");
-    result |= set_control(mixer, "TX SMIC MUX1",
-                          !call ? "ZERO" : speaker ? "SWR_MIC4" : "SWR_MIC9");
+    result |= set_microphones(mixer, call, speaker);
     mixer_close(mixer);
     return result;
 }
@@ -188,13 +189,15 @@ static int start_call(bool speaker, bool muted) {
     const uint32_t line = VOICE_LINE, microphones[] = {VOICE_LINE, CHANNELS};
 
     stop_player();
+    /* A recording has the microphones on another chain. */
+    stop_recording();
     on_speaker = speaker;
     if (open_call(speaker) ||
         /* The voice line is for both chains, so both have to be open. */
         send_param(&hear, CALL_MANAGER, PARAM_VOICE_LINE, &line, sizeof(line), "voice line") ||
         send_param(&talk, CALL_MANAGER, PARAM_MICROPHONES, microphones, sizeof(microphones),
                    "number of microphones") ||
-        set_converter(&hear, TAG_CALL_CONVERTER) || set_converter(&hear, TAG_CONVERTER) ||
+        set_converter(&hear, TAG_CALL_CONVERTER, 24) || set_converter(&hear, TAG_CONVERTER, 24) ||
         (speaker && protect_speakers(&hear)) || set_volume() || set_mute(muted) ||
         start_chain(&hear) || (speaker && open_sense()) || start_chain(&talk)) {
         stop_call();
@@ -287,24 +290,10 @@ static void hang_up(void) {
 }
 
 int open_calls(const char *path, uid_t user, gid_t group) {
-    struct sockaddr_un address = {.sun_family = AF_UNIX};
-    mode_t mask;
-    int result;
-
-    if (find_link(&hear) || find_link(&talk) || strlen(path) >= sizeof(address.sun_path))
-        return check(-EINVAL, "calls", path);
-    strcpy(address.sun_path, path);
-    unlink(path);
-    listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    mask = umask(0177);
-    result = listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) ||
-             chown(path, user, group) || listen(listener, 4);
-    umask(mask);
-    if (result) {
-        check(errno, "calls", path);
-        close_calls();
-    }
-    return result;
+    if (find_link(&hear) || find_link(&talk))
+        return -ENODEV;
+    listener = listen_at(path, user, group);
+    return listener < 0 ? -EIO : 0;
 }
 
 void watch_calls(struct pollfd wait[CALL_WAITS]) {

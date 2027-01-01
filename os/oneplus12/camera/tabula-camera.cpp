@@ -9,14 +9,27 @@
 //   tabula-camera stream NAME WIDTHxHEIGHT   write frames (NV12, tightly packed) to the standard output
 //                                            until that closes, a line "quit" arrives on the input, or a
 //                                            signal asks to stop; the end of the input alone means nothing
+//   tabula-camera serve                      stay with Android's camera service and take one request after
+//                                            the other from the input, each in a line:
+//                                              stream NAME WIDTHxHEIGHT PIPE   write frames to the pipe at
+//                                                                              this path until its reader leaves
+//                                            until the input ends, a line "quit" arrives, or a signal asks to
+//                                            stop. The output gets a line "ready" when Android's camera service
+//                                            has answered, and a line "off N" for each request when its camera
+//                                            is closed again: N is 0 if all went well.
+//
+// Android's camera service needs some seconds to start, and it ends itself when its caller goes away.
+// So a camera after another one, or the same one again, is quick only for a caller that stays: "serve".
 #include <aidl/android/hardware/camera/device/BnCameraDeviceCallback.h>
 #include <aidl/android/hardware/camera/device/ICameraDevice.h>
 #include <aidl/android/hardware/camera/device/ICameraDeviceSession.h>
 #include <aidl/android/hardware/camera/provider/BnCameraProviderCallback.h>
 #include <aidl/android/hardware/camera/provider/ICameraProvider.h>
+#include <android/binder_ibinder.h>
 #include <android/hardware_buffer.h>
 #include <system/camera_metadata_tags.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cinttypes>
 #include <csignal>
@@ -26,10 +39,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <map>
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -69,6 +85,46 @@ static void say(const char *format, ...)
     vfprintf(stderr, format, more);
     va_end(more);
     fputc('\n', stderr);
+}
+
+// The lines that come on the standard input.
+struct Input {
+    std::string kept;
+    bool ended = false;
+
+    // 1 with the next line, 0 if none has come within so many milliseconds, -1 when the input has ended.
+    int line(std::string &found, int milliseconds)
+    {
+        for (;;) {
+            size_t end = kept.find('\n');
+            if (end != std::string::npos) {
+                found = kept.substr(0, end);
+                kept.erase(0, end + 1);
+                return 1;
+            }
+            if (ended) return -1;
+            struct pollfd in = {0, POLLIN, 0};
+            char text[256];
+            if (poll(&in, 1, milliseconds) <= 0) return 0;
+            ssize_t length = read(0, text, sizeof text);
+            if (length < 0 && errno == EINTR) return 0;
+            if (length <= 0) {
+                ended = true;
+                continue;
+            }
+            // Nothing that we are asked for is nearly this long.
+            if (kept.size() > 4096) kept.clear();
+            kept.append(text, length);
+            milliseconds = 0;
+        }
+    }
+};
+
+// Whether the reader of a pipe has left. A stream then need not wait for its next picture to find that out.
+static bool reader_left(int pipe)
+{
+    struct pollfd about = {pipe, 0, 0};
+    return poll(&about, 1, 0) > 0 && (about.revents & POLLERR);
 }
 
 // --- camera metadata: a flat list of entries (system/media/camera/include/system/camera_metadata.h)
@@ -235,6 +291,7 @@ struct Session : public BnCameraDeviceCallback {
     int errors = 0, device_errors = 0;  // error notices since the last picture, and those that end the camera
     int answers = 0, not_ours = 0, failed = 0, unreadable = 0;  // buffers that came back, and those without a picture
     bool closing = false;          // we are stopping: requests that are still on their way come back as failed
+    bool refused = false;          // the service has not taken a request
     int waiting = 0;               // requests that the service has not answered yet
     bool manages = false;          // the service asks for buffers itself
 
@@ -391,12 +448,20 @@ static std::shared_ptr<ICameraProvider> provider()
     return found;
 }
 
-static int list(void)
+// Android's camera service, which has been told whom to tell what changes. Nothing, with the reason said, if
+// it does not come.
+static std::shared_ptr<ICameraProvider> service_with_watcher()
 {
     std::shared_ptr<ICameraProvider> service = provider();
+    if (service && !good(service->setCallback(ndk::SharedRefBase::make<Watcher>()), "setCallback")) service = nullptr;
+    return service;
+}
+
+static int list(void)
+{
+    std::shared_ptr<ICameraProvider> service = service_with_watcher();
     std::vector<std::string> names;
     if (!service) return 1;
-    if (!good(service->setCallback(ndk::SharedRefBase::make<Watcher>()), "setCallback")) return 1;
     if (!good(service->getCameraIdList(&names), "getCameraIdList")) return 1;
     printf("cameras: %zu\n", names.size());
     for (const std::string &name : names) {
@@ -469,16 +534,66 @@ static int buffer(int width, int height)
     return result ? 1 : 0;
 }
 
-static int run(const std::string &name, int width, int height, int count, const char *file)
+// Keeps the service busy with as many requests as it may hold, until the session closes. This is a thread of its
+// own, because Android's camera service takes each request at the pace of its frames: a picture that has come would
+// wait behind that call for the next one, and then two would go out at once.
+static void keep_asking(ICameraDeviceSession &session, Session &ours, const CameraMetadata &settings, int most)
 {
-    std::shared_ptr<ICameraProvider> service = provider();
+    for (int number = 0;; number++) {
+        std::vector<CaptureRequest> requests(1);
+        StreamBuffer out;
+        requests[0].frameNumber = number;
+        if (number == 0) requests[0].settings = settings;  // later requests repeat them
+        requests[0].inputBuffer.streamId = -1;
+        out.streamId = 0;
+        out.status = BufferStatus::OK;
+        std::unique_lock<std::mutex> hold(ours.lock);
+        ours.changed.wait(hold, [&] {
+            return ours.closing || (ours.waiting < most && (ours.manages || !ours.idle.empty()));
+        });
+        if (ours.closing) return;
+        if (!ours.manages) {
+            Buffer &buffer = ours.buffers[ours.idle.front()];
+            ours.idle.pop_front();
+            out.bufferId = buffer.id;
+            if (!buffer.sent) out.buffer = handle_of(buffer);
+            buffer.sent = true;
+        }
+        requests[0].outputBuffers.push_back(std::move(out));
+        ours.waiting++;
+        hold.unlock();
+        int32_t taken = 0;
+        if (good(session.processCaptureRequest(requests, {}, &taken), "processCaptureRequest") && taken == 1) continue;
+        hold.lock();
+        ours.refused = true;
+        ours.changed.notify_all();
+        return;
+    }
+}
+
+// How many milliseconds ago a picture was taken. The camera's times count from the phone's start, as this clock does.
+static double age_of(const Frame &frame)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_BOOTTIME, &now);
+    return now.tv_sec * 1e3 + (now.tv_nsec - frame.time) / 1e6;
+}
+
+// Opens one camera and takes its pictures: COUNT of them, of which it says what they hold, or with no count as
+// many as come, each written to `out`, until the reader there leaves or we are asked to stop. Closes the camera
+// again. `serving` says that the input is the one of "serve", whose end is the end of all.
+static int run(const std::shared_ptr<ICameraProvider> &service, const std::string &name, int width, int height,
+               int count, const char *file, int out, Input &input, bool serving)
+{
     std::shared_ptr<ICameraDevice> device;
     std::shared_ptr<ICameraDeviceSession> session;
     std::shared_ptr<Session> ours = ndk::SharedRefBase::make<Session>();
     CameraMetadata about, settings;
     std::vector<HalStream> answer;
+    std::thread asking;
     if (!service) return 1;
-    if (!good(service->setCallback(ndk::SharedRefBase::make<Watcher>()), "setCallback")) return 1;
+    // A reader that has left already, as when the user went on at once: no camera is switched on for it.
+    if (count <= 0 && reader_left(out)) return 0;
     if (!good(service->getCameraDeviceInterface(name, &device), "getCameraDeviceInterface") || !device) return 1;
     if (!good(device->getCameraCharacteristics(&about), "getCameraCharacteristics")) return 1;
     ours->manages = find(about.metadata, BUFFER_MANAGEMENT).data != nullptr;
@@ -532,14 +647,16 @@ static int run(const std::string &name, int width, int height, int count, const 
         }
         if (!have) break;
 
-        int sent = 0, got = 0;
+        int got = 0, dated = 0;
+        double ages = 0, oldest = 0;  // of the pictures that say when they were taken
         auto latest = std::chrono::steady_clock::now();  // when the last picture came, or when we began
         double sum = 0, squares = 0;
         int64_t first = 0, last = 0;
         Frame kept;
         result = 0;
-        bool listening = true;
-        while (!leave && (count <= 0 || got < count)) {
+        bool listening = true, over = false;
+        asking = std::thread(keep_asking, std::ref(*session), std::ref(*ours), std::cref(settings), most);
+        while (!leave && !over && (count <= 0 || got < count)) {
             std::unique_lock<std::mutex> hold(ours->lock);
             // A stream has no time limit, and a request may fail now and then: only errors with no picture
             // between them count against it.
@@ -548,44 +665,19 @@ static int run(const std::string &name, int width, int height, int count, const 
                 result = 1;
                 break;
             }
-            // Keep the service busy with as many requests as it may hold, one at a time: Android's camera service
-            // takes each request at the pace of its frames, so the pictures that have come are looked at in between.
-            // (A loop that first filled the service up never got to them: it was never full.)
+            if (ours->refused) {
+                result = 1;
+                break;
+            }
             if (ours->frames.empty() && std::chrono::steady_clock::now() - latest > std::chrono::seconds(10)) {
                 say("camera: no picture for ten seconds (buffers that came back: %d; not ours %d, failed %d, "
                     "unreadable %d)", ours->answers, ours->not_ours, ours->failed, ours->unreadable);
                 result = 1;
                 break;
             }
-            if (ours->frames.empty() && ours->waiting < most && (ours->manages || !ours->idle.empty())) {
-                CaptureRequest request;
-                StreamBuffer out;
-                request.frameNumber = sent++;
-                if (request.frameNumber == 0) request.settings = settings;  // later requests repeat them
-                request.inputBuffer.streamId = -1;
-                out.streamId = 0;
-                out.status = BufferStatus::OK;
-                if (!ours->manages) {
-                    Buffer &buffer = ours->buffers[ours->idle.front()];
-                    ours->idle.pop_front();
-                    out.bufferId = buffer.id;
-                    if (!buffer.sent) out.buffer = handle_of(buffer);
-                    buffer.sent = true;
-                }
-                request.outputBuffers.push_back(std::move(out));
-                std::vector<CaptureRequest> requests;
-                requests.push_back(std::move(request));
-                int32_t taken = 0;
-                ours->waiting++;
-                hold.unlock();
-                bool went = good(session->processCaptureRequest(requests, {}, &taken), "processCaptureRequest")
-                    && taken == 1;
-                hold.lock();
-                if (!went) { result = 1; break; }
-                continue;
-            }
             if (ours->frames.empty()) {
                 ours->changed.wait_for(hold, std::chrono::seconds(1));
+                if (count <= 0 && reader_left(out)) over = true;
                 continue;
             }
             latest = std::chrono::steady_clock::now();
@@ -596,6 +688,12 @@ static int run(const std::string &name, int width, int height, int count, const 
             got++;
             if (!first) first = frame.time;
             last = frame.time;
+            if (frame.time) {
+                double age = age_of(frame);
+                ages += age;
+                oldest = std::max(oldest, age);
+                dated++;
+            }
             if (count > 0) {
                 // What the brightness of every 16th point says about the picture.
                 double total = 0, squared = 0;
@@ -612,21 +710,24 @@ static int run(const std::string &name, int width, int height, int count, const 
             } else {
                 size_t done = 0;
                 while (done < frame.data.size()) {
-                    ssize_t wrote = write(1, frame.data.data() + done, frame.data.size() - done);
-                    if (wrote <= 0) { leave = 1; break; }
+                    ssize_t wrote = write(out, frame.data.data() + done, frame.data.size() - done);
+                    if (wrote <= 0) { over = true; break; }
                     done += wrote;
                 }
-                // A line "quit" on the input ends the stream. An input that has ended says nothing: for a program
-                // that is started over SSH it has ended before the first frame.
-                struct pollfd in = {0, POLLIN, 0};
-                char line[64];
-                if (listening && poll(&in, 1, 0) > 0) {
-                    ssize_t length = read(0, line, sizeof line);
-                    if (length >= 4 && !memcmp(line, "quit", 4)) leave = 1;
-                    else if (length <= 0) listening = false;
-                }
+                // A line "quit" on the input ends the stream, and all of "serve". An input that has ended says
+                // nothing to a single stream: for a program that is started over SSH it has ended before the
+                // first frame. The input of "serve" is the camera service's: when it ends, nobody is left to
+                // ask for a camera or to hear of one.
+                std::string line;
+                int came = listening ? input.line(line, 0) : 0;
+                if (came > 0 && !line.compare(0, 4, "quit")) leave = 1;
+                else if (came < 0 && serving) leave = 1;
+                else if (came < 0) listening = false;
             }
         }
+        if (dated)
+            say("camera: %d pictures, handed on %.0f ms after they were taken, the latest after %.0f ms", got,
+                ages / dated, oldest);
         if (count > 0 && got > 1 && last > first)
             printf("frames: %d, %.1f a second, last brightness %.1f, spread %.1f\n", got,
                    (got - 1) * 1e9 / (last - first), sum, squares);
@@ -643,30 +744,97 @@ static int run(const std::string &name, int width, int height, int count, const 
     {
         std::lock_guard<std::mutex> hold(ours->lock);
         ours->closing = true;
+        ours->changed.notify_all();
     }
+    if (asking.joinable()) asking.join();
     good(session->flush(), "flush");
     if (good(session->close(), "close")) say("camera: closed");
     for (auto &each : ours->buffers) AHardwareBuffer_release(each.second.memory);
     return result;
 }
 
+// Opens the pipe that a stream was asked for, for writing, once its reader is there: the one who asked opens it
+// for reading and waits. -1, with the reason said, if this is no such pipe or nobody comes to read it.
+static int pipe_for(const char *path)
+{
+    for (int tries = 0; !leave && tries < 500; tries++) {
+        int pipe = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (pipe >= 0) {
+            struct stat about;
+            if (fstat(pipe, &about) || !S_ISFIFO(about.st_mode)) {
+                say("camera: %s is not a pipe", path);
+                close(pipe);
+                return -1;
+            }
+            // Writing waits for the reader from here on, as into any pipe.
+            fcntl(pipe, F_SETFL, fcntl(pipe, F_GETFL) & ~O_NONBLOCK);
+            return pipe;
+        }
+        // Without a reader yet, the kernel says that there is no such device.
+        if (errno != ENXIO) {
+            say("camera: %s: %s", path, strerror(errno));
+            return -1;
+        }
+        usleep(20000);
+    }
+    if (!leave) say("camera: nobody reads %s", path);
+    return -1;
+}
+
+static int serve(void)
+{
+    std::shared_ptr<ICameraProvider> service = service_with_watcher();
+    Input input;
+    if (!service) return 1;
+    printf("ready\n");
+    auto looked = std::chrono::steady_clock::now();
+    while (!leave) {
+        std::string request;
+        int came = input.line(request, 200);
+        if (came < 0 || (came > 0 && !request.compare(0, 4, "quit"))) break;
+        if (!came) {
+            // Without Android's camera service there is nothing left to do here, and the corner ends with us.
+            if (std::chrono::steady_clock::now() - looked < std::chrono::seconds(1)) continue;
+            looked = std::chrono::steady_clock::now();
+            if (AIBinder_ping(service->asBinder().get()) == STATUS_OK) continue;
+            say("camera: Android's camera service has gone.");
+            return 1;
+        }
+        char name[128], path[256];
+        int width = 0, height = 0;
+        if (sscanf(request.c_str(), "stream %127s %dx%d %255s", name, &width, &height, path) != 4) {
+            say("camera: not understood: %.80s", request.c_str());
+            continue;
+        }
+        int pipe = pipe_for(path);
+        int result = pipe < 0 ? 1 : run(service, name, width, height, 0, nullptr, pipe, input, true);
+        if (pipe >= 0) close(pipe);
+        printf("off %d\n", result);
+        looked = std::chrono::steady_clock::now();
+    }
+    return 0;
+}
+
 int main(int count, char **words)
 {
     int width = 0, height = 0;
+    Input input;
     setvbuf(stdout, nullptr, _IOLBF, 0);
     signal(SIGTERM, stop);
     signal(SIGINT, stop);
     signal(SIGHUP, stop);
     signal(SIGPIPE, SIG_IGN);
     if (count == 2 && !strcmp(words[1], "list")) return list();
+    if (count == 2 && !strcmp(words[1], "serve")) return serve();
     if (count == 3 && !strcmp(words[1], "buffer") && sscanf(words[2], "%dx%d", &width, &height) == 2)
         return buffer(width, height);
     if (count >= 5 && !strcmp(words[1], "frames") && sscanf(words[3], "%dx%d", &width, &height) == 2
             && atoi(words[4]) > 0)
-        return run(words[2], width, height, atoi(words[4]), count > 5 ? words[5] : nullptr);
+        return run(service_with_watcher(), words[2], width, height, atoi(words[4]), count > 5 ? words[5] : nullptr,
+                   1, input, false);
     if (count == 4 && !strcmp(words[1], "stream") && sscanf(words[3], "%dx%d", &width, &height) == 2)
-        return run(words[2], width, height, 0, nullptr);
+        return run(service_with_watcher(), words[2], width, height, 0, nullptr, 1, input, false);
     fprintf(stderr, "usage: tabula-camera list | buffer WIDTHxHEIGHT | frames NAME WIDTHxHEIGHT COUNT [FILE] | "
-                    "stream NAME WIDTHxHEIGHT\n");
+                    "stream NAME WIDTHxHEIGHT | serve\n");
     return 2;
 }

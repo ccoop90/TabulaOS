@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The OnePlus 12's camera service, with stand-ins for the phone's side: a camera-steps that only notes what it
-is asked for, a corner that writes numbered frames, and an mmcli with the calls that a test wants."""
+is asked for, a corner whose camera program writes numbered frames, and an mmcli with the calls that a test
+wants."""
 import importlib.util
 import json
 import os
@@ -30,43 +31,75 @@ FIRST_USE = {"event": "wait", "message": "The cameras are being started."}
 # Notes each call in "steps". A file "NAME.result" holds what a step ends with, once.
 STEPS = """#!/bin/sh
 echo "$*" >> "$TEST/steps"
-if [ "$1" = stream ]; then exec "$PYTHON" "$TEST/corner.py" "$4"; fi
+if [ "$1" = corner ]; then exec "$PYTHON" "$TEST/corner.py"; fi
 [ ! -e "$TEST/$1.seconds" ] || sleep "$(cat "$TEST/$1.seconds")"
 result=$(cat "$TEST/$1.result" 2>/dev/null || echo 0)
 rm -f "$TEST/$1.result"
 exit "$result"
 """
 
-# Writes frames into the pipe until the reader leaves, as our camera program does. The first byte of each
-# frame is its number. "corner.frames" holds after how many it ends by itself, "corner.result" with what,
-# "corner.deaf" makes it go on when its reader has left, and "corner.late" makes it never open the pipe.
-CORNER = """import os, signal, sys, time
-test = os.environ["TEST"]
+# The corner with our camera program in it, as the step runs it: it takes one request for a camera after the
+# other from its input and notes each in "steps", writes frames into the pipe that was asked for until the
+# reader leaves, and then says "off" with what the camera ended with. The first byte of each frame is its
+# number. It ends when its input does, and when it is asked to, which it notes too.
+#   corner.slow     seconds that Android's camera service takes to start, before any request is looked at
+#   corner.frames   after how many frames a camera ends by itself
+#   corner.off      what a camera ends with, if not 0
+#   corner.deaf     a camera whose reader has left is never closed
+#   corner.late     the next request is never looked at (the file goes with it: only that one)
+#   corner.result   what the step ends with when its input has ended
+CORNER = """import errno, os, signal, sys, time
+test, data = os.environ["TEST"], os.environ["TABULA_CAMERA_DATA"]
 def setting(name, otherwise=None):
     try:
         return open(f"{test}/corner.{name}").read().strip()
     except OSError:
         return otherwise
+def note(text):
+    open(f"{test}/steps", "a").write(f"corner: {text}\\n")
 def leave(*_):
-    open(f"{test}/steps", "a").write("corner: asked to end\\n")
-    sys.exit(143)
+    note("asked to end")
+    os._exit(143)
 signal.signal(signal.SIGTERM, leave)
-if setting("late") is not None:
-    time.sleep(600)
-pipe = os.open(sys.argv[1], os.O_WRONLY)
-frames, count = setting("frames"), 0
-try:
-    while frames is None or count < int(frames):
-        data = bytes([count % 256]) * FRAME
-        while data:
-            data = data[os.write(pipe, data):]
-        count += 1
-        time.sleep(0.01)
-except BrokenPipeError:
-    open(f"{test}/steps", "a").write(f"corner: the reader left after {count} frames\\n")
-    while setting("deaf") is not None:
-        time.sleep(0.05)
-os.close(pipe)
+time.sleep(float(setting("slow", "0")))
+print("ready", flush=True)
+for line in sys.stdin:
+    words = line.split()
+    note(line.strip())
+    if setting("late") is not None:
+        os.remove(f"{test}/corner.late")
+        time.sleep(600)
+    assert words[0] == "stream" and words[3].startswith("/data/"), line
+    pipe = None
+    for _ in range(500):
+        try:
+            pipe = os.open(data + words[3][5:], os.O_WRONLY | os.O_NONBLOCK)
+            break
+        except OSError as error:
+            # Without a reader yet, the kernel says that there is no such device.
+            if error.errno != errno.ENXIO:
+                break
+            time.sleep(0.02)
+    if pipe is None:
+        note("no pipe with a reader")
+        print("off 1", flush=True)
+        continue
+    os.set_blocking(pipe, True)
+    frames, count = setting("frames"), 0
+    try:
+        while frames is None or count < int(frames):
+            frame = bytes([count % 256]) * FRAME
+            while frame:
+                frame = frame[os.write(pipe, frame):]
+            count += 1
+            time.sleep(0.01)
+    except BrokenPipeError:
+        note(f"the reader left after {count} frames")
+        while setting("deaf") is not None:
+            time.sleep(0.05)
+    os.close(pipe)
+    print("off " + setting("off", "0"), flush=True)
+note("ended")
 sys.exit(int(setting("result", "0")))
 """.replace("FRAME", str(FRAME))
 
@@ -175,6 +208,15 @@ class Base(unittest.TestCase):
     def wait_for_step(self, step, count=1):
         self.wait_for(lambda: self.steps().count(step) >= count, f"no step '{step}'")
 
+    def asked_for(self):
+        """The cameras that our program in the corner was asked for, in their order."""
+        return [step.split()[2] for step in self.steps() if step.startswith("corner: stream ")]
+
+    def wait_until_closed(self, count=1):
+        """Waits until our program has found so many of its cameras without a reader."""
+        self.wait_for(lambda: len([step for step in self.steps() if step.startswith("corner: the reader left")])
+                      >= count, "the corner did not see its reader leave")
+
 
 class ServiceTest(Base):
     """The service inside this program, so that its waiting times can be shortened."""
@@ -192,6 +234,11 @@ class ServiceTest(Base):
         self.addCleanup(self.finish)
         threading.Thread(target=self.accept, daemon=True).start()
 
+    def short(self, **seconds):
+        """Other waiting times of the service, for this test."""
+        for name, value in seconds.items():
+            self.enterContext(mock.patch.object(camera, name, value))
+
     def accept(self):
         while True:
             try:
@@ -206,6 +253,13 @@ class ServiceTest(Base):
         for thread in self.serving:
             thread.join(WAIT)
             self.assertFalse(thread.is_alive(), "the service still serves a client that has left")
+        # A corner that stayed ends with the service, and nothing of it writes into the test's folder later.
+        corner = self.cameras.corner
+        self.cameras.stop()
+        if corner:
+            corner.steps.wait(WAIT)
+            corner.steps.stdin.close()
+            corner.steps.stdout.close()
 
     def open(self, place=0):
         """A client with an open camera, and the answers that came before its stream."""
@@ -224,32 +278,194 @@ class ServiceTest(Base):
             {"name": "Back camera", "front": False}, {"name": "Front camera", "front": True}]})
         self.assertEqual(self.steps(), [])
 
-    def test_the_first_use_checks_and_loads_and_later_ones_do_not(self):
+    def test_the_first_use_checks_and_loads_and_the_corner_stays_for_the_next_camera(self):
         client, answers = self.open()
         self.assertEqual(answers[0], FIRST_USE)
         self.assertEqual(answers[-1], {"event": "stream", "width": 1280, "height": 720, "rate": 30, "turn": 90})
         self.assertEqual([client.frame()[0] for _ in range(3)], [0, 1, 2])
-        self.assertEqual(self.steps(), ["check", "drivers", f"stream device@1.1/vendor_qti/2 1280x720 {self.pipe}"])
+        # The pipe as the corner sees it.
+        self.assertEqual(self.steps(), ["check", "drivers", "corner",
+                                        "corner: stream device@1.1/vendor_qti/2 1280x720 /data/local/tmp/feed.nv12"])
         self.assertEqual(stat.S_IMODE(self.pipe.stat().st_mode), 0o600)
         client.close()
-        self.wait_for_step("release")
-        self.assertFalse(self.pipe.exists())
-        # The front camera, now without the first two steps.
+        self.wait_until_closed()
+        self.wait_for(lambda: not self.pipe.exists(), "the pipe stayed")
+        # The front camera: without the first two steps, in the corner that stayed, after a look at the devices
+        # and the kernel's log.
         client, answers = self.open(1)
         self.assertNotIn(FIRST_USE, answers)
         self.assertEqual(answers[-1], {"event": "stream", "width": 1280, "height": 720, "rate": 30, "turn": 270})
-        self.assertEqual(self.steps()[-1], f"stream device@1.1/vendor_qti/1 1280x720 {self.pipe}")
+        self.assertEqual(self.steps()[-2:], ["look", "corner: stream device@1.1/vendor_qti/1 1280x720 "
+                                                     "/data/local/tmp/feed.nv12"])
+        self.assertEqual(client.frame()[0], 0)
         client.close()
-        self.wait_for_step("release", 2)
-        self.assertEqual(self.steps().count("check"), 1)
-        self.assertEqual(self.steps().count("drivers"), 1)
+        self.wait_until_closed(2)
+        for once in ("check", "drivers", "corner"):
+            self.assertEqual(self.steps().count(once), 1)
+        self.assertNotIn("release", self.steps())
 
-    def test_android_is_attached_only_while_a_camera_is_on(self):
+    def test_the_corner_ends_when_no_camera_was_asked_for_in_a_while(self):
+        self.short(STAYS=0.5, CALL_LOOK=0.1)
+        client, _ = self.open()
+        # However long a camera is on.
+        time.sleep(1)
+        self.assertEqual(self.steps()[-1], "corner: stream device@1.1/vendor_qti/2 1280x720 /data/local/tmp/feed.nv12")
+        closed = time.monotonic()
+        client.close()
+        self.wait_for_step("release")
+        self.assertGreaterEqual(time.monotonic() - closed, 0.5)
+        # It ended because its input did, not because it was made to.
+        self.assertEqual(self.steps()[-2:], ["corner: ended", "release"])
+        self.assertIsNone(self.cameras.corner)
+        # The next camera gets a new one.
+        client, answers = self.open(1)
+        self.assertNotIn(FIRST_USE, answers)
+        self.assertEqual(self.steps().count("corner"), 2)
+        self.assertEqual(self.steps()[-2], "corner")
+        self.assertEqual(client.frame()[0], 0)
+
+    def test_android_is_attached_only_while_the_corner_runs(self):
+        self.short(STAYS=0.4, CALL_LOOK=0.1)
         client, _ = self.open()
         self.assertNotIn("release", self.steps())
         client.close()
+        self.wait_until_closed()
+        self.assertNotIn("release", self.steps())
         self.wait_for_step("release")
-        self.assertIn("corner: the reader left", self.steps()[-2])
+        self.assertEqual(self.steps()[-2], "corner: ended")
+
+    def test_a_corner_that_ended_while_it_stayed_is_not_used_again(self):
+        self.short(CALL_LOOK=600)
+        client, _ = self.open()
+        client.close()
+        self.wait_until_closed()
+        corner = self.cameras.corner
+        corner.steps.kill()
+        corner.steps.wait(WAIT)
+        client, _ = self.open(1)
+        self.assertEqual(client.frame()[0], 0)
+        self.assertEqual(self.steps().count("corner"), 2)
+        self.assertIsNot(self.cameras.corner, corner)
+        # No look for a corner that is not there.
+        self.assertNotIn("look", self.steps())
+
+    def test_a_corner_that_stayed_and_does_not_answer_is_replaced(self):
+        self.short(AGAIN_WITHIN=0.5)
+        client, _ = self.open()
+        client.close()
+        self.wait_until_closed()
+        (self.test / "corner.late").write_text("")
+        client, answers = self.open(1)
+        self.assertEqual(answers[-1]["turn"], 270)
+        self.assertEqual(client.frame()[0], 0)
+        self.assertEqual(self.asked_for(), ["device@1.1/vendor_qti/2", "device@1.1/vendor_qti/1",
+                                            "device@1.1/vendor_qti/1"])
+        steps = self.steps()
+        # The one that did not answer was asked to end at once, and Android stayed attached for the new one.
+        self.assertLess(steps.index("corner: asked to end"), len(steps) - 2)
+        self.assertEqual(steps[-2], "corner")
+        self.assertNotIn("release", steps)
+
+    def test_devices_that_cannot_be_made_roots_alone_again_end_the_corner(self):
+        client, _ = self.open()
+        client.close()
+        self.wait_until_closed()
+        (self.test / "look.result").write_text("1")
+        # The step that starts a corner looks at them too, and here it finds nothing wrong.
+        client, _ = self.open(1)
+        self.assertEqual(client.frame()[0], 0)
+        steps = self.steps()
+        self.assertEqual(steps[steps.index("look") + 1:][:2], ["corner: ended", "corner"])
+
+    def test_a_fault_of_the_kernel_that_shows_between_two_cameras_keeps_them_off(self):
+        client, _ = self.open()
+        client.close()
+        self.wait_until_closed()
+        (self.test / "look.result").write_text("3")
+        self.assertEqual(self.refused(1), camera.PROBLEMS[3])
+        self.wait_for_step("release")
+        self.assertEqual(self.steps()[-3:], ["look", "corner: ended", "release"])
+        steps = self.steps()
+        self.assertEqual(self.refused(), camera.PROBLEMS[3])
+        self.assertEqual(self.steps(), steps)
+
+    def test_a_fault_of_the_kernel_that_shows_when_the_corner_ends_keeps_the_cameras_off(self):
+        self.short(STAYS=0.3, CALL_LOOK=0.1)
+        (self.test / "corner.result").write_text("3")
+        client, _ = self.open()
+        client.close()
+        self.wait_for_step("release")
+        self.assertEqual(self.refused(1), camera.PROBLEMS[3])
+        self.assertEqual(self.steps().count("corner"), 1)
+
+    def used_once(self):
+        """The drivers are loaded, and the corner of the first camera has ended again."""
+        with mock.patch.object(camera, "STAYS", 0.1), mock.patch.object(camera, "CALL_LOOK", 0.05):
+            client, _ = self.open()
+            client.close()
+            self.wait_for_step("release")
+            # The step is over a moment before the service is free for the next request.
+            with self.cameras.one_at_a_time:
+                pass
+
+    def prepare(self):
+        self.assertIsNone(self.client(do="prepare").answer(), "there is no answer, only an end")
+
+    def test_the_corner_can_be_started_ahead_and_switches_no_camera_on(self):
+        self.used_once()
+        self.prepare()
+        self.wait_for(lambda: self.cameras.corner.waits(), "the corner did not start")
+        self.assertEqual(self.steps()[-2:], ["release", "corner"])
+        self.assertEqual(self.asked_for(), ["device@1.1/vendor_qti/2"])
+        # Once more changes nothing, and a camera finds it there.
+        self.prepare()
+        client, answers = self.open(1)
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(client.frame()[0], 0)
+        self.assertEqual(self.steps()[-2:], ["look", "corner: stream device@1.1/vendor_qti/1 1280x720 "
+                                                     "/data/local/tmp/feed.nv12"])
+        self.assertEqual(self.steps().count("corner"), 2)
+        # While a camera is on, there is nothing to start.
+        self.prepare()
+        self.assertEqual(client.frame()[0], 1)
+
+    def test_a_corner_that_was_started_ahead_ends_by_itself_too(self):
+        self.used_once()
+        self.short(STAYS=0.6, CALL_LOOK=0.1)
+        begun = time.monotonic()
+        self.prepare()
+        # Whoever says again that a camera may be wanted lets it stay longer.
+        time.sleep(0.4)
+        self.prepare()
+        self.wait_for_step("release", 2)
+        self.assertGreaterEqual(time.monotonic() - begun, 1)
+        self.assertEqual(self.steps()[-3:], ["corner", "corner: ended", "release"])
+
+    def test_a_camera_that_is_asked_for_while_the_corner_starts_waits_for_it(self):
+        self.used_once()
+        (self.test / "corner.slow").write_text("1")
+        # Longer than a corner may take that has been waiting for a request.
+        self.short(AGAIN_WITHIN=0.2)
+        self.prepare()
+        self.wait_for_step("corner", 2)
+        client, _ = self.open(1)
+        self.assertEqual(client.frame()[0], 0)
+        self.assertEqual(self.steps().count("corner"), 2)
+        # Its own step has only just looked at the devices.
+        self.assertNotIn("look", self.steps())
+
+    def test_nothing_is_started_ahead_before_the_first_camera_during_a_call_or_after_a_fault(self):
+        self.prepare()
+        self.assertEqual(self.steps(), [])
+        self.used_once()
+        steps = self.steps()
+        (self.test / "calls").write_text("active\n")
+        self.prepare()
+        (self.test / "calls").write_text("")
+        self.cameras.broken = camera.PROBLEMS[3]
+        self.prepare()
+        self.assertEqual(self.steps(), steps)
+        self.assertIsNone(self.cameras.corner)
 
     def test_another_android_than_the_tried_one_is_refused_each_time(self):
         for _ in range(2):
@@ -308,7 +524,7 @@ class ServiceTest(Base):
                 self.assertEqual(sorted(str(path.relative_to(elsewhere)) for path in elsewhere.rglob("*")), before)
                 for kept in ("feed.nv12", "tmp/feed.nv12"):
                     self.assertEqual((elsewhere / kept).read_text(), "a file of Tabula")
-                self.assertFalse(any(step.startswith("stream") for step in self.steps()), self.steps())
+                self.assertNotIn("corner", self.steps())
                 # Android does not stay attached.
                 self.assertEqual(self.steps()[-1], "release")
                 (data / link).unlink()
@@ -325,7 +541,8 @@ class ServiceTest(Base):
         self.assertTrue(stat.S_ISFIFO(self.pipe.lstat().st_mode))
         self.assertEqual(kept.read_text(), "as it was")
         client.close()
-        self.wait_for_step("release")
+        self.wait_until_closed()
+        self.wait_for(lambda: not os.path.lexists(self.pipe), "the pipe stayed")
         self.assertEqual(kept.read_text(), "as it was")
 
     def test_no_camera_during_a_call(self):
@@ -335,7 +552,7 @@ class ServiceTest(Base):
         self.assertEqual(self.steps(), [])
 
     def test_a_call_that_begins_switches_the_camera_off(self):
-        self.enterContext(mock.patch.object(camera, "CALL_LOOK", 0.1))
+        self.short(CALL_LOOK=0.1)
         (self.test / "calls").write_text("terminated\n")
         client, _ = self.open()
         self.assertEqual(client.frame()[0], 0)
@@ -355,6 +572,20 @@ class ServiceTest(Base):
         self.assertEqual(self.refused(), "The camera cannot be used during a call.")
         (self.test / "calls").write_text("terminated\nterminated\n")
         self.open(1)
+        self.assertEqual(self.steps().count("corner"), 2)
+
+    def test_a_call_that_begins_ends_a_corner_that_only_stayed(self):
+        self.short(CALL_LOOK=0.1)
+        (self.test / "calls").write_text("terminated\n")
+        client, _ = self.open()
+        client.close()
+        self.wait_until_closed()
+        time.sleep(0.5)
+        self.assertNotIn("release", self.steps())
+        (self.test / "calls").write_text("terminated\ndialing\n")
+        self.wait_for_step("release")
+        self.assertEqual(self.steps()[-2:], ["corner: asked to end", "release"])
+        self.assertIsNone(self.cameras.corner)
 
     def test_calls_that_have_ended_or_gone_do_not_count(self):
         (self.test / "calls").write_text("terminated\nvanished\n")
@@ -372,44 +603,94 @@ class ServiceTest(Base):
         self.assertEqual([client.frame()[0] for _ in range(3)], [0, 1, 2])
         self.assertIsNone(client.frame())
         self.assertEqual(client.answer(), {"event": "ended", "message": ""})
+        # Without a problem of its own, the corner stays for the next camera.
+        client, _ = self.open(1)
+        self.assertEqual(self.steps().count("corner"), 1)
+
+    def test_a_camera_that_stops_with_a_problem_is_told_and_the_next_one_gets_a_new_corner(self):
+        (self.test / "corner.frames").write_text("2")
+        (self.test / "corner.off").write_text("1")
+        client, _ = self.open()
+        self.assertEqual([client.frame()[0] for _ in range(2)], [0, 1])
+        self.assertIsNone(client.frame())
+        self.assertEqual(client.answer(), {"event": "ended", "message": ""})
         self.wait_for_step("release")
+        # A look at the kernel's log, which had nothing, and the corner was let end.
+        self.assertEqual(self.steps()[-3:], ["look", "corner: ended", "release"])
+        (self.test / "corner.frames").unlink()
+        client, _ = self.open(1)
+        self.assertEqual(client.frame()[0], 0)
+        self.assertEqual(self.steps().count("corner"), 2)
 
     def test_a_fault_of_the_kernel_while_a_camera_is_on_is_told_and_keeps_them_off(self):
         (self.test / "corner.frames").write_text("1")
-        (self.test / "corner.result").write_text("3")
+        (self.test / "corner.off").write_text("1")
+        (self.test / "look.result").write_text("3")
         client, _ = self.open()
         client.frame()
         self.assertEqual(client.answers_until("ended")[-1], {"event": "ended", "message": camera.PROBLEMS[3]})
         self.wait_for_step("release")
         self.assertEqual(self.refused(), camera.PROBLEMS[3])
+        self.assertEqual(self.steps().count("corner"), 1)
+
+    def test_a_corner_that_ends_while_a_camera_is_on_is_told(self):
+        self.short(CALL_LOOK=600)
+        client, _ = self.open()
+        self.assertEqual(client.frame()[0], 0)
+        self.cameras.corner.steps.kill()
+        self.assertEqual(client.answers_until("ended")[-1], {"event": "ended", "message": ""})
+        self.wait_for_step("release")
+        self.assertIsNone(self.cameras.corner)
+        client, _ = self.open(1)
+        self.assertEqual(client.frame()[0], 0)
 
     def test_a_corner_that_does_not_start_is_ended_at_once(self):
         (self.test / "corner.late").write_text("")
         began = time.monotonic()
-        with mock.patch.object(camera, "STARTS_WITHIN", 0.5):
-            self.assertEqual(self.refused(), "The camera did not start.")
+        self.short(STARTS_WITHIN=0.5)
+        self.assertEqual(self.refused(), "The camera did not start.")
         # It is not left the time that a camera has for switching off: nobody will read its frames.
         self.assertLess(time.monotonic() - began, camera.ENDS_WITHIN / 2)
         self.assertEqual(self.steps()[-2:], ["corner: asked to end", "release"])
+        # Only one try: a corner that has just started is not replaced.
+        self.assertEqual(self.steps().count("corner"), 1)
 
-    def test_a_corner_that_does_not_end_is_made_to(self):
+    def test_a_camera_that_is_not_closed_ends_the_corner(self):
         (self.test / "corner.deaf").write_text("")
         client, _ = self.open()
         client.frame()
-        with mock.patch.object(camera, "ENDS_WITHIN", 0.5):
-            client.close()
-            self.wait_for_step("release")
+        self.short(ENDS_WITHIN=0.5)
+        client.close()
+        self.wait_for_step("release")
         self.assertEqual(self.steps()[-2], "corner: asked to end")
+        self.assertIsNone(self.cameras.corner)
+
+    def test_a_corner_that_does_not_end_is_made_to(self):
+        """One that goes on when it is asked to end, as when its step cannot end it."""
+        (self.test / "bin/camera-steps").write_text(STEPS.replace(
+            'exec "$PYTHON" "$TEST/corner.py"', "trap '' TERM; cat > /dev/null; exec sleep 600"))
+        self.short(STARTS_WITHIN=0.3, ENDS_WITHIN=0.3)
+        began = time.monotonic()
+        self.assertEqual(self.refused(), "The camera did not start.")
+        self.assertLess(time.monotonic() - began, WAIT)
+        self.assertEqual(self.steps()[-1], "release")
+        self.assertIsNone(self.cameras.corner)
 
     def test_the_next_camera_waits_until_the_last_one_is_off(self):
         first, _ = self.open()
         second = self.client(do="open", place=1)
         self.assertEqual(second.answer(), {"event": "wait", "message": "The camera is being switched off first."})
-        self.assertEqual(len([step for step in self.steps() if step.startswith("stream")]), 1)
+        self.assertEqual(self.asked_for(), ["device@1.1/vendor_qti/2"])
         first.close()
         self.assertEqual(second.answers_until("stream")[-1]["turn"], 270)
-        self.assertLess(self.steps().index("release"), len(self.steps()) - 1)
-        self.assertTrue(self.steps()[-1].startswith("stream device@1.1/vendor_qti/1 "))
+        self.assertEqual(second.frame()[0], 0)
+        # In the same corner, and only when our program had closed the first one.
+        steps = self.steps()
+        self.assertEqual(steps.count("corner"), 1)
+        self.assertNotIn("release", steps)
+        self.assertTrue(steps[-3].startswith("corner: the reader left after "), steps)
+        self.assertEqual(steps[-2:], ["look", "corner: stream device@1.1/vendor_qti/1 1280x720 "
+                                              "/data/local/tmp/feed.nv12"])
 
     def test_a_camera_that_stays_in_use_is_said_so(self):
         self.open()
@@ -427,14 +708,29 @@ class ServiceTest(Base):
         _, answers = self.open()
         self.assertNotIn(FIRST_USE, answers)
 
-    def test_who_leaves_while_the_corner_starts_ends_it_at_once(self):
-        (self.test / "corner.late").write_text("")
+    def test_who_leaves_while_the_corner_starts_leaves_it_for_the_next_one(self):
+        (self.test / "corner.slow").write_text("1")
         client = self.client(do="open", place=0)
-        self.wait_for(lambda: any(step.startswith("stream") for step in self.steps()), "no stream")
+        self.wait_for_step("corner")
+        client.close()
+        # Our program finds no pipe when Android's camera service has started, and no camera is switched on.
+        self.wait_for_step("corner: no pipe with a reader")
+        self.assertFalse(os.path.lexists(self.pipe))
+        client, _ = self.open(1)
+        self.assertEqual(client.frame()[0], 0)
+        self.assertEqual(self.steps().count("corner"), 1)
+        self.assertNotIn("corner: asked to end", self.steps())
+        self.assertNotIn("release", self.steps())
+
+    def test_who_leaves_a_corner_that_never_answers_ends_it(self):
+        (self.test / "corner.late").write_text("")
+        self.short(ENDS_WITHIN=0.5)
+        client = self.client(do="open", place=0)
+        self.wait_for(lambda: self.asked_for(), "our program was not asked")
         began = time.monotonic()
         client.close()
         self.wait_for_step("release")
-        self.assertLess(time.monotonic() - began, camera.ENDS_WITHIN / 2)
+        self.assertLess(time.monotonic() - began, WAIT / 2)
         self.assertEqual(self.steps()[-2:], ["corner: asked to end", "release"])
 
     def test_only_the_cameras_that_were_tried_can_be_asked_for(self):
@@ -527,6 +823,18 @@ class ProgramTest(Base):
         self.assertIn("Back camera: on", said)
         self.assertIn("corner: asked to end", self.steps())
 
+    def test_asked_to_end_it_ends_a_corner_that_only_stayed(self):
+        self.start()
+        client = self.client(do="open", place=1)
+        self.assertEqual(client.answers_until("stream")[-1]["event"], "stream")
+        client.frame()
+        client.close()
+        self.wait_until_closed()
+        self.wait_for(lambda: not os.path.lexists(self.pipe), "the pipe stayed")
+        said = self.stop()
+        self.assertIn("Front camera: off (0), its reader has left", said)
+        self.assertEqual(self.steps()[-1], "corner: asked to end")
+
     def test_it_says_in_its_log_what_went_wrong(self):
         (self.test / "check.result").write_text("5")
         self.start()
@@ -583,9 +891,10 @@ class ProgramTest(Base):
         ask(do="open_camera", place=1)
         self.assertEqual(wait("camera"), {"event": "camera", "place": 1, "count": 2, "front": True})
         ask(do="close_camera")
-        self.wait_for_step("release", 2)
-        streams = [step.split()[1] for step in self.steps() if step.startswith("stream")]
-        self.assertEqual(streams, ["device@1.1/vendor_qti/2", "device@1.1/vendor_qti/1"])
+        self.wait_until_closed(2)
+        self.assertEqual(self.asked_for(), ["device@1.1/vendor_qti/2", "device@1.1/vendor_qti/1"])
+        # Both in one corner.
+        self.assertEqual(self.steps().count("corner"), 1)
         self.stop()
 
 

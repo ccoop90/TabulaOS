@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
+import array
+import ctypes
 import importlib.util
+import itertools
 import json
+import math
 import os
 from pathlib import Path
 import queue
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -15,7 +20,7 @@ import time
 import unittest
 from unittest import mock
 
-from gi.repository import GObject
+from gi.repository import GLib, GObject
 
 SERVICE = Path(__file__).with_name("vision-service.py")
 spec = importlib.util.spec_from_file_location("vision", SERVICE)
@@ -54,6 +59,87 @@ def make(text):
     pipeline.set_state(Gst.State.NULL)
     if not message or message.type == Gst.MessageType.ERROR:
         raise RuntimeError(message.parse_error() if message else "timeout")
+
+
+def picture():
+    pipeline = Gst.parse_launch("videotestsrc num-buffers=1 ! video/x-raw,width=320,height=240 ! appsink name=out")
+    pipeline.set_state(Gst.State.PLAYING)
+    sample = pipeline.get_by_name("out").emit("pull-sample")
+    pipeline.set_state(Gst.State.NULL)
+    return sample
+
+
+def tone(samples, hertz=440):
+    """How much of a frequency is in the samples, as a part of full strength."""
+    turns = [2 * math.pi * hertz * at / 48000 for at in range(len(samples))]
+    return 2 / len(samples) / 32767 * math.hypot(
+        sum(sample * math.sin(turn) for sample, turn in zip(samples, turns)),
+        sum(sample * math.cos(turn) for sample, turn in zip(samples, turns)))
+
+
+def sound_of(path):
+    """The sound of a video: the samples of its left side, at 48 kHz."""
+    pipeline = Gst.parse_launch(f"filesrc location={vision.quoted(path)} ! decodebin ! audioconvert ! audioresample "
+                                "! audio/x-raw,format=S16LE,rate=48000,channels=2 ! appsink name=out sync=false")
+    pipeline.set_state(Gst.State.PLAYING)
+    samples = array.array("h")
+    while sample := pipeline.get_by_name("out").emit("pull-sample"):
+        buffer = sample.get_buffer()
+        samples.frombytes(buffer.extract_dup(0, buffer.get_size()))
+    pipeline.set_state(Gst.State.NULL)
+    return samples[::2]
+
+
+class SoundProgram:
+    """Stands in for a phone's sound program: one listener at a time gets what the microphones hear, a tone."""
+    PACKET = 20_000_000
+    LEVEL = 8000
+
+    def __init__(self, folder, hears=True, loses=range(0), ends_after=None):
+        self.path = str(Path(folder) / "microphone")
+        # Not during a call. Packets with these numbers find no room. After so many, a call takes the microphones.
+        self.hears, self.loses, self.ends_after = hears, loses, ends_after
+        self.listeners = 0
+        self.on, self.off = threading.Event(), threading.Event()
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.listener.bind(self.path)
+        self.listener.listen(4)
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def close(self):
+        self.listener.close()
+
+    def accept(self):
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            with connection:
+                self.listeners += 1
+                if self.hears:
+                    self.on.set()
+                    self.give(connection)
+                    self.off.set()
+
+    def give(self, connection):
+        began = time.monotonic_ns()
+        connection.setblocking(False)
+        for count in itertools.count() if self.ends_after is None else range(self.ends_after):
+            # A packet leaves when its last sample has been heard. Until then the listener may leave.
+            wait = (began + (count + 1) * self.PACKET - time.monotonic_ns()) / 1e9
+            if select.select([connection], [], [], max(wait, 0))[0]:
+                return
+            if count in self.loses:
+                continue
+            sound = array.array("h", (round(self.LEVEL * math.sin(2 * math.pi * 440 * (count * 960 + at // 2) / 48000))
+                                      for at in range(1920)))
+            try:
+                connection.send(struct.pack("<Q", began + count * self.PACKET) + sound.tobytes())
+            except BlockingIOError:
+                pass
+            except OSError:
+                return
 
 
 def corner(path):
@@ -155,20 +241,114 @@ class RecorderTest(Base):
                 self.assertEqual(vision.Recorder.microphone_works(microphone), works)
 
     def test_a_recording_takes_as_long_as_it_took(self):
-        pipeline = Gst.parse_launch("videotestsrc num-buffers=1 ! video/x-raw,width=320,height=240 ! appsink name=out")
-        pipeline.set_state(Gst.State.PLAYING)
-        picture = pipeline.get_by_name("out").emit("pull-sample")
-        pipeline.set_state(Gst.State.NULL)
         with (mock.patch.object(vision, "media_folder", return_value=self.home),
                 mock.patch.dict(os.environ, TABULA_MICROPHONE_SOURCE="testmicrophone")):
-            recorder = vision.Recorder(picture)
+            recorder = vision.Recorder(picture())
         self.assertTrue(recorder.sound)
         # PulseAudio's clock starts late and runs a little differently. The pictures must not follow it.
         self.assertTrue(recorder.pipeline.flags & int(Gst.PipelineFlags.FIXED_CLOCK))
         for _ in range(20):
-            recorder.push(picture)
+            recorder.push(picture())
             time.sleep(0.05)
         self.assertAlmostEqual(vision.describe(recorder.finish())["seconds"], 1, delta=0.3)
+
+
+class PhoneMicrophonesTest(Base):
+    """The microphones of a phone, which its own sound program gives while a connection lasts."""
+
+    def program(self, **how):
+        program = SoundProgram(self.home, **how)
+        self.addCleanup(program.close)
+        self.enterContext(mock.patch.dict(os.environ, TABULA_MICROPHONE_SOURCE="",
+                                          TABULA_MICROPHONE_SERVICE=program.path))
+        return program
+
+    def listen(self, seconds, late=0):
+        """What a pipeline gets in so many seconds: the time, the length and the sound of each buffer, and
+        the pipeline's own time when the microphones were given back."""
+        microphones = vision.PhoneMicrophones()
+        self.assertTrue(microphones.hear)
+        pipeline = Gst.parse_launch(f"appsrc name=microphone is-live=true format=time "
+                                    f"caps={vision.PhoneMicrophones.CAPS} ! appsink name=out sync=false")
+        pipeline.use_clock(Gst.SystemClock.obtain())
+        pipeline.set_state(Gst.State.PLAYING)
+        self.addCleanup(pipeline.set_state, Gst.State.NULL)
+        microphones.feed(pipeline.get_by_name("microphone"), late)
+        time.sleep(seconds)
+        microphones.close()
+        ended = pipeline.get_clock().get_time() - pipeline.get_base_time()
+        heard = []
+        while sample := pipeline.get_by_name("out").emit("pull-sample"):
+            buffer = sample.get_buffer()
+            heard.append((buffer.pts, buffer.duration, buffer.extract_dup(0, buffer.get_size())))
+        return heard, ended
+
+    def assert_whole(self, heard):
+        """Every buffer begins where the one before it ended."""
+        for (time_, length, sound), (next_time, _, _) in zip(heard, heard[1:]):
+            self.assertEqual(time_ + length, next_time)
+            self.assertEqual(len(sound) * Gst.SECOND // (4 * 48000), length)
+
+    def test_the_sound_has_the_times_of_the_recording(self):
+        program = self.program()
+        for late in (0, 0.25):
+            with self.subTest(late=late):
+                heard, ended = self.listen(0.6, late)
+                self.assertGreater(len(heard), 20)
+                self.assert_whole(heard)
+                # From the beginning of the recording to the moment the microphones were given back.
+                self.assertGreaterEqual(heard[0][0], 0)
+                self.assertLess(heard[0][0], late * Gst.SECOND + program.PACKET)
+                end = heard[-1][0] + heard[-1][1]
+                self.assertAlmostEqual((end - ended) / Gst.SECOND, late, delta=0.06)
+                samples = array.array("h", b"".join(sound for _, _, sound in heard))
+                self.assertAlmostEqual(tone(samples[::2]) * 32767, program.LEVEL, delta=program.LEVEL / 20)
+                self.assertTrue(program.off.wait(WAIT))
+        self.assertEqual(program.listeners, 2)
+
+    def test_lost_sound_leaves_silence_of_its_length(self):
+        lost = range(25, 40)
+        self.program(loses=lost)
+        heard, _ = self.listen(1.2)
+        self.assert_whole(heard)
+        long = [sound for _, _, sound in heard if len(sound) > 3840]
+        self.assertEqual([len(sound) for sound in long], [(len(lost) + 1) * 3840])
+        self.assertFalse(any(long[0][:len(lost) * 3840]))
+        self.assertTrue(any(long[0][len(lost) * 3840:]))
+
+    def test_a_named_microphone_comes_first(self):
+        program = self.program()
+        with (mock.patch.object(vision, "media_folder", return_value=self.home),
+                mock.patch.dict(os.environ, TABULA_MICROPHONE_SOURCE="testmicrophone")):
+            recorder = vision.Recorder(picture())
+        self.assertTrue(recorder.sound)
+        recorder.discard()
+        self.assertEqual(program.listeners, 0)
+
+    def test_only_the_sound_program_knows_the_microphones_of_its_phone(self):
+        program = self.program(hears=False)
+        with (mock.patch.object(vision, "media_folder", return_value=self.home),
+                mock.patch.object(vision.Recorder, "microphone_works") as works):
+            recorder = vision.Recorder(picture())
+            # During a call there is no sound, and no other microphone is looked for.
+            self.assertFalse(recorder.sound)
+            recorder.discard()
+            works.assert_not_called()
+            self.assertEqual(program.listeners, 1)
+            # A machine without the sound program has PulseAudio's.
+            works.return_value = False
+            with mock.patch.dict(os.environ, TABULA_MICROPHONE_SERVICE=str(self.home / "nothing")):
+                vision.Recorder(picture()).discard()
+            works.assert_called_once_with("pulsesrc")
+
+    def test_the_microphones_go_off_when_a_recording_cannot_start(self):
+        program, seen = self.program(), picture()
+        with (mock.patch.object(vision, "media_folder", return_value=self.home),
+                mock.patch.object(Gst, "parse_launch", side_effect=GLib.Error("no")),
+                self.assertRaises(GLib.Error)):
+            vision.Recorder(seen)
+        self.assertTrue(program.on.is_set())
+        self.assertTrue(program.off.wait(WAIT))
 
 
 class CapsTest(unittest.TestCase):
@@ -199,11 +379,16 @@ class Running(Base):
         environment = os.environ | {
             "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"),
             "TABULA_CAMERA_SOURCE": CAMERAS, "TABULA_MICROPHONE_SOURCE": "audiotestsrc is-live=true",
+            # Without a screen, the shell gets the pictures.
+            "DISPLAY": "",
         } | extra
         self.process = subprocess.Popen(
             [sys.executable, str(SERVICE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=environment)
         self.events = queue.Queue()
         self.frames = []
+        # Like the shell, which asks for the next picture of the preview when it has taken one.
+        self.asking = True
+        self.writing = threading.Lock()
         reader = threading.Thread(target=self.read, daemon=True)
         reader.start()
 
@@ -221,12 +406,19 @@ class Running(Base):
             if event["event"] == "frame":
                 data = self.process.stdout.read(event["bytes"])
                 self.frames.append((event["width"], event["height"], len(data)))
+                if self.asking:
+                    try:
+                        self.ask(do="picture")
+                    except (OSError, ValueError):
+                        # The test has ended the service.
+                        pass
             else:
                 self.events.put(event)
 
     def ask(self, **request):
-        self.process.stdin.write(json.dumps(request).encode() + b"\n")
-        self.process.stdin.flush()
+        with self.writing:
+            self.process.stdin.write(json.dumps(request).encode() + b"\n")
+            self.process.stdin.flush()
 
     def wait(self, kind):
         event = self.events.get(timeout=WAIT)
@@ -260,6 +452,32 @@ class CameraTest(Running):
             self.assertIn(time.strftime("%Y:%m:%d").encode(), data[:1000])
         self.assertEqual(len(paths), 3)
         self.assertEqual(set((self.home / "Pictures/Camera").iterdir()), paths)
+
+    def test_the_preview_keeps_the_pace_of_the_shell(self):
+        self.start()
+        self.ask(do="open_camera")
+        self.wait("camera")
+        time.sleep(0.5)
+        self.frames.clear()
+        time.sleep(1)
+        # A shell that takes every picture gets the camera's thirty a second.
+        self.assertGreater(len(self.frames), 20)
+        # One that is busy gets no picture that it did not ask for, but for one now and then: its request may
+        # have been lost.
+        self.asking = False
+        time.sleep(0.3)
+        self.frames.clear()
+        time.sleep(2.5)
+        self.assertIn(len(self.frames), (2, 3))
+        # A photo is taken from what the camera sees now all the same.
+        self.ask(do="shoot")
+        self.assertTrue(Path(self.wait("shot")["path"]).is_file())
+        # The next picture comes at once when it is asked for.
+        time.sleep(0.2)
+        self.frames.clear()
+        self.ask(do="picture")
+        time.sleep(0.3)
+        self.assertEqual(len(self.frames), 1)
 
     def test_photos_keep_their_colours(self):
         white = "videotestsrc is-live=true pattern=white ! video/x-raw,format=NV12,width=320,height=240"
@@ -320,7 +538,7 @@ class CameraTest(Running):
 
     def test_the_camera_is_free_before_the_recording_is_complete(self):
         with mock.patch.dict(os.environ, TABULA_CAMERA_SOURCE=CAMERAS):
-            camera = vision.Camera(vision.test_sources()[0], mock.Mock())
+            camera = vision.Camera(vision.test_sources()[0], mock.Mock(), {})
         states = []
         camera.recorder = mock.Mock(**{"failure.return_value": None})
         camera.recorder.finish = lambda: states.append(camera.pipeline.get_state(0).state)
@@ -343,6 +561,213 @@ class CameraTest(Running):
         event = self.wait("described")
         self.assertEqual(event["path"], str(self.home / "a.mp4"))
         self.assertTrue(event["error"])
+
+
+class Screen:
+    """A screen of its own, with a window that stands in for the shell's."""
+    WIDTH, HEIGHT, PAGE = 400, 800, (16, 32, 48)
+
+    def __init__(self, windows=1):
+        read, write = os.pipe()
+        self.server = subprocess.Popen(
+            ["Xvfb", "-displayfd", str(write), "-screen", "0", f"{self.WIDTH}x{self.HEIGHT}x24", "-nolisten", "tcp"],
+            pass_fds=[write], stderr=subprocess.DEVNULL)
+        os.close(write)
+        with os.fdopen(read) as told:
+            self.name = f":{told.readline().strip()}"
+        number, window, pointer = ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p
+        self.lib = ctypes.CDLL("libX11.so.6")
+        for name, result, *arguments in (
+                ("XOpenDisplay", pointer, ctypes.c_char_p), ("XCloseDisplay", number, pointer),
+                ("XDefaultRootWindow", window, pointer),
+                ("XCreateSimpleWindow", window, pointer, window, *[number] * 5, window, window),
+                ("XSetClassHint", number, pointer, window, pointer), ("XMapWindow", number, pointer, window),
+                ("XSync", number, pointer, number), ("XGetPixel", window, pointer, number, number),
+                ("XGetImage", pointer, pointer, window, *[number] * 4, window, number),
+                ("XDestroyImage", number, pointer)):
+            function = getattr(self.lib, name)
+            function.restype, function.argtypes = result, arguments
+        self.display = self.lib.XOpenDisplay(self.name.encode())
+        self.root = self.lib.XDefaultRootWindow(self.display)
+        name = b"mobile-os-shell"
+        for _ in range(windows):
+            shell = self.lib.XCreateSimpleWindow(
+                self.display, self.root, 0, 0, self.WIDTH, self.HEIGHT, 0, 0, int.from_bytes(self.PAGE, "big"))
+            self.lib.XSetClassHint(self.display, shell, (ctypes.c_char_p * 2)(name, name))
+            self.lib.XMapWindow(self.display, shell)
+        self.lib.XSync(self.display, 0)
+
+    def end(self):
+        self.server.kill()
+        self.server.wait()
+
+    def close(self):
+        if self.server.poll() is None:
+            self.lib.XCloseDisplay(self.display)
+            self.end()
+
+    def colours(self, *points):
+        """What is on the screen at these points, as (red, green, blue)."""
+        whole, by_pixel = 2 ** 32 - 1, 2
+        image = self.lib.XGetImage(self.display, self.root, 0, 0, self.WIDTH, self.HEIGHT, whole, by_pixel)
+        try:
+            return [tuple((self.lib.XGetPixel(image, *point) & 0xffffff).to_bytes(3, "big")) for point in points]
+        finally:
+            self.lib.XDestroyImage(image)
+
+
+@unittest.skipUnless(shutil.which("Xvfb") and shutil.which("xdotool"), "needs Xvfb and xdotool")
+class FinderTest(Running):
+    """What the camera sees goes to the screen without the shell."""
+    BARS = CAMERA.format("smpte", 320, 160)
+    BOX = [20, 100, 360, 600]
+    # As large as it fits, the picture is 360 wide and 180 high, in the middle of the box.
+    LEFT, RIGHT, ABOVE, BELOW = (30, 350), (370, 350), (200, 305), (200, 495)
+    WHITE, BLUE = (255, 255, 255), (0, 0, 255)
+
+    def start(self, windows=1, **extra):
+        self.screen = Screen(windows)
+        self.addCleanup(self.screen.close)
+        super().start(DISPLAY=self.screen.name, TABULA_CAMERA_SOURCE=f"{self.BARS}|{self.BARS}", **extra)
+
+    def assert_shown(self, *expected, at, seconds=WAIT):
+        """These colours come to these points."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            found = self.screen.colours(*at)
+            if all(abs(one - other) < 12 for pair in zip(found, expected) for one, other in zip(*pair)):
+                return
+            time.sleep(0.01)
+        self.fail(f"{found} instead of {expected}")
+
+    def test_what_the_camera_sees_fills_its_place_on_the_page(self):
+        self.start()
+        page = self.screen.PAGE
+        self.ask(do="open_camera")
+        self.wait("camera")
+        # Nobody knows yet where it belongs.
+        time.sleep(0.2)
+        self.assertEqual(self.screen.colours(self.LEFT, self.RIGHT), [page, page])
+        self.ask(do="finder", box=self.BOX)
+        self.assert_shown(self.WHITE, self.BLUE, page, page, at=(self.LEFT, self.RIGHT, self.ABOVE, self.BELOW))
+        # Another row of the page appears, and the finder is smaller now.
+        self.ask(do="finder", box=[20, 100, 200, 100])
+        self.assert_shown(self.WHITE, self.BLUE, page, page, at=((25, 130), (215, 130), self.LEFT, self.RIGHT))
+        self.assertEqual(self.frames, [])
+
+    def test_the_front_camera_is_a_mirror_and_its_photos_are_not(self):
+        self.start()
+        self.ask(do="finder", box=self.BOX)
+        self.ask(do="open_camera", place=1)
+        self.wait("camera")
+        self.assert_shown(self.BLUE, self.WHITE, at=(self.LEFT, self.RIGHT))
+        self.ask(do="shoot")
+        photo = Gst.parse_launch(f"filesrc location={vision.quoted(self.wait('shot')['path'])} ! jpegdec "
+                                 "! videoconvert ! video/x-raw,format=RGB ! appsink name=out")
+        photo.set_state(Gst.State.PLAYING)
+        data = photo.get_by_name("out").emit("pull-sample").get_buffer()
+        photo.set_state(Gst.State.NULL)
+        self.assertGreater(min(data.extract_dup(20 * 320 * 3 + 30, 3)), 240)
+        # The other camera takes its place, however long this one was open.
+        time.sleep(1.5)
+        self.ask(do="open_camera", place=0)
+        self.wait("camera")
+        self.assert_shown(self.WHITE, self.BLUE, at=(self.LEFT, self.RIGHT), seconds=1)
+
+    def test_the_picture_leaves_with_its_page_whatever_the_camera_does(self):
+        self.start()
+        self.ask(do="finder", box=self.BOX)
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.assert_shown(self.WHITE, at=(self.LEFT,))
+        self.ask(do="record")
+        self.wait("recording")
+        time.sleep(0.5)
+        # Completing the recording takes longer than anybody wants to see the picture on another page.
+        self.ask(do="close_camera")
+        self.assert_shown(self.screen.PAGE, at=(self.LEFT,), seconds=1)
+        self.wait("recorded")
+        self.assertEqual(self.screen.colours(self.LEFT, self.RIGHT), [self.screen.PAGE] * 2)
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.assert_shown(self.WHITE, self.BLUE, at=(self.LEFT, self.RIGHT), seconds=1)
+
+    def test_a_camera_that_stops_leaves_no_picture(self):
+        self.BARS = CAMERA.format("smpte", 320, 160).replace("is-live=true", "is-live=true num-buffers=30")
+        self.start()
+        self.ask(do="finder", box=self.BOX)
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.assert_shown(self.WHITE, at=(self.LEFT,))
+        self.wait("camera_failed")
+        self.assertEqual(self.screen.colours(self.LEFT), [self.screen.PAGE])
+
+    def test_a_recording_is_kept_when_the_screen_goes(self):
+        self.start()
+        self.ask(do="finder", box=self.BOX)
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.assert_shown(self.WHITE, at=(self.LEFT,))
+        self.ask(do="record")
+        self.wait("recording")
+        time.sleep(1)
+        self.screen.end()
+        path = Path(self.wait("recorded")["path"])
+        self.assertGreater(vision.describe(path)["seconds"], 0.7)
+        self.assertEqual(self.process.wait(WAIT), 0)
+
+    def test_the_shell_gets_the_pictures_if_its_window_is_not_known(self):
+        self.start(windows=2)
+        self.ask(do="finder", box=self.BOX)
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.assertEqual(self.wait_for_frames(), (320, 160, 320 * 160 * 4))
+
+
+class PhoneMicrophonesInVisionTest(Running):
+    def start(self, **how):
+        self.program = SoundProgram(self.home, **how)
+        self.addCleanup(self.program.close)
+        super().start(TABULA_MICROPHONE_SOURCE="", TABULA_MICROPHONE_SERVICE=self.program.path)
+        self.ask(do="open_camera")
+        self.wait("camera")
+
+    def record(self, seconds):
+        self.ask(do="record")
+        sound = self.wait("recording")["sound"]
+        time.sleep(seconds)
+        self.ask(do="stop_recording")
+        event = self.wait("recorded")
+        self.assertIsNone(event["message"])
+        return sound, Path(event["path"])
+
+    def test_a_video_has_what_the_microphones_hear(self):
+        self.start()
+        self.assertFalse(self.program.on.is_set())
+        sound, path = self.record(2)
+        self.assertTrue(sound)
+        # They are on for the recording, and not a moment longer.
+        self.assertTrue(self.program.off.wait(1))
+        self.assertEqual(self.program.listeners, 1)
+        samples = sound_of(path)
+        self.assertAlmostEqual(len(samples) / 48000, vision.describe(path)["seconds"], delta=0.4)
+        self.assertGreater(len(samples), 1.5 * 48000)
+        middle = samples[24000:72000]
+        self.assertAlmostEqual(tone(middle) * 32767, self.program.LEVEL, delta=self.program.LEVEL / 5)
+
+    def test_a_video_goes_on_when_a_call_takes_the_microphones(self):
+        self.start(ends_after=40)
+        sound, path = self.record(2)
+        self.assertTrue(sound)
+        self.assertGreater(vision.describe(path)["seconds"], 1.5)
+        self.assertLess(len(sound_of(path)) / 48000, 1.2)
+
+    def test_a_video_is_silent_during_a_call(self):
+        self.start(hears=False)
+        sound, path = self.record(1)
+        self.assertFalse(sound)
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.program.listeners, 1)
 
 
 class PhoneCameras:
@@ -395,6 +820,9 @@ class PhoneCameras:
             if request["do"] == "cameras":
                 self.tell(connection, {"cameras": [{"name": "Back camera", "front": False},
                                                    {"name": "Front camera", "front": True}]})
+                return
+            if request["do"] == "prepare":
+                self.told.append("prepare")
                 return
             place = request["place"]
             # Vision closes one camera before it asks for the next.
@@ -484,6 +912,14 @@ class PhoneCameraTest(Running):
         self.ask(do="close_camera")
         self.wait_until_told("asked 0", "on 0", "off 0", "asked 1", "on 1", "off 1")
 
+    def test_a_camera_can_be_prepared_and_does_not_come_on(self):
+        self.start()
+        self.ask(do="prepare_camera")
+        self.wait_until_told("prepare")
+        self.ask(do="open_camera")
+        self.wait("camera")
+        self.wait_until_told("prepare", "asked 0", "on 0")
+
     def test_leaving_vision_switches_the_camera_off(self):
         self.start()
         self.ask(do="open_camera")
@@ -508,7 +944,7 @@ class PhoneCameraTest(Running):
         self.start()
         self.ask(do="open_camera")
         self.assertEqual(self.wait("camera_failed"), {
-            "event": "camera_failed", "message": "The camera cannot be used during a call.", "for": "open_camera"})
+            "event": "camera_failed", "message": "The camera cannot be used during a call."})
         self.phone.failure = None
         self.ask(do="open_camera")
         self.wait("camera")
@@ -574,6 +1010,7 @@ class PhoneCameraTest(Running):
         self.assertEqual(vision.phone_cameras(lambda: False), [])
         with mock.patch.dict(os.environ, TABULA_CAMERA_SERVICE=self.phone.path):
             self.assertEqual(vision.phone_cameras(lambda: False), [])
+            vision.prepare_phone_camera()
 
 
 if __name__ == "__main__":

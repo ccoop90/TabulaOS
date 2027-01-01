@@ -271,6 +271,12 @@ int ioctl(int file, int request, ...)
     return syscall(SYS_ioctl, file, request, value);
 }
 
+// --- the always-on camera: a helper on the sensor processor that looks for faces while the screen is off. The corner
+// keeps that processor from Android's camera service, which asks it for its list of cameras at each start all the
+// same. Its library would wait two seconds for an answer and then give this one, that there is no such helper. The
+// camera service goes on without it either way.
+int QSEEAONQuerySensorInfoList(void *list) { (void)list; return 5; }
+
 // --- a crash says where it happened
 static void where(int number, uintptr_t pc)
 {

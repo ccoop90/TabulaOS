@@ -72,15 +72,18 @@ fi
 
 # Apps play to PulseAudio, which writes to this pipe. tabula-speaker reads it and
 # keeps the speaker chain, with its protection, up only while there is sound. Over
-# the socket "call", Courier has it carry the sound of phone calls.
+# the socket "call", Courier has it carry the sound of phone calls. Over the socket
+# "microphone", Vision gets what the microphones hear while it records a video.
 run=/run/tabula-audio
 pipe=$run/speaker
 mkdir -p "$run"
 [ -p "$pipe" ] || mkfifo "$pipe" || die "could not create the speaker pipe"
 chown "$user" "$pipe" && chmod 0600 "$pipe"
 if ! pgrep -f "tabula-speaker --fifo" > /dev/null; then
-    setsid sh -c 'while :; do nice -n -11 "$0" --fifo "$1" --calls "$2"; sleep 2; done' \
-        "$root/bin/tabula-speaker" "$pipe" "$run/call" > /run/tabula-speaker.log 2>&1 < /dev/null &
+    setsid sh -c 'while :; do
+            nice -n -11 "$0" --fifo "$1" --calls "$2" --microphone "$3"; sleep 2
+        done' "$root/bin/tabula-speaker" "$pipe" "$run/call" "$run/microphone" \
+        > /run/tabula-speaker.log 2>&1 < /dev/null &
 fi
 
 # PulseAudio may already run, and may have made a dead output from the raw card.

@@ -2,16 +2,23 @@
 """Tabula Vision's service: looks into videos and runs the camera.
 
 The shell starts it while Vision is open. Requests come from standard input and events go to
-standard output, one JSON object per line. An event with "bytes" is followed by that many
-bytes: a picture from the camera, four bytes per pixel, in BGRX order.
+standard output, one JSON object per line.
+
+What the camera sees goes to the screen by itself, in a window that lies over the shell's: the
+shell tells its place with {"do": "finder", "box": [left, top, width, height]}, in pixels. Where
+that cannot be, the shell gets the pictures. An event with "bytes" is followed by that many
+bytes: a picture, four bytes per pixel, in BGRX order. The next one comes when the shell asks for
+it with {"do": "picture"}.
 """
 import contextlib
+import ctypes
 import json
 import os
 from pathlib import Path
 import queue
 import select
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +35,8 @@ OPEN_TIMEOUT = 10 * SECOND
 FINISH_TIMEOUT = 15 * SECOND
 # The longer side of the preview. Photos and videos have the camera's own size.
 PREVIEW_SIZE = 1280
+# A shell that does not ask for the preview's next picture gets one after so many seconds.
+UNASKED = 1
 # Larger pictures than this are more than the preview and an encoder can follow.
 MAX_PIXELS = 3840 * 2160
 MIN_RATE = 24
@@ -37,6 +46,9 @@ FOR_JPEG = "video/x-raw,format=BGRx ! videoconvert ! video/x-raw,format=I420,col
 TURNS = {"rotate-0": 0, "rotate-90": 1, "rotate-180": 2, "rotate-270": 3}
 # Where a phone's own camera service listens, if the phone has one (os/oneplus12/camera/camera-service.py).
 PHONE_CAMERAS = "/run/tabula-camera/socket"
+# Where a phone's own sound program gives what its microphones hear, if the phone has one
+# (os/oneplus12/audio/record.c).
+PHONE_MICROPHONES = "/run/tabula-audio/microphone"
 # The first of these that is installed records. The hardware's own encoder comes first.
 ENCODERS = (
     ("v4l2h264enc", "v4l2h264enc ! video/x-h264,level=(string)4", "mp4"),
@@ -168,6 +180,9 @@ class Source:
 
     # How many seconds to wait for the first picture before the camera counts as open. Most cameras need none.
     patience = 0
+    # How many seconds old a picture is when it gets here, where that is known. A recording puts sound whose
+    # time of day is known this much later, so that it meets its picture.
+    age = 0
 
     def __init__(self, name, make, caps, front=False):
         self.name, self.make, self.caps, self.front = name, make, caps, front
@@ -189,6 +204,8 @@ class PhoneSource(Source):
 
     # The service first starts the part of the phone that knows the cameras.
     patience = 90
+    # On the OnePlus 12 a picture gets here 40 to 60 ms after its exposure has begun.
+    age = 0.05
 
     def __init__(self, place, name, front, give_up):
         super().__init__(name, self.open, None, front)
@@ -270,6 +287,12 @@ def phone_cameras(give_up):
                 for place, camera in enumerate(listed)]
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         return []
+
+
+def prepare_phone_camera():
+    """Lets the phone's camera service get ready, because the user may want a camera next. None comes on."""
+    with contextlib.suppress(OSError):
+        ask_phone({"do": "prepare"}).close()
 
 
 def test_sources():
@@ -361,10 +384,85 @@ def new_file(folder, prefix, extension):
     raise CameraError(f"There is no free file name in {folder}.")
 
 
+class PhoneMicrophones:
+    """What the microphones of a phone hear, from the phone's own sound program.
+
+    They are on as long as the connection lasts. The sound comes in packets: the time of the first sample, in
+    the nanoseconds of time.monotonic_ns(), and then the samples.
+    """
+
+    RATE, FRAME, PACKET = 48000, 4, 8192
+    CAPS = f"audio/x-raw,format=S16LE,layout=interleaved,rate={RATE},channels=2"
+
+    def __init__(self):
+        """OSError on a machine without such a sound program."""
+        self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+        self.thread = None
+        # Not during a call: the sound program then ends the connection at once.
+        self.hear = False
+        try:
+            self.connection.settimeout(2)
+            self.connection.connect(os.environ.get("TABULA_MICROPHONE_SERVICE", PHONE_MICROPHONES))
+        except OSError:
+            self.connection.close()
+            raise
+        with contextlib.suppress(OSError):
+            self.hear = bool(self.connection.recv(self.PACKET))
+        if not self.hear:
+            self.connection.close()
+
+    def feed(self, source, late):
+        """Gives the sound to an appsrc that plays, with the times of its pipeline."""
+        self.connection.settimeout(None)
+        self.thread = threading.Thread(target=self.follow, args=(source, int(late * SECOND)), daemon=True)
+        self.thread.start()
+
+    def follow(self, source, late):
+        # What the sound program's clock showed when the pipeline began to play.
+        zero = time.monotonic_ns() - (source.get_clock().get_time() - source.get_base_time())
+        first = done = None
+        with contextlib.suppress(OSError):
+            while len(data := self.connection.recv(self.PACKET)) > 8:
+                heard = int.from_bytes(data[:8], "little") - zero + late
+                if heard < 0:
+                    # From before the recording.
+                    continue
+                if first is None:
+                    first, done = heard, 0
+                sound = data[8:len(data) - (len(data) - 8) % self.FRAME]
+                # Sound that the program could not hand over is missing. Silence keeps the rest in its place.
+                lost = round((heard - first) * self.RATE / SECOND) - done
+                if lost > 0:
+                    sound = bytes(lost * self.FRAME) + sound
+                buffer = Gst.Buffer.new_wrapped(sound)
+                buffer.pts = first + done * SECOND // self.RATE
+                buffer.duration = len(sound) // self.FRAME * SECOND // self.RATE
+                done += len(sound) // self.FRAME
+                if source.emit("push-buffer", buffer) != Gst.FlowReturn.OK:
+                    break
+        # The microphones have gone, to a call perhaps. The pictures go on.
+        source.emit("end-of-stream")
+
+    def close(self):
+        """Switches the microphones off. What they heard until now is still given."""
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)
+        if self.thread:
+            self.thread.join(5)
+        self.connection.close()
+
+
+def without_time(sample):
+    """The picture for another pipeline. Its time belongs to the camera, and every camera counts anew."""
+    buffer = sample.get_buffer().copy()
+    buffer.pts = buffer.dts = buffer.duration = Gst.CLOCK_TIME_NONE
+    return buffer
+
+
 class Recorder:
     """Writes what the camera sees, and what the microphone hears, to a file."""
 
-    def __init__(self, sample):
+    def __init__(self, sample, late=0):
         caps = sample.get_caps()
         width, height = size_of(caps.get_structure(0))
         for element, encoder, extension in ENCODERS:
@@ -386,17 +484,31 @@ class Recorder:
             video, mux = encoder, "webmmux name=mux"
             sound = "opusenc" if installed("opusenc") else None
         text = (
-            "appsrc name=pictures is-live=true do-timestamp=true format=time max-buffers=8 leaky-type=downstream "
+            "appsrc name=pictures is-live=true do-timestamp=true format=time max-buffers=8 max-bytes=0 "
+            "leaky-type=downstream "
             # A picture's sides must be even for these encoders.
             "! queue ! videoconvert ! videoscale "
             f"! video/x-raw,format=I420,width={width // 2 * 2},height={height // 2 * 2} ! {video} ! queue ! mux. "
             f"{mux} ! filesink location={quoted(self.part)}")
-        microphone = os.environ.get("TABULA_MICROPHONE_SOURCE", "pulsesrc")
-        self.sound = bool(sound) and self.microphone_works(microphone)
+        # A microphone that a test or another machine names comes first, then the phone's own.
+        microphone = os.environ.get("TABULA_MICROPHONE_SOURCE")
+        self.phone = None
+        if sound and not microphone:
+            try:
+                self.phone = PhoneMicrophones()
+                microphone = f"appsrc is-live=true format=time caps={PhoneMicrophones.CAPS}"
+            except OSError:
+                microphone = "pulsesrc"
+        # Where the phone's sound program answers, only it knows the microphones.
+        self.sound = bool(sound) and (self.phone.hear if self.phone else self.microphone_works(microphone))
         if self.sound:
             text += (f" {microphone} name=microphone ! queue ! audioconvert "
                      f"! audioresample ! audio/x-raw,rate=48000 ! {sound} ! queue ! mux.")
-        self.pipeline = Gst.parse_launch(text)
+        try:
+            self.pipeline = Gst.parse_launch(text)
+        except GLib.Error:
+            self.release_microphones()
+            raise
         # A microphone's own clock starts late and runs a little differently. The pictures would follow it.
         self.pipeline.use_clock(Gst.SystemClock.obtain())
         self.pictures = self.pipeline.get_by_name("pictures")
@@ -405,6 +517,8 @@ class Recorder:
             problem = self.failure()
             self.discard()
             raise CameraError(f"The recording did not start. {problem or ''}".strip())
+        if self.phone and self.sound:
+            self.phone.feed(self.pipeline.get_by_name("microphone"), late)
 
     @staticmethod
     def microphone_works(microphone):
@@ -426,20 +540,23 @@ class Recorder:
             pipeline.set_state(Gst.State.NULL)
 
     def push(self, sample):
-        # Only the pictures are shared; their times belong to the camera.
-        buffer = sample.get_buffer().copy()
-        buffer.pts = buffer.dts = buffer.duration = Gst.CLOCK_TIME_NONE
-        self.pictures.emit("push-buffer", buffer)
+        self.pictures.emit("push-buffer", without_time(sample))
 
     def failure(self):
         return why(self.pipeline.get_bus())
 
+    def release_microphones(self):
+        if self.phone and self.phone.hear:
+            self.phone.close()
+
     def discard(self):
+        self.release_microphones()
         self.pipeline.set_state(Gst.State.NULL)
         self.part.unlink(missing_ok=True)
 
     def finish(self):
         """Completes the file. What there is of it is kept even if that fails."""
+        self.release_microphones()
         self.pipeline.send_event(Gst.Event.new_eos())
         self.pictures.emit("end-of-stream")
         problem = finish(self.pipeline)
@@ -482,14 +599,202 @@ def write_photo(sample):
         part.unlink(missing_ok=True)
 
 
-class Camera:
-    """One open camera: its preview goes to the shell, its full pictures to files."""
+class WindowSettings(ctypes.Structure):
+    """XSetWindowAttributes."""
+    _fields_ = [
+        ("background_pixmap", ctypes.c_ulong), ("background_pixel", ctypes.c_ulong),
+        ("border_pixmap", ctypes.c_ulong), ("border_pixel", ctypes.c_ulong),
+        ("bit_gravity", ctypes.c_int), ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong), ("save_under", ctypes.c_int),
+        ("event_mask", ctypes.c_long), ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int), ("colormap", ctypes.c_ulong), ("cursor", ctypes.c_ulong)]
 
-    def __init__(self, source, service):
-        self.source, self.service = source, service
+
+NUMBER, ID, POINTER = ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p
+ON_ERROR = ctypes.CFUNCTYPE(NUMBER, POINTER, ctypes.POINTER(ctypes.c_ubyte))
+ON_LOST_SCREEN = ctypes.CFUNCTYPE(NUMBER, POINTER)
+# What is needed of Xlib: the result of each function, and its arguments.
+XLIB = {
+    "XOpenDisplay": (POINTER, ctypes.c_char_p),
+    "XDefaultScreen": (NUMBER, POINTER),
+    "XDefaultDepth": (NUMBER, POINTER, NUMBER),
+    "XDefaultVisual": (POINTER, POINTER, NUMBER),
+    "XDefaultColormap": (ID, POINTER, NUMBER),
+    "XCreateWindow": (ID, POINTER, ID, NUMBER, NUMBER, NUMBER, NUMBER, NUMBER, NUMBER, NUMBER, POINTER, ID,
+                      ctypes.POINTER(WindowSettings)),
+    "XMoveResizeWindow": (NUMBER, POINTER, ID, NUMBER, NUMBER, NUMBER, NUMBER),
+    "XMapWindow": (NUMBER, POINTER, ID),
+    "XUnmapWindow": (NUMBER, POINTER, ID),
+    "XSync": (NUMBER, POINTER, NUMBER),
+    "XSetErrorHandler": (POINTER, ON_ERROR),
+    "XSetIOErrorHandler": (POINTER, ON_LOST_SCREEN),
+}
+
+
+class Finder:
+    """Shows what the camera sees, in a window of its own within the shell's.
+
+    On a phone without a graphics driver the shell paints with the processor. To enlarge thirty pictures a
+    second in that way takes several of its cores. Here they are only enlarged and copied to the screen.
+    """
+
+    def __init__(self, on_lost_screen):
+        self.tell_lost_screen = on_lost_screen
         self.lock = threading.Lock()
+        # The room for the picture, in pixels of the shell's window.
+        self.box = None
+        # The request that opened the camera which is shown. The pictures of any other are not.
+        self.user = None
+        # What the pipeline is set up for: the size of the camera's pictures, the box, and whether they are mirrored.
+        self.look = None
+        # The window: its place, and whether it is on the screen.
+        self.window = self.placed = None
+        self.shown = False
+        self.failed = False
+        # This takes less time than the camera needs to start.
+        self.making = threading.Thread(target=self.make, daemon=True)
+        self.making.start()
+
+    def works(self):
+        """Whether pictures can be shown here. If not, the shell has to paint them."""
+        self.making.join()
+        if self.window and why(self.pipeline.get_bus()):
+            self.window = None
+        return self.window is not None
+
+    def make(self):
+        try:
+            gi.require_version("GstVideo", "1.0")
+            from gi.repository import GstVideo  # noqa: F401  (adds what tells the sink its window)
+
+            found = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "^mobile-os-shell$"],
+                                   capture_output=True, text=True, timeout=10).stdout.split()
+            if len(found) != 1:
+                raise OSError(f"{len(found)} windows of the shell were found.")
+            window = self.make_window(int(found[0]))
+            self.pipeline = Gst.parse_launch(
+                # Only the newest picture is worth its work.
+                "appsrc name=pictures is-live=true format=time max-buffers=1 leaky-type=downstream "
+                "! videoflip name=mirror ! videoscale ! capsfilter name=size ! videoconvert "
+                "! ximagesink name=sink sync=false async=false handle-events=false handle-expose=false")
+            self.pictures, self.mirror, self.size, self.sink = map(
+                self.pipeline.get_by_name, ("pictures", "mirror", "size", "sink"))
+            self.sink.set_window_handle(window)
+            self.sink.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self.before_a_picture)
+            if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                raise OSError(why(self.pipeline.get_bus()) or "The window cannot show pictures.")
+            self.window = window
+        except (AttributeError, GLib.Error, ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
+            log(f"the shell has to paint what the camera sees: {reason(error)}")
+
+    def make_window(self, shell):
+        self.lib = lib = ctypes.CDLL("libX11.so.6")
+        for name, (result, *arguments) in XLIB.items():
+            function = getattr(lib, name)
+            function.restype, function.argtypes = result, arguments
+        self.handlers = ON_ERROR(self.on_error), ON_LOST_SCREEN(self.on_lost_screen)
+        lib.XSetErrorHandler(self.handlers[0])
+        lib.XSetIOErrorHandler(self.handlers[1])
+        self.display = display = lib.XOpenDisplay(None)
+        if not display:
+            raise OSError("The screen cannot be reached.")
+        screen = lib.XDefaultScreen(display)
+        # Without a background, what is on the screen stays there until the first picture covers it. The pictures
+        # come in the screen's own colours, whatever the shell's window has.
+        background, border, colours = 1 << 0, 1 << 3, 1 << 13
+        settings = WindowSettings(colormap=lib.XDefaultColormap(display, screen))
+        # It asks for no touches, so the shell gets them.
+        window = lib.XCreateWindow(
+            display, shell, 0, 0, 1, 1, 0, lib.XDefaultDepth(display, screen), 1,
+            lib.XDefaultVisual(display, screen), background | border | colours, ctypes.byref(settings))
+        lib.XSync(display, False)
+        return window
+
+    def on_error(self, _display, error):
+        # When the shell's window goes, this one goes with it.
+        if not self.failed:
+            self.failed = True
+            # The error and the request, from an XErrorEvent.
+            log(f"the camera's window has failed: error {error[32]}, request {error[33]}")
+        return 0
+
+    def on_lost_screen(self, _display):
+        """Nobody can use Vision any more. Xlib ends the program when this returns."""
+        self.tell_lost_screen()
+        if threading.current_thread() is not threading.main_thread():
+            # There may be a recording to complete.
+            threading.Event().wait()
+        return 0
+
+    def show(self, user, sample, mirrored):
+        """Shows a picture of the camera that was opened by the request `user`."""
+        caps = sample.get_caps()
+        shape = size_of(caps.get_structure(0))
+        with self.lock:
+            box = self.box
+            if self.user is not user or not box:
+                return
+            if self.look != (shape, box, mirrored):
+                self.look = shape, box, mirrored
+                width, height = fit(*box[2:], *shape)
+                Gst.util_set_object_arg(self.mirror, "video-direction", "horiz" if mirrored else "identity")
+                self.size.set_property("caps", Gst.Caps.from_string(
+                    f"video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1"))
+        self.pictures.emit("push-sample", Gst.Sample.new(without_time(sample), caps, None, None))
+
+    def before_a_picture(self, pad, _info):
+        """The window appears with its first picture, and gets another size with the first one of that size."""
+        width, height = size_of(pad.get_current_caps().get_structure(0))
+        with self.lock:
+            if not self.user:
+                return Gst.PadProbeReturn.DROP
+            left, top, room_across, room_down = self.box
+            place = left + (room_across - width) // 2, top + (room_down - height) // 2, width, height
+            moved = place != self.placed
+            if moved:
+                self.lib.XMoveResizeWindow(self.display, self.window, *place)
+                self.placed = place
+            if not self.shown:
+                self.lib.XMapWindow(self.display, self.window)
+            if moved or not self.shown:
+                self.lib.XSync(self.display, False)
+                self.shown = True
+        if moved:
+            # The sink does not look by itself how large its window is.
+            self.sink.expose()
+        return Gst.PadProbeReturn.OK
+
+    def hide(self, user=None):
+        """Takes the picture off the screen. With a request: only if it opened the camera which is shown."""
+        with self.lock:
+            if user is not None and self.user is not user:
+                return
+            self.user = None
+            if self.shown:
+                self.lib.XUnmapWindow(self.display, self.window)
+                self.lib.XSync(self.display, False)
+                self.shown = False
+
+
+def fit(room_across, room_down, width, height):
+    """The size of a picture that is as large as it fits. The sides are even, as in all that a camera gives."""
+    scale = min(room_across / width, room_down / height)
+    return max(2, round(width * scale) // 2 * 2), max(2, round(height * scale) // 2 * 2)
+
+
+class Camera:
+    """One open camera: its preview goes to the finder or the shell, its full pictures to files."""
+
+    def __init__(self, source, service, request):
+        self.source, self.service, self.request = source, service, request
+        self.lock = threading.Condition()
         self.latest = None
         self.recorder = None
+        self.finder = service.finder
+        # Set while the shell can paint another picture. The first one needs no asking.
+        self.wanted = threading.Event()
+        self.wanted.set()
+        self.passed = 0
         self.closed = threading.Event()
         # It ended by itself, and the user has been told.
         self.stopped = False
@@ -500,7 +805,9 @@ class Camera:
             self.pipeline.set_state(Gst.State.NULL)
             source.close()
             raise
-        self.threads = [threading.Thread(target=work, daemon=True) for work in (self.follow_full, self.follow_preview)]
+        self.threads = [threading.Thread(target=self.follow_full, daemon=True)]
+        if self.preview:
+            self.threads.append(threading.Thread(target=self.follow_preview, daemon=True))
         for thread in self.threads:
             thread.start()
 
@@ -511,22 +818,36 @@ class Camera:
             raise CameraError(f"{source.name} cannot be opened.")
         offer = source.caps
         jpeg = offer is not None and offer.get_structure(0).get_name() == "image/jpeg"
+        for_the_shell = (
+            "split. ! queue name=waiting leaky=downstream max-size-buffers=1 ! videoscale ! videoconvert "
+            f"! video/x-raw,format=BGRx,width=[2,{PREVIEW_SIZE}],height=[2,{PREVIEW_SIZE}],pixel-aspect-ratio=1/1 "
+            "! appsink name=preview max-buffers=1 drop=true sync=false" if not self.finder.works() else "")
         rest = Gst.parse_bin_from_description(
             (f"capsfilter caps=\"{offer.to_string()}\" ! " if offer else "")
             + ("jpegdec ! " if jpeg else "")
             + "videoconvert ! videoflip video-direction=auto ! tee name=split "
             "split. ! queue leaky=downstream max-size-buffers=2 ! appsink name=full max-buffers=1 drop=true sync=false "
-            "split. ! queue leaky=downstream max-size-buffers=1 ! videoscale ! videoconvert "
-            f"! video/x-raw,format=BGRx,width=[2,{PREVIEW_SIZE}],height=[2,{PREVIEW_SIZE}],pixel-aspect-ratio=1/1 "
-            "! appsink name=preview max-buffers=1 drop=true sync=false", True)
+            + for_the_shell, True)
         self.pipeline.add(camera)
         self.pipeline.add(rest)
         if not camera.link(rest):
             raise CameraError(f"{source.name} gives no picture that can be used.")
         self.full, self.preview = rest.get_by_name("full"), rest.get_by_name("preview")
+        if self.preview:
+            rest.get_by_name("waiting").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.is_wanted)
         if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             problem = why(self.pipeline.get_bus())
             raise CameraError(f"{source.name} did not start. {problem or ''}".strip())
+
+    def is_wanted(self, _pad, _info):
+        """Lets a picture through to the preview. A picture that the shell cannot show is not worth the work
+        of bringing it into the shell's form and across."""
+        now = time.monotonic()
+        if not self.wanted.is_set() and now - self.passed < UNASKED:
+            return Gst.PadProbeReturn.DROP
+        self.wanted.clear()
+        self.passed = now
+        return Gst.PadProbeReturn.OK
 
     def follow_full(self):
         while not self.closed.is_set():
@@ -534,17 +855,24 @@ class Camera:
             if sample:
                 with self.lock:
                     self.latest = sample
+                    self.lock.notify_all()
                     if self.recorder:
                         self.recorder.push(sample)
+                if not self.preview:
+                    # People know themselves from mirrors. The photo is not mirrored.
+                    self.finder.show(self.request, sample, self.source.front)
             problem = self.ending()
             if problem is not None and not self.closed.is_set():
-                self.stopped = True
-                self.service.emit({"event": "camera_failed", "message": f"The camera stopped. {problem}".strip()})
+                self.fail(f"The camera stopped. {problem}".strip())
                 return
             recorder = self.recorder
             problem = recorder.failure() if recorder else None
             if problem:
                 self.service.requests.put({"do": "stop_recording", "problem": problem})
+
+    def fail(self, message):
+        self.stopped = True
+        self.service.camera_failed(self.request, message)
 
     def ending(self):
         """Why the camera has stopped by itself, as far as it tells. None while it runs."""
@@ -574,28 +902,23 @@ class Camera:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             with self.lock:
-                if self.latest:
+                if self.latest or self.lock.wait(0.05):
                     return True
             if self.stopped or give_up():
                 return False
-            time.sleep(0.05)
-        self.stopped = True
-        self.service.emit({"event": "camera_failed", "message": f"{self.source.name} showed no picture."})
+        self.fail(f"{self.source.name} showed no picture.")
         return False
 
     def picture(self):
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            with self.lock:
-                if self.latest:
-                    return self.latest
-            time.sleep(0.02)
+        with self.lock:
+            if self.latest or self.lock.wait(3):
+                return self.latest
         raise CameraError("The camera has not shown a picture yet.")
 
     def record(self):
         if self.recorder:
             return
-        recorder = Recorder(self.picture())
+        recorder = Recorder(self.picture(), self.source.age)
         with self.lock:
             self.recorder = recorder
         self.service.emit({"event": "recording", "sound": recorder.sound})
@@ -629,6 +952,7 @@ class Service:
         self.requests = queue.Queue()
         self.videos = queue.Queue()
         self.camera = None
+        self.finder = Finder(on_lost_screen=lambda: self.requests.put(None))
 
     def emit(self, event, data=None):
         if data is not None:
@@ -653,6 +977,11 @@ class Service:
                 answer["error"] = reason(error)
             self.emit(answer)
 
+    def camera_failed(self, request, message):
+        """The camera that this request opened does not run any more, or never did."""
+        self.finder.hide(request)
+        self.emit({"event": "camera_failed", "message": message})
+
     def close_camera(self):
         camera, self.camera = self.camera, None
         if camera:
@@ -665,15 +994,15 @@ class Service:
                        or (isinstance(request, dict) and request.get("do") in ("open_camera", "close_camera"))
                        for request in self.requests.queue)
 
-    def open_camera(self, place):
+    def open_camera(self, request):
         self.close_camera()
         found = cameras(self.superseded)
         if not found:
             raise CameraError("No camera was found.")
-        place = place % len(found)
+        place = int(request.get("place", 0)) % len(found)
         source = found[place]
         try:
-            self.camera = Camera(source, self)
+            self.camera = Camera(source, self, request)
         except Superseded:
             return
         # A camera that takes its time is open when it shows its first picture. Until then Vision says that
@@ -687,8 +1016,10 @@ class Service:
         action = request["do"]
         if action == "describe":
             self.videos.put(request)
+        elif action == "prepare_camera":
+            prepare_phone_camera()
         elif action == "open_camera":
-            self.open_camera(int(request.get("place", 0)))
+            self.open_camera(request)
         elif action == "close_camera":
             self.close_camera()
         elif action == "stop_recording":
@@ -707,9 +1038,26 @@ class Service:
     def read_requests(self):
         for line in sys.stdin:
             try:
-                self.requests.put(json.loads(line))
+                request = json.loads(line)
             except ValueError as error:
                 log(f"bad request: {error}")
+                continue
+            action = request.get("do") if isinstance(request, dict) else None
+            # Not in their turn: the preview goes on while a photo is written or a recording begins, and it does
+            # not lie over the next page until the camera is closed.
+            if action == "picture":
+                camera = self.camera
+                if camera:
+                    camera.wanted.set()
+                continue
+            if action == "finder":
+                self.finder.box = request.get("box")
+                continue
+            if action == "open_camera":
+                self.finder.user = request
+            elif action == "close_camera":
+                self.finder.hide()
+            self.requests.put(request)
         self.requests.put(None)
 
     def run(self):
@@ -719,8 +1067,10 @@ class Service:
             try:
                 self.handle(request)
             except (CameraError, GLib.Error, OSError) as error:
-                kind = "problem" if self.camera else "camera_failed"
-                self.emit({"event": kind, "message": reason(error), "for": request["do"]})
+                if self.camera:
+                    self.emit({"event": "problem", "message": reason(error), "for": request["do"]})
+                else:
+                    self.camera_failed(request, reason(error))
             except (KeyError, TypeError, ValueError) as error:
                 log(f"cannot handle {request}: {error}")
         # Vision was closed. A recording is completed first.
@@ -730,3 +1080,5 @@ class Service:
 if __name__ == "__main__":
     start_gstreamer()
     Service().run()
+    # Nothing is left to be done. A thread that still waits for a screen that has gone cannot hold this up.
+    os._exit(0)

@@ -56,7 +56,7 @@ int mixer_ctl_set_enum_by_string(struct mixer_ctl *, const char *);
 int mixer_ctl_set_value(struct mixer_ctl *, unsigned int, int);
 """
 # Stands in for both libraries. It writes each step to the file "log", and fails at the
-# steps that the file "fail" lists.
+# steps that the file "fail" lists. What is read is a 1 in every byte, then a 2, and so on.
 LIBRARY = r"""
 #include <fcntl.h>
 #include <stdarg.h>
@@ -65,7 +65,7 @@ LIBRARY = r"""
 #include <unistd.h>
 #include <agm/agm_api.h>
 #include <tinyalsa/asoundlib.h>
-#define TAGS 5
+#define TAGS 6
 static int step(const char *format, ...) {
     char text[400], fail[1000] = "";
     va_list list;
@@ -108,7 +108,7 @@ int agm_aif_set_metadata(uint32_t link, uint32_t size, uint8_t *data) { (void)si
 int agm_session_set_metadata(uint32_t id, uint32_t size, uint8_t *data) { (void)size; return keys("sound", id, data); }
 int agm_session_aif_connect(uint32_t id, uint32_t link, bool on) { return step("%s %u %u", on ? "connect" : "disconnect", id, link); }
 int agm_session_aif_get_tag_module_info(uint32_t id, uint32_t link, void *list, size_t *size) {
-    static const uint32_t tags[TAGS] = {0xc0000007, 0xc0000011, 0xc0000019, 0xc000003a, 0xc000010a};
+    static const uint32_t tags[TAGS] = {0xc0000007, 0xc000000b, 0xc0000011, 0xc0000019, 0xc000003a, 0xc000010a};
     uint32_t *at = list;
     (void)link;
     *size = 4 + TAGS * 16;
@@ -140,7 +140,12 @@ int agm_session_prepare(uint64_t id) { return step("prepare %lu", (unsigned long
 int agm_session_start(uint64_t id) { return step("start %lu", (unsigned long)id); }
 int agm_session_stop(uint64_t id) { return step("stop %lu", (unsigned long)id); }
 int agm_session_close(uint64_t id) { return step("close %lu", (unsigned long)id); }
-int agm_session_read(uint64_t id, void *data, size_t *size) { memset(data, 0, *size); usleep(20000); return step("read %lu", (unsigned long)id); }
+int agm_session_read(uint64_t id, void *data, size_t *size) {
+    static unsigned char count;
+    memset(data, ++count, *size);
+    usleep(20000);
+    return step("read %lu", (unsigned long)id);
+}
 int agm_session_write(uint64_t id, void *data, size_t *size) {
     int file = open("sound", O_WRONLY | O_CREAT | O_APPEND, 0600);
     int bad = write(file, data, *size) < 0;
@@ -160,7 +165,8 @@ int mixer_ctl_set_enum_by_string(struct mixer_ctl *control, const char *value) {
 int mixer_ctl_set_value(struct mixer_ctl *control, unsigned int id, int value) { (void)id; return step("%s = %d", (const char *)control, value); }
 """
 FRAME = 3840  # 20 ms of sound
-PLAYER, SENSE, HEAR, TALK = 100, 101, 102, 103
+PACKET_NS = 20_000_000
+PLAYER, SENSE, HEAR, TALK, RECORD = 100, 101, 102, 103, 104
 FEEDBACK_LINK, AMPLIFIERS, MICROPHONES = 0, 1, 2
 
 
@@ -176,7 +182,8 @@ class SoundTests(unittest.TestCase):
             (cls.built / name).write_text(text)
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", cls.built, "-o",
                         cls.built / "tabula-speaker", SOURCES / "speaker.c", SOURCES / "call.c",
-                        cls.built / "library.c", "-lm", "-lpthread"], check=True)
+                        SOURCES / "record.c", cls.built / "library.c", "-lm", "-lpthread"],
+                       check=True)
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -207,25 +214,25 @@ class SoundTests(unittest.TestCase):
         os.mkfifo(self.root / "speaker", 0o600)
         with open(self.root / "errors", "w") as errors:
             self.program = subprocess.Popen(
-                [self.built / "tabula-speaker", "--fifo", "speaker", "--calls", "call"],
-                cwd=self.root, stderr=errors)
+                [self.built / "tabula-speaker", "--fifo", "speaker", "--calls", "call",
+                 "--microphone", "microphone"], cwd=self.root, stderr=errors)
         self.addCleanup(self.program.wait)
         self.addCleanup(self.program.kill)
         self.pipe = os.open(self.root / "speaker", os.O_RDWR | os.O_NONBLOCK)
         self.addCleanup(os.close, self.pipe)
         for _ in range(300):
-            if (self.root / "call").exists():
+            if (self.root / "microphone").exists():
                 break
             time.sleep(0.01)
         self.fresh()
 
-    def connect(self):
+    def connect(self, name="call"):
         link = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.addCleanup(link.close)
         link.settimeout(5)
         for _ in range(100):
             try:
-                link.connect(str(self.root / "call"))
+                link.connect(str(self.root / name))
                 break
             except ConnectionRefusedError:
                 time.sleep(0.01)
@@ -242,6 +249,15 @@ class SoundTests(unittest.TestCase):
         """The processor time the program has used, in seconds."""
         times = Path(f"/proc/{self.program.pid}/stat").read_text().rpartition(")")[2].split()[11:13]
         return sum(map(int, times)) / os.sysconf("SC_CLK_TCK")
+
+    def assert_switches_are_back(self, on, off):
+        """Every switch that was set is at what it is at on the phone while nobody listens."""
+        changed = {step.split(" = ")[0] for step in on if " = " in step}
+        rest = dict(step.split(" = ") for step in off if " = " in step)
+        self.assertEqual(set(rest), changed)
+        for name, value in rest.items():
+            if "TFA" not in name and name not in ("ADC1 MUX", "ADC4 MUX"):
+                self.assertIn(value, ("0", "ZERO", "MSM_DMIC", "ADC_INVALID"), name)
 
     def in_order(self, steps, *expected):
         places = []
@@ -287,13 +303,7 @@ class SoundTests(unittest.TestCase):
         self.in_order(off, f"set {HEAR} tag 3a: 800134f 1", f"stop {HEAR}", f"stop {TALK}",
                       f"close {HEAR}", f"close {TALK}", "TFA_CHIP_SELECTOR = 3",
                       "TFA Profile = speaker")
-        # Every switch goes back to what it is at on the phone without a call.
-        changed = {step.split(" = ")[0] for step in on if " = " in step}
-        rest = dict(step.split(" = ") for step in off if " = " in step)
-        self.assertEqual(set(rest), changed)
-        for name, value in rest.items():
-            if "TFA" not in name and name not in ("ADC1 MUX", "ADC4 MUX"):
-                self.assertIn(value, ("0", "ZERO", "MSM_DMIC", "ADC_INVALID"), name)
+        self.assert_switches_are_back(on, off)
 
     def test_the_loudspeakers_are_protected_in_a_call(self):
         self.serve()
@@ -421,13 +431,13 @@ class SoundTests(unittest.TestCase):
         call.send(b"record")
         self.wait_for(f"close {TALK}")
 
-    def test_only_the_phone_user_can_use_calls(self):
+    def test_only_the_phone_user_can_use_calls_and_the_microphones(self):
         self.serve()
-        self.connect()
-        found = (self.root / "call").stat()
-        self.assertTrue(stat.S_ISSOCK(found.st_mode))
-        self.assertEqual(found.st_mode & 0o777, 0o600)
-        self.assertEqual(found.st_uid, (self.root / "speaker").stat().st_uid)
+        for name in ("call", "microphone"):
+            found = (self.root / name).stat()
+            self.assertTrue(stat.S_ISSOCK(found.st_mode))
+            self.assertEqual(found.st_mode & 0o777, 0o600)
+            self.assertEqual(found.st_uid, (self.root / "speaker").stat().st_uid)
 
     def test_ending_the_program_ends_the_call(self):
         self.serve()
@@ -604,6 +614,186 @@ class SoundTests(unittest.TestCase):
             f"set {PLAYER} tag 10a: 1800b921 6058100 60000 0", f"start {PLAYER}", f"start {SENSE}",
             f"write {PLAYER} 3")
 
+    # Recordings
+
+    @staticmethod
+    def packet(link):
+        """The time of a packet's first sample in nanoseconds, and its sound."""
+        data = link.recv(8192)
+        return int.from_bytes(data[:8], "little"), data[8:]
+
+    def off(self, times=1):
+        """Waits until the microphones have been switched off this often."""
+        self.wait_for("TX SMIC MUX1 = ZERO", times)
+
+    def test_a_recording_gets_the_microphones(self):
+        self.serve()
+        before = time.monotonic_ns()
+        listener = self.connect("microphone")
+        (first, sound), (second, more) = self.packet(listener), self.packet(listener)
+        after = time.monotonic_ns()
+        self.assertEqual((sound, more), (bytes([1]) * FRAME, bytes([2]) * FRAME))
+        # The times count the samples, and say when the first of a packet was heard.
+        self.assertEqual(second - first, PACKET_NS)
+        self.assertLessEqual(before, first)
+        self.assertLessEqual(first + 2 * PACKET_NS, after)
+        steps = self.fresh()
+        self.in_order(
+            steps, "TX DEC0 MUX = SWR_MIC", "TX SMIC MUX0 = SWR_MIC9", "TX SMIC MUX1 = SWR_MIC4",
+            f"format {MICROPHONES} 48000 2 2", f"link {MICROPHONES} a3000000=a3000001 /",
+            f"sound {RECORD} b1000000=b1000001 ab000000=1 / a4000000=0",
+            f"connect {RECORD} {MICROPHONES}", f"open {RECORD} for this program",
+            f"setup {RECORD} in format 2, 4 buffers of {FRAME}, from 1",
+            f"set {RECORD} tag b: 8001024 bb80 20010 20001", f"prepare {RECORD}",
+            f"start {RECORD}", f"read {RECORD}")
+        # Only the microphones: the amplifiers stay as they are, and nothing else opens.
+        self.assertFalse([step for step in steps if "TFA" in step])
+        self.assertEqual([step for step in steps if step.startswith("open")],
+                         [f"open {RECORD} for this program"])
+        self.assertIn("microphones are on", (self.root / "errors").read_text())
+
+    def test_the_microphones_go_off_with_the_connection(self):
+        self.serve()
+        listener = self.connect("microphone")
+        self.packet(listener)
+        on = self.fresh()
+        listener.close()
+        self.off()
+        off = self.fresh()
+        self.in_order(off, f"stop {RECORD}", f"close {RECORD}",
+                      f"disconnect {RECORD} {MICROPHONES}", "TX_AIF1_CAP Mixer DEC0 = 0")
+        self.assertEqual(off[-1], "TX SMIC MUX1 = ZERO")
+        self.assert_switches_are_back(on, off)
+        # Nothing reads them any more.
+        time.sleep(0.1)
+        self.assertEqual(self.fresh(), [])
+        self.assertIn("microphones are off", (self.root / "errors").read_text())
+
+    def test_a_listener_that_says_something_loses_the_microphones(self):
+        self.serve()
+        listener = self.connect("microphone")
+        self.packet(listener)
+        listener.send(b"louder")
+        self.off()
+        self.assertIn(f"close {RECORD}", self.steps())
+
+    def test_one_listener_at_a_time(self):
+        self.serve()
+        first = self.connect("microphone")
+        self.packet(first)
+        self.assertEqual(self.connect("microphone").recv(8192), b"")
+        self.assertEqual(len(self.packet(first)[1]), FRAME)
+        self.assertEqual(self.steps().count(f"open {RECORD} for this program"), 1)
+
+    def test_the_next_recording_can_begin_at_once(self):
+        self.serve()
+        first = self.connect("microphone")
+        self.packet(first)
+        self.fresh()
+        # The program finds both at the same moment: the end of one and the next.
+        self.program.send_signal(signal.SIGSTOP)
+        first.close()
+        second = self.connect("microphone")
+        self.program.send_signal(signal.SIGCONT)
+        began, sound = self.packet(second)
+        self.assertEqual(len(sound), FRAME)
+        self.in_order(self.fresh(), f"close {RECORD}", "TX SMIC MUX1 = ZERO",
+                      "TX SMIC MUX1 = SWR_MIC4", f"open {RECORD} for this program")
+        # Its times begin with its own sound.
+        self.assertEqual(self.packet(second)[0], began + PACKET_NS)
+        self.assertGreater(began, time.monotonic_ns() - 10**9)
+
+    def test_a_call_takes_the_microphones_from_a_recording(self):
+        self.serve()
+        listener = self.connect("microphone")
+        self.packet(listener)
+        self.fresh()
+        call = self.connect()
+        self.assertEqual(self.ask(call, "speaker"), "ok")
+        self.in_order(self.fresh(), f"stop {RECORD}", f"close {RECORD}", "TX SMIC MUX1 = ZERO",
+                      "TFA_CHIP_SELECTOR = 3", f"open {HEAR}", f"open {TALK}", f"start {TALK}")
+        # The listener gets what was on its way, and then the end.
+        while listener.recv(8192):
+            pass
+        # None begins during the call.
+        self.assertEqual(self.connect("microphone").recv(8192), b"")
+        self.assertEqual(self.fresh(), [])
+        call.close()
+        self.off(2)
+        self.assertEqual(len(self.packet(self.connect("microphone"))[1]), FRAME)
+
+    def test_a_recording_that_cannot_begin_leaves_nothing_on(self):
+        self.serve()
+        opening = f"open {RECORD} for this program"
+        for step in ("ADC4 ChMap = SWRM_TX3_CH2", f"link {MICROPHONES} a3000000=a3000001 /",
+                     opening, f"setup {RECORD} in format 2, 4 buffers of {FRAME}, from 1",
+                     f"set {RECORD} tag b: 8001024 bb80 20010 20001", f"prepare {RECORD}",
+                     f"start {RECORD}", f"read {RECORD}"):
+            with self.subTest(step=step):
+                ended = self.steps().count("TX SMIC MUX1 = ZERO")
+                self.fail_at(step)
+                self.assertEqual(self.connect("microphone").recv(8192), b"")
+                self.off(ended + 1)
+                steps = self.fresh()
+                self.assertIn(step, steps)
+                self.assertEqual(steps.count(f"close {RECORD}"),
+                                 int(opening in steps and step != opening))
+                self.assertEqual(steps[-1], "TX SMIC MUX1 = ZERO")
+                (self.root / "fail").unlink()
+                again = self.connect("microphone")
+                self.assertEqual(len(self.packet(again)[1]), FRAME)
+                again.close()
+                self.off(ended + 2)
+                self.fresh()
+
+    def test_a_listener_that_falls_behind_sees_what_it_lost(self):
+        self.serve()
+        listener = self.connect("microphone")
+        times = [self.packet(listener)[0]]
+        # Three seconds are more than waits for a listener.
+        self.wait_for(f"read {RECORD}", 150)
+        # The program has gone on serving the others.
+        self.assertEqual(self.ask(self.connect(), "louder"), "no call")
+        listener.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                times.append(self.packet(listener)[0])
+        listener.settimeout(5)
+        times.append(self.packet(listener)[0])
+        steps = [after - before for before, after in zip(times, times[1:])]
+        # It has the oldest sound without a hole, and then the newest.
+        self.assertGreater(len(steps), 20)
+        self.assertEqual(steps.count(PACKET_NS), len(steps) - 1, steps)
+        self.assertGreater(max(steps), 20 * PACKET_NS)
+        self.assertEqual(max(steps) % PACKET_NS, 0)
+        self.assertGreaterEqual(times[-1] - times[0], 149 * PACKET_NS)
+
+    def test_music_plays_on_beside_a_recording(self):
+        self.serve()
+        self.play(1, 2)
+        self.wait_for(f"write {PLAYER} 1", 2)
+        self.fresh()
+        listener = self.connect("microphone")
+        self.assertEqual(len(self.packet(listener)[1]), FRAME)
+        self.play(2)
+        self.wait_for(f"write {PLAYER} 2")
+        listener.close()
+        self.off()
+        self.play(3)
+        self.wait_for(f"write {PLAYER} 3")
+        steps = self.fresh()
+        self.assertFalse([step for step in steps if "TFA" in step or f" {PLAYER}" in step
+                          and not step.startswith("write") or f" {SENSE}" in step])
+
+    def test_ending_the_program_ends_the_recording(self):
+        self.serve()
+        listener = self.connect("microphone")
+        self.packet(listener)
+        self.fresh()
+        self.program.send_signal(signal.SIGTERM)
+        self.assertEqual(self.program.wait(5), 0)
+        self.in_order(self.fresh(), f"close {RECORD}", "TX SMIC MUX1 = ZERO", "end")
+
     # Everything else
 
     def test_music_waits_for_the_end_of_a_call(self):
@@ -686,7 +876,8 @@ class SoundTests(unittest.TestCase):
 
     def test_tones_are_quiet_and_short(self):
         for bad in (["--tone", "440", "--level", "-10"], ["--tone", "100"], ["--tone", "440", "--seconds", "60"],
-                    ["--tone", "440", "--calls", "call"], ["--tone", "440", "--volume", "16"], []):
+                    ["--tone", "440", "--calls", "call"], ["--tone", "440", "--microphone", "microphone"],
+                    ["--tone", "440", "--volume", "16"], []):
             self.assertEqual(self.tone(*bad), 2, bad)
         self.assertEqual(self.steps(), [])
         self.assertEqual(self.tone("--tone", "440", "--seconds", "0.1", "--volume", "12",

@@ -92,8 +92,10 @@ run)
         sh -c "$(printf '%s' "$3" | sed "s| /odm/| $view/odm/|g")"
         ;;
     *)
-        # The corner. Ended from outside, everything in it ends at once, with no time to close a camera.
-        "$PYTHON" "$TEST/corner.py" "$@" &
+        # The corner. Ended from outside, everything in it ends at once, with no time to close a camera. A
+        # program in the background gets the input only when it is told to.
+        exec 5<&0
+        "$PYTHON" "$TEST/corner.py" "$@" <&5 5<&- &
         inside=$!
         trap 'kill -KILL $inside 2>/dev/null; exit 143' TERM
         wait $inside
@@ -102,9 +104,10 @@ run)
     ;;
 esac
 '''
-# The corner with our camera program in it: writes frames into the pipe until the reader leaves. "corner.frames"
-# holds after how many it ends by itself, "corner.result" with what, and "corner.slow" how many seconds Android's
-# services take before our program starts.
+# The corner with our camera program in it: takes one request for a camera after the other from the input, writes
+# frames into the pipe that each one names until its reader leaves, and answers in the open file 3. "corner.frames"
+# holds after how many frames a camera ends by itself, "corner.result" what the corner ends with, and "corner.slow"
+# how many seconds Android's services take before our program starts.
 CORNER = r'''import os, sys, time
 test, phone = os.environ["TEST"], os.environ["PHONE"]
 def setting(name, otherwise=None):
@@ -112,7 +115,8 @@ def setting(name, otherwise=None):
         return open(f"{test}/corner.{name}").read().strip()
     except OSError:
         return otherwise
-out = next(word[4:] for word in sys.argv if word.startswith("OUT="))
+def answer(text):
+    os.write(3, f"{text}\n".encode())
 time.sleep(float(setting("slow", "0")))
 if setting("gentle") is not None:
     # Found as our camera program, which closes the camera when it is asked to stop: at any moment from the one
@@ -124,31 +128,38 @@ if setting("gentle") is not None:
     signal.signal(signal.SIGTERM, leave)
     os.makedirs(f"{phone}/proc/{os.getpid()}")
     open(f"{phone}/proc/{os.getpid()}/comm", "w").write(f"binder:{os.getpid()}_2\n")
-    open(f"{phone}/proc/{os.getpid()}/cmdline", "w").write("/data/nativetest64/vendor/tabula-camera\0stream\0name\0")
+    open(f"{phone}/proc/{os.getpid()}/cmdline", "w").write("/data/nativetest64/vendor/tabula-camera\0serve\0")
 print("SM: servicemanager says a line", flush=True)
 print("CP1: 12-30 12:00:00.000  E CamX: [ERROR] a complaint of the camera service", flush=True)
 print("CP1: ro.boot.serialno=PRIVATE", flush=True)
 print("our program: ro.boot.serialno PRIVATE", flush=True)
-print("camera: opened " + " ".join(sys.argv[-2:]), flush=True)
-if setting("says"):
-    print(setting("says"), flush=True)
-if setting("kernel"):
-    open(f"{phone}/dev/kmsg", "a").write(setting("kernel") + "\n")
-pipe = os.open(f"{phone}/run/tabula-android{out}", os.O_WRONLY)
-frames, count = setting("frames"), 0
-try:
-    while frames is None or count < int(frames):
-        os.write(pipe, bytes([count % 256]) * 4096)
-        count += 1
-        time.sleep(0.01)
-except BrokenPipeError:
-    pass
-print("camera: closed", flush=True)
-print("tabula-camera: 0", flush=True)
+answer("ready")
+for line in sys.stdin:
+    word, name, size, out = line.split()
+    assert word == "stream" and out.startswith("/data/"), line
+    print(f"camera: opened {name} {size}", flush=True)
+    if setting("says"):
+        print(setting("says"), flush=True)
+    if setting("kernel"):
+        open(f"{phone}/dev/kmsg", "a").write(setting("kernel") + "\n")
+    pipe = os.open(f"{phone}/run/tabula-android{out}", os.O_WRONLY)
+    frames, count = setting("frames"), 0
+    try:
+        while frames is None or count < int(frames):
+            os.write(pipe, bytes([count % 256]) * 4096)
+            count += 1
+            time.sleep(0.01)
+    except BrokenPipeError:
+        pass
+    os.close(pipe)
+    print("camera: closed", flush=True)
+    answer("off 0")
+print("tabula-camera: " + setting("result", "0"), flush=True)
 sys.exit(int(setting("result", "0")))
 '''
 COMMANDS = {
-    "dmesg": 'cat "$PHONE/dev/kmsg"',
+    # With "slow-dmesg", it takes so many seconds.
+    "dmesg": '[ ! -e "$TEST/slow-dmesg" ] || /bin/sleep "$(cat "$TEST/slow-dmesg")"; cat "$PHONE/dev/kmsg"',
     "timeout": 'shift 3; exec "$@"',
     # The note about the drivers stays for twenty seconds, and a corner that was asked to end has five times
     # two: here, a moment each ("settle" and "round" say how long, if not half a second and four tenths). A
@@ -246,8 +257,8 @@ class Phone(unittest.TestCase):
 
     def step(self, *words):
         """One step to its end, in a group of its own: what it leaves behind ends with the test."""
-        step = subprocess.Popen(["sh", STEPS, *words], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                env=self.environment, start_new_session=True)
+        step = subprocess.Popen(["sh", STEPS, *words], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=self.environment, start_new_session=True)
         self.addCleanup(end_group, step.pid)
         try:
             said, complaints = step.communicate(timeout=30)
@@ -255,8 +266,13 @@ class Phone(unittest.TestCase):
             step.kill()
             step.communicate()
             raise
-        self.assertEqual(complaints, "")
+        if words[0] != "corner":
+            self.assertEqual(complaints, "")
         return subprocess.CompletedProcess(step.args, step.returncode, said, complaints)
+
+    def said(self, result):
+        """What a step said. The output of the step "corner" is our program's, and it says its own aside."""
+        return result.stderr if result.args[2] == "corner" else result.stdout
 
     def calls(self, start="tabula-android "):
         path = self.root / "calls"
@@ -330,12 +346,10 @@ class StepsTests(Phone):
 
     def test_without_android_nothing_goes_on(self):
         self.put("no-mount", "")
-        self.pipe.parent.mkdir(parents=True)
-        os.mkfifo(self.pipe)
         (self.phone / "dev/video0").write_text("")
-        for words in (("check",), ("stream", "name", "640x480", str(self.pipe))):
-            result = self.step(*words)
-            self.assertEqual((result.returncode, result.stdout.splitlines()[-1]),
+        for word in ("check", "corner"):
+            result = self.step(word)
+            self.assertEqual((result.returncode, self.said(result).splitlines()[-1]),
                              (1, "camera: could not attach Android's partitions"))
         (self.phone / "sys/class/block/sda13/uevent").write_text("PARTNAME=other\n")
         self.assertEqual(self.step("check").stdout, "camera: no super partition\n")
@@ -363,26 +377,30 @@ class StepsTests(Phone):
         # udev gives a new device to the group "video" a moment after it has appeared: it is waited for first.
         calls = self.calls("")
         after = calls[calls.index("tabula-android drivers camera") + 1:]
-        self.assertEqual(after[:2], ["sleep 1", "udevadm settle --timeout=10"])
+        self.assertEqual(after[:2], ["sleep 0.2", "udevadm settle --timeout=10"])
         self.assertTrue(after[2].startswith("chown 0:0 "), after[2])
 
     def test_devices_that_were_opened_to_others_again_are_closed_before_a_camera_is_used(self):
         self.assertEqual(self.drivers().returncode, 0)
-        for step in ("drivers", "stream"):
+        for step in ("drivers", "corner", "look"):
             with self.subTest(step):
                 for name in DEVICES:
                     (self.phone / "dev" / name).chmod(0o660)
                 again = "camera: devices found open to other programs again and closed: 5\n"
                 if step == "drivers":
                     self.assertEqual(self.step("drivers").stdout, again + "camera: the drivers were loaded before\n")
-                else:
-                    result, _ = self.stream(loaded=True)
-                    self.assertEqual(result.returncode, 0, result.stdout)
-                    self.assertTrue(result.stdout.startswith(again), result.stdout)
+                elif step == "corner":
+                    result, said, _ = self.corner(loaded=True)
+                    self.assertEqual(result, 0, said)
+                    self.assertTrue(said.startswith(again), said)
                     calls = self.calls("")
                     corner = next(place for place, call in enumerate(calls) if "start.sh" in call)
                     self.assertTrue(all(place < corner for place, call in enumerate(calls)
                                         if call.startswith(("chmod 600 ", "chown 0:0 "))))
+                else:
+                    # Between two cameras of a corner that stays.
+                    result = self.step("look")
+                    self.assertEqual((result.returncode, result.stdout), (0, again))
                 self.assertEqual(self.devices(), dict.fromkeys(DEVICES, 0o600))
 
     def test_devices_that_stay_open_to_others_are_no_cameras(self):
@@ -390,12 +408,11 @@ class StepsTests(Phone):
         (self.phone / "dev/media0").chmod(0o660)
         self.put("dev-stays-open", "")
         expected = (1, f"camera: {self.phone}/dev/media0 is still open to other programs\n")
-        result = self.step("drivers")
-        self.assertEqual((result.returncode, result.stdout), expected)
-        self.pipe.parent.mkdir(parents=True, exist_ok=True)
-        os.mkfifo(self.pipe)
-        result = self.step("stream", "name", "640x480", str(self.pipe))
-        self.assertEqual((result.returncode, result.stdout), expected)
+        self.put("phone/run/tabula-camera/log/mark", "tabula-camera corner-120000 1\n")
+        for word in ("drivers", "corner", "look"):
+            with self.subTest(word):
+                result = self.step(word)
+                self.assertEqual((result.returncode, self.said(result)), expected)
         self.assertFalse(any("start.sh" in call for call in self.calls()), "no corner may start")
 
     def test_fresh_drivers_whose_devices_stay_open_to_others_are_no_cameras(self):
@@ -652,6 +669,27 @@ class StepsTests(Phone):
         self.assertEqual(calls[:calls.index(LOADING[0])].count("sleep 1"), 7 + 1)
         self.assertIn("camera", self.loaded())
 
+    def test_after_five_minutes_one_look_for_other_parts_is_enough(self):
+        for uptime, seconds in (("299.98 1200.00\n", 1), ("300.00 1200.00\n", 0), ("86400.12 1.00\n", 0)):
+            with self.subTest(uptime):
+                self.put("phone/proc/uptime", uptime)
+                result = self.drivers()
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(len(self.calls("sleep 1")), seconds)
+                # As after another start of the phone.
+                (self.root / "calls").unlink()
+                (self.phone / "sys/module/camera").rmdir()
+                self.note.unlink(missing_ok=True)
+
+    def test_a_part_that_starts_later_is_waited_for_too(self):
+        self.put("phone/proc/uptime", "4000.00 1200.00\n")
+        self.assertEqual(self.step("check").returncode, 0)
+        self.put("phone/var/lib/tabula-modem/starting", "")
+        self.put("modem-starts-for", "3")
+        self.assertEqual(self.step("drivers").returncode, 0)
+        calls = self.calls("")
+        self.assertEqual(calls[:calls.index(LOADING[0])].count("sleep 1"), 3)
+
     def test_a_part_that_never_finishes_starting_keeps_the_cameras_off(self):
         self.assertEqual(self.step("check").returncode, 0)
         other = self.put("phone/var/lib/tabula-audio/starting", "")
@@ -717,15 +755,15 @@ class StepsTests(Phone):
         result = self.drivers()
         self.assertEqual(result.returncode, 6)
         self.assertIn("THE STABILIZER CHECK HAS NOT ENDED", result.stdout)
-        # A second between the two looks for other parts that start, one after each driver, and then forty.
-        self.assertEqual(len(self.calls("sleep 1")), 1 + 4 + 40)
+        # A second between the two looks for other parts that start, and then forty.
+        self.assertEqual(len(self.calls("sleep 1")), 1 + 40)
         # A phone that restarts now leaves the cameras out once at its next start.
         self.assertTrue(self.note.exists())
         # Also not at the next try, although the drivers are loaded.
         result = self.step("drivers")
         self.assertEqual(result.returncode, 6)
         self.assertIn("THE STABILIZER CHECK HAS NOT ENDED", result.stdout)
-        self.assertEqual(len(self.calls("sleep 1")), 1 + 4 + 40 + 40)
+        self.assertEqual(len(self.calls("sleep 1")), 1 + 40 + 40)
         self.assertTrue(self.note.exists())
         with (self.phone / "dev/kmsg").open("a") as kernel:
             kernel.write(STABILIZER_ENDED)
@@ -741,7 +779,7 @@ class StepsTests(Phone):
         result = self.drivers()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("camera: the stabilizer check did not start", result.stdout)
-        self.assertEqual(len(self.calls("sleep 1")), 1 + 4 + 19)
+        self.assertEqual(len(self.calls("sleep 1")), 1 + 19)
 
     def test_drivers_without_devices_are_no_cameras(self):
         self.put("no-devices", "")
@@ -754,93 +792,164 @@ class StepsTests(Phone):
         self.assertEqual((result.returncode, result.stdout), (1, "camera: Android's partitions are not attached\n"))
         self.assertEqual(self.calls(), [])
 
-    # --- stream
+    # --- corner
 
-    def stream(self, name="device@1.1/vendor_qti/2", read=40960, during=None, loaded=False):
-        """Runs a stream whose reader takes so many bytes and leaves. Returns what the step said, and the bytes."""
-        if not loaded:
-            self.assertEqual(self.drivers().returncode, 0)
+    def start_corner(self, trace=None):
+        """Starts a corner, with the pipe for its frames, which nobody reads yet. With a place for it, the shell
+        writes there which commands it runs, beside what the step says."""
         self.pipe.parent.mkdir(parents=True, exist_ok=True)
-        os.mkfifo(self.pipe)
-        taken = []
-
-        def reader():
-            with open(self.pipe, "rb") as pipe:
-                data = b""
-                while len(data) < read and (part := pipe.read(read - len(data))):
-                    data += part
-                taken.append(data)
-                if during:
-                    during()
-
-        aside = threading.Thread(target=reader, daemon=True)
-        aside.start()
-        result = self.step("stream", name, "1280x720", str(self.pipe))
-        aside.join(10)
-        self.assertTrue(taken, f"the stream never reached its reader: {result.stdout}")
-        return result, taken[0]
-
-    def test_a_stream_runs_until_its_reader_leaves(self):
-        result, data = self.stream()
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual((len(data), data[0], data[4096], data[-1]), (40960, 0, 1, 9))
-        self.assertEqual(
-            self.calls()[-1],
-            f"tabula-android run --instead {self.ours}/instead {self.root}/files/own /system/bin/sh /own/start.sh "
-            "CAMERA=1 TRIES=1 WAIT=1 CAMERA_WAIT=60 LIMIT=none OUT=/data/local/tmp/feed.nv12 "
-            "stream device@1.1/vendor_qti/2 1280x720")
-        said = result.stdout.splitlines()
-        self.assertEqual(said[:-1], ["instead: /odm/etc/camera/CameraHWConfiguration.config",
-                                     "camera: opened device@1.1/vendor_qti/2 1280x720", "camera: closed",
-                                     "tabula-camera: 0"])
-        self.assertRegex(
-            said[-1], r"^camera: the corner ended with 0; Android's camera service said 2 lines, 0 of a crash; "
-            rf"the kernel 0 of the camera drivers; log: {self.ours}/log/stream-\d{{6}}\.log$")
-
-    def test_the_log_on_disk_gets_no_line_of_androids_services_and_no_serial_number(self):
-        result, _ = self.stream()
-        self.assertNotIn("PRIVATE", result.stdout)
-        self.assertNotIn("servicemanager", result.stdout)
-        self.assertNotIn("a complaint", result.stdout)
-        kept = next((self.ours / "log").glob("stream-*.log")).read_text()
-        self.assertIn("CP1: 12-30 12:00:00.000  E CamX: [ERROR] a complaint of the camera service", kept)
-
-    def test_a_crash_of_androids_camera_service_is_counted(self):
-        self.put("corner.says", "CP1: 12-30 12:00:01.000  F libc: Fatal signal 6 (SIGABRT)\nCP1: CRASH: signal 6")
-        self.put("corner.frames", "0")
-        self.put("corner.result", "1")
-        result, _ = self.stream(read=1)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("the corner ended with 1; Android's camera service said 4 lines, 2 of a crash;", result.stdout)
-
-    def test_a_fault_of_the_kernel_during_a_stream_is_told(self):
-        self.put("corner.kernel", "[  900.1] CAM_ERR: CAM-ISP: something\n[  900.2] BUG: scheduling while atomic")
-        result, _ = self.stream()
-        self.assertEqual(result.returncode, 3)
-        self.assertIn("camera: the kernel reported a fault", result.stdout)
-        self.assertIn("the kernel 2 of the camera drivers", result.stdout)
-        self.assertIn("CAM-ISP: something", next((self.ours / "log").glob("stream-*.kernel")).read_text())
-
-    def start_stream(self, trace=None):
-        """Starts a stream step, with a reader for its pipe that does not wait for it. Returns both. With a
-        place for it, the shell writes there which commands it runs."""
-        self.pipe.parent.mkdir(parents=True)
-        os.mkfifo(self.pipe)
-        step = subprocess.Popen(["sh", *(["-x"] if trace else []), STEPS, "stream", "name", "640x480", str(self.pipe)],
-                                stdout=subprocess.PIPE, stderr=trace, text=True, env=self.environment,
-                                start_new_session=True)
+        if not self.pipe.exists():
+            os.mkfifo(self.pipe)
+        step = subprocess.Popen(["sh", *(["-x"] if trace else []), STEPS, "corner"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=trace or subprocess.PIPE, bufsize=0,
+                                env=self.environment, start_new_session=True)
 
         def end():
             step.kill()
             step.wait()
-            step.stdout.close()
+            for file in (step.stdin, step.stdout, step.stderr):
+                if file:
+                    file.close()
             end_group(step.pid)
 
         self.addCleanup(end)
-        # Opened so that a stream that never comes is a failure here, and not a wait without end.
+        return step
+
+    def ask(self, step, name="name", size="640x480"):
+        """Asks for a camera. Returns a reader for its frames that does not wait for them: a camera that never
+        comes on is a failure here, and not a wait without end."""
         pipe = os.open(self.pipe, os.O_RDONLY | os.O_NONBLOCK)
-        self.addCleanup(os.close, pipe)
-        return step, pipe
+        self.addCleanup(self.leave, pipe)
+        step.stdin.write(f"stream {name} {size} /data/local/tmp/feed.nv12\n".encode())
+        return pipe
+
+    @staticmethod
+    def leave(pipe):
+        """Closes a reader, once."""
+        try:
+            os.close(pipe)
+        except OSError:
+            pass
+
+    def frames(self, step, pipe, count=4096):
+        """So many bytes of the camera that was asked for."""
+        data, deadline = b"", time.monotonic() + 20
+        while len(data) < count:
+            self.assertLess(time.monotonic(), deadline, "the camera did not come on")
+            if select.select([pipe], [], [], 0.2)[0]:
+                # Nothing at all: nobody writes yet, or nobody writes any more.
+                part = os.read(pipe, count - len(data))
+                self.assertTrue(part or not data, "the camera ended")
+                data += part
+                if not part:
+                    self.assertIsNone(step.poll(), "the step ended before the camera came on")
+                    time.sleep(0.01)
+        return data
+
+    def answer(self, step):
+        """Our program's next line in the corner, or nothing once it has none left."""
+        self.assertTrue(select.select([step.stdout], [], [], 20)[0], "our program does not answer")
+        return step.stdout.readline().decode()
+
+    def corner(self, *cameras, read=40960, loaded=False):
+        """Runs a corner with one camera after the other, each of whose readers takes so many bytes and leaves,
+        and then lets it end. Returns what the step ended with and said, and the bytes."""
+        if not loaded:
+            self.assertEqual(self.drivers().returncode, 0)
+        step = self.start_corner()
+        self.assertEqual(self.answer(step), "ready\n")
+        taken = []
+        for name in cameras or ("device@1.1/vendor_qti/2",):
+            pipe = self.ask(step, name, "1280x720")
+            taken.append(self.frames(step, pipe, read))
+            self.leave(pipe)
+            self.assertEqual(self.answer(step), "off 0\n")
+        step.stdin.close()
+        self.assertEqual(self.answer(step), "")
+        return step.wait(20), step.stderr.read().decode(), taken
+
+    def test_a_corner_shows_one_camera_after_the_other_until_its_input_ends(self):
+        result, said, taken = self.corner("device@1.1/vendor_qti/2", "device@1.1/vendor_qti/1")
+        self.assertEqual(result, 0, said)
+        for data in taken:
+            self.assertEqual((len(data), data[0], data[4096], data[-1]), (40960, 0, 1, 9))
+        self.assertEqual(
+            self.calls()[-1],
+            f"tabula-android run --instead {self.ours}/instead {self.root}/files/own /system/bin/sh /own/start.sh "
+            "CAMERA=1 TRIES=1 WAIT=1 CAMERA_WAIT=60 LIMIT=none serve")
+        self.assertEqual(len([call for call in self.calls() if "start.sh" in call]), 1)
+        said = said.splitlines()
+        self.assertEqual(said[:-1], ["instead: /odm/etc/camera/CameraHWConfiguration.config",
+                                     "camera: opened device@1.1/vendor_qti/2 1280x720", "camera: closed",
+                                     "camera: opened device@1.1/vendor_qti/1 1280x720", "camera: closed",
+                                     "tabula-camera: 0"])
+        self.assertRegex(
+            said[-1], r"^camera: the corner ended with 0; Android's camera service said 2 lines, 0 of a crash; "
+            rf"the kernel 0 of the camera drivers; log: {self.ours}/log/corner-\d{{6}}\.log$")
+
+    def test_the_output_is_our_programs_and_ends_with_it(self):
+        # The camera service waits for an answer there, and must not wait for what the step still does.
+        self.assertEqual(self.drivers().returncode, 0)
+        self.put("slow-dmesg", "1.5")
+        self.put("corner.result", "1")
+        step = self.start_corner()
+        self.assertEqual(self.answer(step), "ready\n")
+        step.stdin.close()
+        self.assertEqual(self.answer(step), "")
+        self.assertIsNone(step.poll(), "the step still looks at the kernel's log")
+        self.assertEqual(step.wait(20), 1)
+
+    def test_the_log_on_disk_gets_no_line_of_androids_services_and_no_serial_number(self):
+        _, said, _ = self.corner()
+        self.assertNotIn("PRIVATE", said)
+        self.assertNotIn("servicemanager", said)
+        self.assertNotIn("a complaint", said)
+        kept = next((self.ours / "log").glob("corner-*.log")).read_text()
+        self.assertIn("CP1: 12-30 12:00:00.000  E CamX: [ERROR] a complaint of the camera service", kept)
+
+    def test_a_crash_of_androids_camera_service_is_counted(self):
+        self.put("corner.says", "CP1: 12-30 12:00:01.000  F libc: Fatal signal 6 (SIGABRT)\nCP1: CRASH: signal 6")
+        self.put("corner.result", "1")
+        result, said, _ = self.corner(read=1)
+        self.assertEqual(result, 1)
+        self.assertIn("the corner ended with 1; Android's camera service said 4 lines, 2 of a crash;", said)
+
+    def test_a_fault_of_the_kernel_while_a_corner_runs_is_told(self):
+        self.put("corner.kernel", "[  900.1] CAM_ERR: CAM-ISP: something\n[  900.2] BUG: scheduling while atomic")
+        result, said, _ = self.corner()
+        self.assertEqual(result, 3)
+        self.assertIn("camera: the kernel reported a fault", said)
+        self.assertIn("the kernel 2 of the camera drivers", said)
+        self.assertIn("CAM-ISP: something", next((self.ours / "log").glob("corner-*.kernel")).read_text())
+
+    def test_between_two_cameras_a_look_finds_a_fault_of_the_kernel_since_the_corner_started(self):
+        kernel = self.phone / "dev/kmsg"
+        kernel.write_text("[  100.1] BUG: something before the drivers\n")
+        self.assertEqual(self.drivers().returncode, 0)
+        with kernel.open("a") as log:
+            log.write("[  800.1] BUG: something before the corner\n")
+        step = self.start_corner()
+        self.assertEqual(self.answer(step), "ready\n")
+        for _ in range(2):
+            result = self.step("look")
+            self.assertEqual((result.returncode, result.stdout), (0, ""))
+        with kernel.open("a") as log:
+            log.write("[  900.1] CAM_ERR: CAM-ISP: something\n[  900.2] Unable to handle kernel paging request\n"
+                      "[  900.3] wlan: x\n")
+        result = self.step("look")
+        self.assertEqual((result.returncode, result.stdout), (
+            3, "camera: the kernel reported a fault\n[  900.2] Unable to handle kernel paging request\n"))
+        self.assertIsNone(step.poll(), "a look changes nothing for the corner")
+        step.stdin.close()
+        self.assertEqual(step.wait(20), 3)
+
+    def test_a_look_needs_the_drivers_and_a_corner(self):
+        self.assertEqual(self.step("check").returncode, 0)
+        result = self.step("look")
+        self.assertEqual((result.returncode, result.stdout), (1, "camera: the camera drivers are not loaded\n"))
+        self.assertEqual(self.step("drivers").returncode, 0)
+        result = self.step("look")
+        self.assertEqual((result.returncode, result.stdout), (1, "camera: no corner has run\n"))
 
     def wait_for_call(self, step, words, count=1):
         """Waits until the launcher has been called so many times with these words."""
@@ -851,8 +960,9 @@ class StepsTests(Phone):
             time.sleep(0.01)
 
     def asked_to_end(self, early=False):
-        """Asks a stream to end, as root's helper does: one that runs, or early, one whose corner has only just
-        started. Returns what the step ended with and said."""
+        """Asks a corner to end, as the camera service does: one with a camera that is on, or early, one that
+        has only just started. Its input stays open, so that it ends because it was asked to. Returns what the
+        step ended with and said."""
         self.assertEqual(self.drivers().returncode, 0)
         # A process that only names our camera program in its words must not be asked to end. It is a process of
         # this test, because a step that got this wrong would end whatever has its number.
@@ -861,22 +971,19 @@ class StepsTests(Phone):
         self.addCleanup(bystander.kill)
         self.put(f"phone/proc/{bystander.pid}/comm", "sh\n")
         self.put(f"phone/proc/{bystander.pid}/cmdline", "sh\0-c\0look for /data/nativetest64/vendor/tabula-camera\0")
-        step, pipe = self.start_stream()
+        step = self.start_corner()
+        pipe = self.ask(step)
         if early:
             # The second corner: the first one was for the check of Android's configuration.
             self.wait_for_call(step, "run --instead", 2)
         else:
-            deadline = time.monotonic() + 20
-            while not select.select([pipe], [], [], 0.2)[0]:
-                self.assertIsNone(step.poll(), "the step ended before its stream began")
-                self.assertLess(time.monotonic(), deadline, "the stream did not begin")
-            self.assertTrue(os.read(pipe, 4096))
+            self.frames(step, pipe)
         step.send_signal(signal.SIGTERM)
-        # Asked twice, as root's helper may do: that changes nothing.
+        # Asked twice, as may happen when the phone is switched off: that changes nothing.
         step.send_signal(signal.SIGTERM)
-        said, _ = step.communicate(timeout=20)
+        result = step.wait(20)
         self.assertIsNone(bystander.poll(), "a process that only names our camera program was ended")
-        return step.returncode, said
+        return result, step.stderr.read().decode()
 
     def test_asked_to_end_our_program_closes_the_camera_and_the_corner_ends_by_itself(self):
         self.put("corner.gentle", "")
@@ -900,8 +1007,8 @@ class StepsTests(Phone):
         self.assertIn("camera: the corner ended with 0 (asked to end);", said)
 
     def asked_again(self, line):
-        """Asks a stream to end, and once more while the step deals with that: just before it runs the command
-        in this line of what it then does. Returns what the step ended with and said, and the trace.
+        """Asks a corner to end, and once more while the step deals with that: just before it runs the command
+        in this line of what it then does. Returns what the step ended with, and the trace with what it said.
 
         A second request at the wrong moment once kept the step from ending its corner: about once in ten
         thousand times, so that no test showed it. Here the moment is chosen. The step runs with the shell's
@@ -915,7 +1022,8 @@ class StepsTests(Phone):
         reading, writing = os.pipe2(os.O_DIRECT | os.O_CLOEXEC)
         self.addCleanup(os.close, reading)
         fcntl.fcntl(writing, fcntl.F_SETPIPE_SZ, 4096)
-        step, pipe = self.start_stream(trace=writing)
+        step = self.start_corner(trace=writing)
+        pipe = self.ask(step)
         os.close(writing)
         trace, began, waits, first, lines, second = "", False, False, False, 0, False
         deadline = time.monotonic() + 20
@@ -931,7 +1039,7 @@ class StepsTests(Phone):
                     # The step has ended, and all that it started.
                     break
                 trace += piece
-                # The step waits for its corner once the stream runs, and for nothing else before that.
+                # The step waits for its corner once the camera is on, and for nothing else before that.
                 waits = waits or piece == "wait"
                 if first and piece == "+ ":
                     lines += 1
@@ -943,18 +1051,17 @@ class StepsTests(Phone):
                 step.send_signal(signal.SIGTERM)
                 first = True
         self.assertTrue(second, f"the step did not get as far as line {line}: {trace[-600:]}")
-        said = step.stdout.read()
-        return step.wait(5), said, trace
+        return step.wait(5), trace
 
     def test_asked_before_the_corner_has_started_it_starts_none(self):
         self.assertEqual(self.drivers().returncode, 0)
         self.put("slow-mount", "")
-        step, _ = self.start_stream()
+        step = self.start_corner()
         # The second time that Android is attached: the first one was for the drivers.
         self.wait_for_call(step, "mount", 2)
         step.send_signal(signal.SIGTERM)
-        said, _ = step.communicate(timeout=20)
-        self.assertEqual((step.returncode, said), (1, "camera: asked to end before the corner started\n"))
+        self.assertEqual((step.wait(20), step.stderr.read().decode()),
+                         (1, "camera: asked to end before the corner started\n"))
         self.assertFalse(any("start.sh" in call for call in self.calls()), self.calls())
 
     def test_only_the_last_logs_are_kept(self):
@@ -962,36 +1069,28 @@ class StepsTests(Phone):
         logs = self.ours / "log"
         for number in range(12):
             for ending in ("log", "kernel"):
-                (logs / f"stream-0000{number:02}.{ending}").write_text("")
-            os.utime(logs / f"stream-0000{number:02}.log", (number, number))
+                (logs / f"corner-0000{number:02}.{ending}").write_text("")
+            os.utime(logs / f"corner-0000{number:02}.log", (number, number))
         (logs / "drivers.log").write_text("kept")
-        self.put("corner.frames", "0")
-        os.makedirs(self.pipe.parent)
-        os.mkfifo(self.pipe)
-        with open(os.open(self.pipe, os.O_RDONLY | os.O_NONBLOCK)):
-            self.assertEqual(self.step("stream", "name", "640x480", str(self.pipe)).returncode, 0)
-        names = sorted(path.name for path in logs.glob("stream-*"))
+        # Its input has ended before it starts: a corner in which nobody asks for a camera.
+        self.assertEqual(self.step("corner").returncode, 0)
+        names = sorted(path.name for path in logs.glob("corner-*"))
         self.assertEqual(len(names), 2 * 8)
-        self.assertEqual(names[:2], ["stream-000005.kernel", "stream-000005.log"])
+        self.assertEqual(names[:2], ["corner-000005.kernel", "corner-000005.log"])
         self.assertTrue((logs / "drivers.log").exists())
 
-    def test_a_stream_needs_a_pipe_in_the_corners_reach_the_drivers_and_a_free_corner(self):
+    def test_a_corner_needs_the_drivers_and_that_no_other_one_runs(self):
         self.assertEqual(self.step("check").returncode, 0)
-        elsewhere = self.root / "feed.nv12"
-        os.mkfifo(elsewhere)
-        for pipe, expected in ((elsewhere, f"camera: the pipe must be under {self.android}/data"),
-                               (self.pipe, f"camera: there is no pipe at {self.pipe}")):
-            result = self.step("stream", "name", "640x480", str(pipe))
-            self.assertEqual((result.returncode, result.stdout.strip()), (1, expected))
-        self.pipe.parent.mkdir(parents=True)
-        os.mkfifo(self.pipe)
-        result = self.step("stream", "name", "640x480", str(self.pipe))
-        self.assertEqual((result.returncode, result.stdout.strip()), (1, "camera: the camera drivers are not loaded"))
+        result = self.step("corner")
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, "", "camera: the camera drivers are not loaded\n"))
         self.assertEqual(self.step("drivers").returncode, 0)
         self.process(4242, "tabula-android", "S")
-        result = self.step("stream", "name", "640x480", str(self.pipe))
-        self.assertEqual((result.returncode, result.stdout.strip()), (1, "camera: a corner is running already"))
-        self.assertEqual(self.step("stream", "name", "640x480").returncode, 1)
+        result = self.step("corner")
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, "", "camera: a corner is running already\n"))
+        # With words that belonged to it once.
+        self.assertEqual(self.step("corner", "name", "640x480").returncode, 1)
         self.assertFalse(any(" run " in call and "start.sh" in call for call in self.calls()))
 
     # --- the rest
@@ -1004,10 +1103,10 @@ class StepsTests(Phone):
         self.assertFalse((self.android / "attached").exists())
 
     def test_anything_else_is_refused(self):
-        for words in ((), ("start",), ("load",)):
+        for words in ((), ("start",), ("stream", "name", "640x480", "pipe")):
             result = subprocess.run(["sh", STEPS, *words], capture_output=True, text=True, env=self.environment)
             self.assertEqual(result.returncode, 2)
-            self.assertIn("usage: camera-steps check | drivers | stream", result.stderr)
+            self.assertIn("usage: camera-steps check | drivers | corner | look | release", result.stderr)
         self.assertEqual(self.calls(), [])
 
 
@@ -1022,9 +1121,9 @@ esac
 
 def asked_again_before(line):
     def test(self):
-        result, said, trace = self.asked_again(line)
+        result, trace = self.asked_again(line)
         self.assertEqual(result, 143, trace[-600:])
-        self.assertIn("camera: the corner ended with 143 (asked to end);", said)
+        self.assertRegex(trace, r"(?m)^camera: the corner ended with 143 \(asked to end\);")
         # One helper asked our program five times and then ended the corner. A second one would have asked too.
         self.assertEqual(self.calls("sleep").count("sleep 2"), 5, trace[-600:])
     return test
@@ -1036,8 +1135,20 @@ for line in range(1, 8):
             asked_again_before(line))
 
 
+# The service, with a corner that stays for so many seconds after its last camera.
+SERVICE_FOR_A_TEST = """import importlib.util, sys
+spec = importlib.util.spec_from_file_location("camera_service", sys.argv[1])
+service = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(service)
+service.STAYS = float(sys.argv[2])
+sys.exit(service.main())
+"""
+
+
 class WithTheServiceTests(Phone):
-    """Root's helper (camera-service.py) in front of these steps: what a request of Vision sets going."""
+    """The camera service (camera-service.py) in front of these steps: what a request of Vision sets going."""
+
+    STAYS = 1.5
 
     def setUp(self):
         super().setUp()
@@ -1048,11 +1159,12 @@ class WithTheServiceTests(Phone):
         self.files_installed.joinpath("bin/camera-steps").write_bytes(STEPS.read_bytes())
         self.files_installed.joinpath("bin/camera-steps").chmod(0o755)
         self.service = subprocess.Popen(
-            [sys.executable, SERVICE], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            [sys.executable, "-c", SERVICE_FOR_A_TEST, str(SERVICE), str(self.STAYS)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             env={**self.environment, "TABULA_CAMERA_RUN": str(self.ours),
                  "TABULA_CAMERA_DATA": str(self.android / "data"),
                  "PATH": f"{self.root / 'commands'}:{os.environ['PATH']}"}, start_new_session=True)
-        # The steps that the service runs are in its group, but for a stream, which has one of its own.
+        # The steps that the service runs are in its group, but for the corner, which has one of its own.
         self.addCleanup(end_group, self.service.pid)
         self.addCleanup(self.stop)
         deadline = time.monotonic() + 10
@@ -1095,7 +1207,7 @@ class WithTheServiceTests(Phone):
             self.assertLess(time.monotonic(), deadline, f"Android stays attached: {self.calls()}")
             time.sleep(0.05)
 
-    def test_a_request_brings_a_camera_up_step_by_step_and_takes_it_down_again(self):
+    def test_a_request_brings_a_camera_up_step_by_step_and_the_corner_stays_for_the_other_one(self):
         connection, answers, pipe = self.open()
         self.assertEqual(answers, [{"event": "wait", "message": "The cameras are being started."},
                                    {"event": "stream", "width": 1280, "height": 720, "rate": 30, "turn": 90}])
@@ -1103,7 +1215,15 @@ class WithTheServiceTests(Phone):
             data = frames.read(40960)
         self.assertEqual((len(data), data[0], data[4096], data[-1]), (40960, 0, 1, 9))
         connection.close()
+        # The other camera, in the same corner.
+        connection, answers, pipe = self.open(1)
+        self.assertEqual(answers[-1], {"event": "stream", "width": 1280, "height": 720, "rate": 30, "turn": 270})
+        with os.fdopen(pipe, "rb") as frames:
+            self.assertEqual(frames.read(4096)[0], 0)
+        connection.close()
+        closed = time.monotonic()
         self.released()
+        self.assertGreaterEqual(time.monotonic() - closed, self.STAYS - 0.5)
         own, instead = self.files_installed / "own", self.ours / "instead"
         calls = self.calls()
         self.assertTrue(calls[2].startswith(f"tabula-android run --instead {instead} {own} /system/bin/sh -c "),
@@ -1114,11 +1234,11 @@ class WithTheServiceTests(Phone):
             *LOADING,
             f"tabula-android mount {self.phone}/dev/sda13",
             f"tabula-android run --instead {instead} {own} /system/bin/sh /own/start.sh CAMERA=1 TRIES=1 WAIT=1 "
-            "CAMERA_WAIT=60 LIMIT=none OUT=/data/local/tmp/feed.nv12 stream device@1.1/vendor_qti/2 1280x720",
+            "CAMERA_WAIT=60 LIMIT=none serve",
             "tabula-android release"])
         self.assertFalse(self.pipe.exists(), "the pipe stays only while a camera is on")
 
-        # The next request finds the drivers loaded and Android checked: only the stream is run.
+        # The next request finds the drivers loaded and Android checked: only a new corner is run.
         connection, answers, pipe = self.open(1)
         os.close(pipe)
         self.assertEqual(answers[-1], {"event": "stream", "width": 1280, "height": 720, "rate": 30, "turn": 270})
@@ -1128,13 +1248,14 @@ class WithTheServiceTests(Phone):
         self.assertEqual(self.calls()[len(calls):], [
             f"tabula-android mount {self.phone}/dev/sda13",
             f"tabula-android run --instead {instead} {own} /system/bin/sh /own/start.sh CAMERA=1 TRIES=1 WAIT=1 "
-            "CAMERA_WAIT=60 LIMIT=none OUT=/data/local/tmp/feed.nv12 stream device@1.1/vendor_qti/1 1280x720",
+            "CAMERA_WAIT=60 LIMIT=none serve",
             "tabula-android release"])
         said = self.stop()
-        self.assertIn("camera: Back camera: on", said)
-        self.assertIn("camera: Back camera: off (0)", said)
-        self.assertIn("camera: Front camera: off (0)", said)
         self.assertIn("camera: the drivers are loaded: 5 new devices", said)
+        self.assertEqual(re.findall(r"camera: (Back|Front) camera: (on|off \(\d+\))", said),
+                         [("Back", "on"), ("Back", "off (0)"), ("Front", "on"), ("Front", "off (0)"),
+                          ("Front", "on"), ("Front", "off (0)")])
+        self.assertEqual(said.count("camera: the corner: ended (0), because no camera was asked for\n"), 2)
 
     def test_a_call_that_begins_makes_our_program_close_the_camera(self):
         self.put("corner.gentle", "")
@@ -1154,7 +1275,7 @@ class WithTheServiceTests(Phone):
         self.assertIn("camera: Back camera: a call began\n", said)
         self.assertIn("\ncamera: closed\n", said)
         self.assertIn("\ncamera: the corner ended with 0 (asked to end);", said)
-        self.assertIn("camera: Back camera: off (0)\n", said)
+        self.assertIn("camera: the corner: ended (0), because a call began\n", said)
 
     def test_another_android_than_the_tried_one_is_told_to_the_user(self):
         self.put("android/vendor/bin/hw/camera-service", "another service")

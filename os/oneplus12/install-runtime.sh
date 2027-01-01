@@ -18,7 +18,7 @@ network-manager modemmanager bluez blueman pulseaudio pulseaudio-utils sound-the
 python3-gi python3-qrcode libglib2.0-bin gir1.2-gtk-3.0
 onboard onboard-data at-spi2-core gir1.2-atspi-2.0 gnome-keyring gir1.2-gcr-3 gir1.2-secret-1
 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gir1.2-gst-plugins-bad-1.0
-gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+gstreamer1.0-x gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
 gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-libcamera gstreamer1.0-nice
 evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2
 gnome-online-accounts gnome-control-center gnome-calendar gnome-clocks gnome-weather

@@ -14,6 +14,7 @@ mod stills;
 mod trash;
 
 use crate::list::{choose_tab, count, pointer, scrub, show_note, Place, Pointer, Scrub};
+use crate::onboard::Bounds;
 use crate::service::Service;
 use decoder::Decoded;
 use grid::{lines, Tile, VisionGrid};
@@ -89,6 +90,9 @@ struct Lens {
     /// A photo is being saved.
     shooting: bool,
     last: Option<PathBuf>,
+    /// The place of the finder, as the service knows it.
+    finder: Option<Bounds>,
+    /// What the camera sees, where the service cannot show it by itself.
     texture: Option<(Texture, usize, usize)>,
 }
 
@@ -245,6 +249,10 @@ impl Vision {
     /// Opens the library. Files come and go, so it is read every time.
     pub fn open(&mut self, cx: &mut Cx, ui: &WidgetRef, data: &Path) {
         self.begin(cx, ui, data);
+        // The user may want the camera next.
+        if let Err(error) = self.service.ask(json!({"do": "prepare_camera"})) {
+            log!("mobile-os-shell: {error}");
+        }
         self.page = Page::Library;
         self.earlier.clear();
         self.album = None;
@@ -858,8 +866,25 @@ impl Vision {
         }
     }
 
+    /// Tells the service where the page has the finder. The service shows there what the camera sees.
+    fn place_finder(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        let place = crate::pixels(ui, cx, ids!(vision_finder));
+        let (left, top, width, height) = place;
+        if width == 0 || height == 0 || self.lens.finder == Some(place) {
+            return;
+        }
+        match self.service.ask(json!({"do": "finder", "box": [left, top, width, height]})) {
+            Ok(()) => self.lens.finder = Some(place),
+            Err(error) => log!("mobile-os-shell: {error}"),
+        }
+    }
+
     fn show_camera_picture(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let Some((event, bytes)) = self.service.take_data() else { return };
+        // The service prepares the next picture only now, so it never works for pictures that nobody sees.
+        if let Err(error) = self.service.ask(json!({"do": "picture"})) {
+            log!("mobile-os-shell: {error}");
+        }
         let size = |name: &str| event[name].as_u64().unwrap_or(0) as usize;
         let (width, height) = (size("width"), size("height"));
         if self.page != Page::Camera || !self.lens.open || width == 0 || bytes.len() != width * height * 4 {
@@ -1107,6 +1132,8 @@ impl Vision {
                     self.tap_tile(cx, ui, place);
                 }
             }
+        } else if matches!(event, Event::Draw(_)) {
+            self.place_finder(cx, ui);
         }
     }
 

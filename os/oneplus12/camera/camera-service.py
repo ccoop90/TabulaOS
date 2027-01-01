@@ -3,9 +3,14 @@
 
 Only Android's driver and Android's camera service know this phone's cameras. This service brings them up
 when Vision asks for a camera (scripts/vision-service.py, which runs as the phone's user): the first time after
-a start of the phone it loads the camera drivers, and each time it runs Android's camera service in a sealed
-corner beside our own camera program, whose frames go to Vision through a pipe. The steps themselves are in
+a start of the phone it loads the camera drivers, and then it runs Android's camera service in a sealed corner
+beside our own camera program, whose frames go to Vision through a pipe. The steps themselves are in
 camera-steps.sh. Until somebody asks, nothing is loaded and nothing runs but this.
+
+Android's camera service needs some seconds to start. So the corner stays for five minutes when a camera is
+closed: the other camera, or the same one again, then shows its picture in less than half a second. Vision can
+also have it started ahead, for a camera that the user may want next. No camera is on meanwhile, a corner that
+waits uses no processor time worth mentioning, and a call ends it.
 
 A client connects to the socket in /run/tabula-camera and sends one request, a JSON object in one packet:
 
@@ -14,6 +19,9 @@ A client connects to the socket in /run/tabula-camera and sends one request, a J
                                   {"event": "stream", "width": ..., "height": ..., "rate": ..., "turn": ...},
                                   which comes with the reading end of the pipe, or
                                   {"event": "failed", "message": ...}.
+    {"do": "prepare"}             Has no answer. The corner starts, if the drivers are loaded already: loading
+                                  them is the one step that could restart the phone, and only somebody who asks
+                                  for a camera gets there.
 
 The frames are NV12, tightly packed, and "turn" says how far the picture must be turned right to stand
 upright. The camera stays on until the client closes the connection. If it stops by itself,
@@ -65,10 +73,11 @@ NOT_STARTED = "The camera did not start."
 # camera is switched on during a call, and one that is on is switched off when a call begins.
 IN_A_CALL = "The camera cannot be used during a call."
 A_CALL_BEGAN = "A call began, and the camera cannot be used during a call."
-# Seconds: for the corner to open the pipe, for a camera that was just closed to switch off, for the corner
-# to end once the reader of its frames has left (it needs about five), and from one look for a call to the
-# next while a camera is on.
-STARTS_WITHIN, FREE_WITHIN, ENDS_WITHIN, CALL_LOOK = 40, 45, 20, 2
+# Seconds: for a corner that is still starting to open the pipe, and for one that waits for a request; for a
+# camera that was just closed to switch off; for the corner to close a camera whose reader has left, and to end
+# once it is asked to (it needs about three); from one look for a call to the next while the corner runs; and
+# how long the corner stays without a camera.
+STARTS_WITHIN, AGAIN_WITHIN, FREE_WITHIN, ENDS_WITHIN, CALL_LOOK, STAYS = 40, 10, 45, 20, 2, 300
 F_SETPIPE_SZ = 1031
 
 
@@ -179,6 +188,85 @@ def reading_end(folder, give_up, seconds):
     return found.get("pipe")
 
 
+class Ended(Exception):
+    """The corner has ended."""
+
+
+class Corner:
+    """The corner while it runs: Android's camera service, and beside it our camera program, which takes one
+    request for a camera after the other and says when it has closed each (camera-steps corner)."""
+
+    def __init__(self):
+        # In a session of its own, so that all of it can be ended if it does not end by itself.
+        self.steps = subprocess.Popen([str(STEPS), "corner"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      bufsize=0, start_new_session=True)
+        self.heard = b""
+        # Our program has said that Android's camera service is there.
+        self.ready = False
+        # When its last camera was closed, or when it was started.
+        self.unused_since = time.monotonic()
+
+    def ask(self, *words):
+        """One request for our program. Whether it got there shows in the pipe that it then opens, or not."""
+        with contextlib.suppress(OSError, ValueError):
+            self.steps.stdin.write((" ".join(words) + "\n").encode())
+
+    def ended(self):
+        return self.steps.poll() is not None
+
+    def closed(self, seconds=0):
+        """What our program ended a camera with, once it says that it has closed one. None if it says nothing
+        of the kind within so many seconds."""
+        deadline = time.monotonic() + seconds
+        while True:
+            while b"\n" not in self.heard:
+                try:
+                    if not select.select([self.steps.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                        return None
+                    more = os.read(self.steps.stdout.fileno(), 4096)
+                except (OSError, ValueError):
+                    more = b""
+                if not more:
+                    # Nothing in the corner is left to say anything.
+                    raise Ended
+                self.heard += more
+            line, _, self.heard = self.heard.partition(b"\n")
+            words = line.split()
+            self.ready |= words == [b"ready"]
+            if len(words) == 2 and words[0] == b"off" and words[1].isdigit():
+                return int(words[1])
+
+    def waits(self):
+        """Whether it waits for a request, and is not still starting."""
+        with contextlib.suppress(Ended):
+            self.closed()
+        return self.ready and not self.ended()
+
+    def end(self, at_once=False):
+        """Lets the corner end, which it does by itself when its input has ended, and makes it if it does not.
+        At once: our program is asked to close its camera now. Returns what the step ended with."""
+        with contextlib.suppress(OSError, ValueError):
+            self.steps.stdin.close()
+        try:
+            if at_once:
+                # camera-steps then asks our program to close the camera.
+                self.steps.terminate()
+            for way in ("asked to end", "ended by force"):
+                try:
+                    return self.steps.wait(ENDS_WITHIN)
+                except subprocess.TimeoutExpired:
+                    log(f"the corner has not ended after {ENDS_WITHIN} seconds: {way}")
+                    if way == "asked to end":
+                        # camera-steps ends the corner then, and still says what happened.
+                        self.steps.terminate()
+                    else:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(self.steps.pid, signal.SIGKILL)
+            return self.steps.wait()
+        finally:
+            self.steps.stdout.close()
+
+
 class Cameras:
     def __init__(self):
         self.one_at_a_time = threading.Lock()
@@ -186,7 +274,10 @@ class Cameras:
         self.ready = False
         # Why no camera can be used until the phone restarts.
         self.broken = None
+        # The corner, while one runs. Only who holds the lock starts or ends it.
         self.corner = None
+        # Set when the service ends.
+        self.leaving = threading.Event()
         try:
             self.users = {0, os.getuid(), pwd.getpwnam(USER).pw_uid}
         except KeyError:
@@ -211,11 +302,26 @@ class Cameras:
                         tell(connection, {"event": "failed", "message": "There is no such camera."})
                     else:
                         self.open(connection, CAMERAS[place])
+                elif action == "prepare":
+                    self.prepare()
             except (OSError, ValueError, KeyError, TypeError) as error:
                 log(f"a request was not understood: {error!r}")
 
+    def prepare(self):
+        """Starts the corner for a camera that may be asked for soon, or lets the one that runs stay longer."""
+        # Who holds the lock has a corner.
+        if not self.one_at_a_time.acquire(timeout=0):
+            return
+        try:
+            if self.corner:
+                self.corner.unused_since = time.monotonic()
+            elif self.ready and not self.broken and not in_call():
+                self.start_corner()
+        finally:
+            self.one_at_a_time.release()
+
     def open(self, connection, camera):
-        # A camera that was just closed needs a few seconds to switch off.
+        # A camera that was just closed needs a moment to switch off.
         if not self.one_at_a_time.acquire(timeout=0):
             tell(connection, {"event": "wait", "message": "The camera is being switched off first."})
             if not self.one_at_a_time.acquire(timeout=FREE_WITHIN):
@@ -241,7 +347,7 @@ class Cameras:
             for name in ("check", "drivers"):
                 result = step(name)
                 if result:
-                    # Android stays attached only while a camera is on.
+                    # Android stays attached only while the corner runs.
                     step("release")
                     if result == 3:
                         self.broken = PROBLEMS[3]
@@ -251,19 +357,21 @@ class Cameras:
                 step("release")
                 return None
         try:
-            folder = pipe_folder()
-        except OSError as error:
-            log(f"the folder for the pipe: {error}")
-            step("release")
-            return NOT_STARTED
-        try:
-            return self.stream(connection, camera, folder)
+            try:
+                folder = pipe_folder()
+            except OSError as error:
+                log(f"the folder for the pipe: {error}")
+                return NOT_STARTED
+            try:
+                return self.stream(connection, camera, folder)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(PIPE, dir_fd=folder)
+                os.close(folder)
         finally:
-            with contextlib.suppress(OSError):
-                os.unlink(PIPE, dir_fd=folder)
-            os.close(folder)
-            # Android stays attached only while a camera is on.
-            step("release")
+            # Android stays attached only while the corner runs.
+            if self.corner is None:
+                step("release")
 
     def stream(self, connection, camera, folder):
         """One camera, on until the client leaves, with its frames in a new pipe in this folder."""
@@ -274,69 +382,146 @@ class Cameras:
         except OSError as error:
             log(f"the pipe for the frames: {error}")
             return NOT_STARTED
-        problem = None
-        # In a session of its own, so that all of it can be ended if it does not end by itself.
-        self.corner = corner = subprocess.Popen(
-            [str(STEPS), "stream", camera["id"], f"{WIDTH}x{HEIGHT}", str(DATA.joinpath(*PIPE_FOLDERS, PIPE))],
-            stdin=subprocess.DEVNULL, start_new_session=True)
+        while True:
+            corner = self.corner
+            stayed = corner is not None
+            if stayed:
+                # Between two cameras: the devices once more, and whether the kernel has reported a fault. A
+                # corner that is still starting has only just looked itself.
+                result = step("look") if corner.waits() else 0
+                if result or corner.ended():
+                    if self.end_corner("it had ended" if not result else "it cannot be used again") == 3 or result == 3:
+                        self.broken = PROBLEMS[3]
+                        return self.broken
+                    continue
+            else:
+                corner = self.start_corner()
+                if corner is None:
+                    return NOT_STARTED
+            corner.ask("stream", camera["id"], f"{WIDTH}x{HEIGHT}", "/".join(("/data", *PIPE_FOLDERS, PIPE)))
+            reading = reading_end(folder, lambda: corner.ended() or gone(connection),
+                                  AGAIN_WITHIN if corner.ready else STARTS_WITHIN)
+            if reading is not None:
+                break
+            if gone(connection):
+                # Nobody will read the frames. Our program finds no pipe, says so, and waits for the next request.
+                with contextlib.suppress(OSError):
+                    os.unlink(PIPE, dir_fd=folder)
+                self.let_close(corner, camera, "nobody waited for it")
+                return None
+            # Asked to end at once: it waits for a reader of its frames, and none will come now.
+            result = self.end_corner("it did not open the pipe", at_once=True)
+            if result == 3:
+                return self.broken
+            if not stayed:
+                return PROBLEMS.get(result, NOT_STARTED)
+            # A corner that stayed and has stopped answering: once more with a new one.
+        with contextlib.suppress(OSError):
+            fcntl.fcntl(reading, F_SETPIPE_SZ, 1 << 20)   # fewer and larger reads
+        tell(connection, {"event": "stream", "width": WIDTH, "height": HEIGHT, "rate": RATE,
+                          "turn": camera["turn"]}, [reading])
+        os.close(reading)
+        log(f"{camera['name']}: on")
+        look = time.monotonic() + CALL_LOOK
         try:
-            reading = reading_end(folder, lambda: corner.poll() is not None or gone(connection), STARTS_WITHIN)
-            if reading is None:
-                if not gone(connection):
-                    problem = PROBLEMS.get(corner.poll(), NOT_STARTED)
-                # The corner waits for a reader of its frames, and none will come now.
-                corner.terminate()
-                return problem
-            with contextlib.suppress(OSError):
-                fcntl.fcntl(reading, F_SETPIPE_SZ, 1 << 20)   # fewer and larger reads
-            tell(connection, {"event": "stream", "width": WIDTH, "height": HEIGHT, "rate": RATE,
-                              "turn": camera["turn"]}, [reading])
-            os.close(reading)
-            log(f"{camera['name']}: on")
-            look = time.monotonic() + CALL_LOOK
-            while corner.poll() is None and not gone(connection, 0.25):
+            while not gone(connection, 0.25):
+                result = corner.closed()
+                if result is not None:
+                    # It stopped by itself. The client sees that its pipe has ended and may ask why.
+                    log(f"{camera['name']}: off ({result}), by itself")
+                    # After a problem, a look whether the kernel reported a fault: that keeps the cameras off.
+                    if result and step("look") == 3:
+                        self.broken = PROBLEMS[3]
+                    tell(connection, {"event": "ended", "message": self.broken or ""})
+                    if result:
+                        # The next camera gets a corner that has not seen the problem.
+                        self.end_corner("a camera stopped by itself")
+                    corner.unused_since = time.monotonic()
+                    return None
                 if time.monotonic() < look:
                     continue
                 if in_call():
                     log(f"{camera['name']}: a call began")
-                    # camera-steps then asks our program to close the camera.
-                    corner.terminate()
                     tell(connection, {"event": "ended", "message": A_CALL_BEGAN})
+                    self.end_corner("a call began", at_once=True)
                     return None
                 look = time.monotonic() + CALL_LOOK
+        except Ended:
+            # The client sees that its pipe has ended and may ask why.
+            result = self.end_corner("it ended by itself while a camera was on")
             if not gone(connection):
-                # It stopped by itself. The client sees that its pipe has ended and may ask why.
-                tell(connection, {"event": "ended", "message": PROBLEMS.get(corner.returncode, "")})
+                tell(connection, {"event": "ended", "message": PROBLEMS.get(result, "")})
             return None
-        finally:
-            result = self.end(corner)
-            self.corner = None
-            log(f"{camera['name']}: off ({result})")
-            if result == 3:
-                self.broken = PROBLEMS[3]
+        self.let_close(corner, camera, "its reader has left")
+        return None
 
-    @staticmethod
-    def end(corner):
-        """Lets the corner end, which it does by itself when the reader of its frames has left, and makes it if not."""
-        for way in ("asked to end", "ended by force"):
+    def start_corner(self):
+        """A new corner, or None. Who calls this holds the lock."""
+        try:
+            corner = self.corner = Corner()
+        except OSError as error:
+            log(f"{STEPS}: {error}")
+            return None
+        log("the corner: started")
+        threading.Thread(target=self.watch, args=(corner,), daemon=True).start()
+        return corner
+
+    def let_close(self, corner, camera, why):
+        """Waits until our program has closed the camera whose reader has left, which it does by itself. The
+        corner stays for the next camera, unless it does not get there."""
+        try:
+            result = corner.closed(ENDS_WITHIN)
+        except Ended:
+            self.end_corner("it ended by itself")
+            return
+        log(f"{camera['name']}: off ({result}), {why}")
+        if result is None:
+            self.end_corner(f"it has not closed the camera after {ENDS_WITHIN} seconds", at_once=True)
+        corner.unused_since = time.monotonic()
+
+    def end_corner(self, why, at_once=False):
+        """Ends the corner. Returns what its step ended with, and after a fault of the kernel the cameras
+        stay off. Who calls this holds the lock, and detaches Android when no new corner follows."""
+        corner, self.corner = self.corner, None
+        if corner is None:
+            return None
+        result = corner.end(at_once)
+        log(f"the corner: ended ({result}), because {why}")
+        if result == 3:
+            self.broken = PROBLEMS[3]
+        return result
+
+    def watch(self, corner):
+        """Beside a corner as long as it is the one: ends it when no camera has been asked for in a while,
+        when a call begins, and when it has ended by itself."""
+        while self.corner is corner and not self.leaving.wait(min(CALL_LOOK, STAYS)):
+            # While a camera is on, or is just being opened or closed, the one who does that looks.
+            if not self.one_at_a_time.acquire(timeout=0):
+                continue
             try:
-                return corner.wait(ENDS_WITHIN)
-            except subprocess.TimeoutExpired:
-                log(f"the corner has not ended after {ENDS_WITHIN} seconds: {way}")
-                if way == "asked to end":
-                    # camera-steps ends the corner then, and still says what happened.
-                    corner.terminate()
+                if self.corner is not corner or self.leaving.is_set():
+                    return
+                if corner.ended():
+                    why = "it ended by itself"
+                elif time.monotonic() - corner.unused_since >= STAYS:
+                    why = "no camera was asked for"
+                elif in_call():
+                    why = "a call began"
                 else:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(corner.pid, signal.SIGKILL)
-        return corner.wait()
+                    continue
+                self.end_corner(why, at_once=why == "a call began")
+                # Android stays attached only while the corner runs.
+                step("release")
+            finally:
+                self.one_at_a_time.release()
 
     def stop(self):
+        self.leaving.set()
         corner = self.corner
         if corner:
-            corner.terminate()
+            corner.steps.terminate()
             with contextlib.suppress(subprocess.TimeoutExpired):
-                corner.wait(15)
+                corner.steps.wait(15)
 
 
 def listen():

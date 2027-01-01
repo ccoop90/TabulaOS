@@ -10,12 +10,13 @@
  *   tabula-speaker --tone HZ [--seconds N] [--level DB] [--volume N] [--sense FILE]
  *                                   FILE gets the amplifiers' own voltage and
  *                                   current readings (48 kHz, 2 x 32 bits)
- *   tabula-speaker --fifo PATH [--calls SOCKET]
- *                                   48 kHz, stereo, 16-bit samples. SOCKET is for
- *                                   phone calls: see call.c
+ *   tabula-speaker --fifo PATH [--calls SOCKET] [--microphone SOCKET]
+ *                                   48 kHz, stereo, 16-bit samples. The first SOCKET is
+ *                                   for phone calls (call.c), the second gives the
+ *                                   microphones to a recording (record.c)
  *   tabula-speaker --list           show what the sound card offers
  *
- * Build: cc -o tabula-speaker speaker.c call.c -lagm -ltinyalsa -lm
+ * Build: cc -o tabula-speaker speaker.c call.c record.c -lagm -ltinyalsa -lm -lpthread
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -23,24 +24,21 @@
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "sound.h"
 
-#define FRAME_BYTES (CHANNELS * 2)
-#define BUFFER_COUNT 4
 #define IDLE_MS 3000
 
 /* More keys and values from the phone's own calibration database. */
-#define KEY_STREAM_RX 0xa1000000
-#define KEY_VOLUME 0xa4000000
-#define KEY_INSTANCE 0xab000000
-#define KEY_STREAM_TX 0xb1000000
 #define STREAM_DEEP_BUFFER 0xa1000001
 #define DEVICE_PP_MUSIC 0xac000002
 #define DEVICE_SPEAKER_SENSE 0xa3000009
@@ -80,7 +78,7 @@ struct tag_list {
 static volatile sig_atomic_t stopping;
 static FILE *sense_file;
 static pthread_t sense_reader;
-static volatile bool sense_reading;
+static atomic_bool sense_reading;
 static int resistance[CHANNELS] = {RESISTANCE_DEFAULT, RESISTANCE_DEFAULT};
 
 static struct chain player = {
@@ -112,6 +110,31 @@ int check(int result, const char *name, const char *step) {
     if (result)
         fprintf(stderr, "tabula-speaker: %s: %s failed (%d)\n", name, step, result);
     return result;
+}
+
+int listen_at(const char *path, uid_t user, gid_t group) {
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    mode_t mask;
+    int listener, failed;
+
+    if (strlen(path) >= sizeof(address.sun_path)) {
+        check(-ENAMETOOLONG, path, "listening");
+        return -1;
+    }
+    strcpy(address.sun_path, path);
+    unlink(path);
+    listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    mask = umask(0177);
+    failed = listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) ||
+             chown(path, user, group) || listen(listener, 4);
+    umask(mask);
+    if (failed) {
+        check(errno, path, "listening");
+        if (listener >= 0)
+            close(listener);
+        return -1;
+    }
+    return listener;
 }
 
 /* Layout: number of graph keys, keys, number of calibration keys, keys,
@@ -326,9 +349,9 @@ int protect_speakers(struct chain *chain) {
                       PARAM_PROTECTION_COMMAND, command, sizeof(command), "protection");
 }
 
-int set_converter(struct chain *chain, uint32_t tag) {
+int set_converter(struct chain *chain, uint32_t tag, int bits) {
     struct { int32_t rate; int16_t bits, channels; uint16_t map[CHANNELS]; } format =
-        {RATE, 24, CHANNELS, {1, 2}};
+        {RATE, (int16_t)bits, CHANNELS, {1, 2}};
 
     return send_param(chain, tagged(chain, tag, 0), PARAM_CONVERTER_FORMAT, &format,
                       sizeof(format), "converter format");
@@ -394,7 +417,7 @@ int start_player(uint32_t device) {
     if (open_chain(&player, &media, &buffers))
         return -EIO;
     /* Without its resistance values the protection must not run. A call has set them. */
-    if (set_converter(&player, TAG_CONVERTER) || (!in_call() && protect_speakers(&player)) ||
+    if (set_converter(&player, TAG_CONVERTER, 24) || (!in_call() && protect_speakers(&player)) ||
         send_param(&player, tagged(&player, TAG_STREAM_VOLUME, 0), PARAM_MASTER_GAIN, &master,
                    sizeof(master), "volume") ||
         start_chain(&player)) {
@@ -449,7 +472,7 @@ static int play_tone(double hertz, double seconds, double level) {
 /* The writer (PulseAudio) runs at the speed this side reads. The speaker chain
  * is only up while there is sound, so the amplifiers can sleep. During a call nothing is
  * read, so apps pause. The ringing tone sets the pace here while it plays. */
-static int serve(const char *path, const char *calls) {
+static int serve(const char *path, const char *calls, const char *microphone) {
     static uint8_t data[BUFFER_FRAMES * FRAME_BYTES];
     size_t have = 0;
     struct stat owner;
@@ -460,16 +483,20 @@ static int serve(const char *path, const char *calls) {
     fcntl(fifo, F_SETPIPE_SZ, BUFFER_COUNT * (int)sizeof(data));
     if (calls)
         open_calls(calls, owner.st_uid, owner.st_gid);
+    if (microphone)
+        open_recordings(microphone, owner.st_uid, owner.st_gid);
     while (!stopping) {
         const bool calling = in_call();
-        struct pollfd wait[1 + CALL_WAITS] = {{calling ? -1 : fifo, POLLIN, 0}};
+        struct pollfd wait[1 + CALL_WAITS + RECORDING_WAITS] = {{calling ? -1 : fifo, POLLIN, 0}};
         int ready;
         ssize_t got;
 
         if (ringing())
             ring();
         watch_calls(wait + 1);
-        ready = poll(wait, 1 + CALL_WAITS, ringing() ? 0 : player.handle ? IDLE_MS : -1);
+        watch_recordings(wait + 1 + CALL_WAITS);
+        ready = poll(wait, 1 + CALL_WAITS + RECORDING_WAITS,
+                     ringing() ? 0 : player.handle ? IDLE_MS : -1);
         if (ready < 0 && errno != EINTR)
             break;
         if (ready == 0 && !calling) {
@@ -479,6 +506,7 @@ static int serve(const char *path, const char *calls) {
         if (ready <= 0)
             continue;
         serve_calls(wait + 1);
+        serve_recordings(wait + 1 + CALL_WAITS);
         if (calling && !in_call()) {
             /* What waits here is from before the call, such as the end of the ringing. */
             for (int i = 0; i < BUFFER_COUNT && read(fifo, data, sizeof(data)) > 0; i++)
@@ -503,6 +531,7 @@ static int serve(const char *path, const char *calls) {
         if (play(data, sizeof(data)))
             stop_player();
     }
+    close_recordings();
     close_calls();
     stop_player();
     close(fifo);
@@ -512,13 +541,14 @@ static int serve(const char *path, const char *calls) {
 static int usage(void) {
     fprintf(stderr, "usage: tabula-speaker --tone HZ [--seconds N] [--level DB] "
                     "[--volume 0-15] [--sense FILE]\n"
-                    "       tabula-speaker --fifo PATH [--calls SOCKET] [--volume 0-15]\n"
+                    "       tabula-speaker --fifo PATH [--calls SOCKET] [--microphone SOCKET] "
+                    "[--volume 0-15]\n"
                     "       tabula-speaker --list\n");
     return 2;
 }
 
 int main(int argc, char **argv) {
-    const char *fifo = NULL, *calls = NULL, *sense_path = NULL;
+    const char *fifo = NULL, *calls = NULL, *microphone = NULL, *sense_path = NULL;
     double hertz = 0, seconds = 2, level = -50;
     long volume = VOLUME_MAX;
     bool list = false;
@@ -546,6 +576,8 @@ int main(int argc, char **argv) {
             fifo = value;
         else if (!strcmp(argv[i], "--calls"))
             calls = value;
+        else if (!strcmp(argv[i], "--microphone"))
+            microphone = value;
         else if (!strcmp(argv[i], "--sense"))
             sense_path = value;
         else
@@ -557,7 +589,8 @@ int main(int argc, char **argv) {
         !(hertz >= 200 && hertz <= 8000 && seconds > 0 && seconds <= 10 &&
           level >= -90 && level <= -20))
         return usage();
-    if (volume < 0 || volume > VOLUME_MAX || (sense_path && (fifo || list)) || (calls && !fifo))
+    if (volume < 0 || volume > VOLUME_MAX || (sense_path && (fifo || list)) ||
+        ((calls || microphone) && !fifo))
         return usage();
     player.level.list[0].value = VOLUME_MAX - volume;
     if (sense_path && !(sense_file = fopen(sense_path, "wb")))
@@ -574,7 +607,8 @@ int main(int argc, char **argv) {
         result = 1;
     } else {
         read_resistance();
-        result = choose_speakers() ? 1 : fifo ? serve(fifo, calls) : play_tone(hertz, seconds, level);
+        result = choose_speakers() ? 1
+                 : fifo ? serve(fifo, calls, microphone) : play_tone(hertz, seconds, level);
     }
     agm_deinit();
     if (sense_file)

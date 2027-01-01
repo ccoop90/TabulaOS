@@ -9,10 +9,15 @@
 #   camera-steps check      attach Android's partitions, compare the files that this relies on with the list
 #                           of the ones it was tried with, and try from inside whether the corner is sealed
 #   camera-steps drivers    load the four camera drivers; they stay until the phone restarts
-#   camera-steps stream NAME WIDTHxHEIGHT PIPE
-#                           run the camera service and our program in the corner until the reader of PIPE
-#                           leaves, or until this is asked to end (TERM); PIPE is a path under
-#                           /run/tabula-android/data
+#   camera-steps corner     run the camera service and our program in the corner until the input ends, or
+#                           until this is asked to end (TERM). The input is our program's: a line
+#                           "stream NAME WIDTHxHEIGHT PIPE" for each camera that is wanted, one after the
+#                           other, with PIPE as the corner sees it, under its /data. The output is our
+#                           program's too: "ready", and "off N" for each camera when it is closed again.
+#                           What this step itself says goes to the error output.
+#   camera-steps look       between two cameras in a corner that stays: see that the camera devices are
+#                           still root's alone, and whether the kernel has reported a fault since the
+#                           corner started
 #   camera-steps release    detach Android's partitions
 #
 # Ends with 0 when the step is done, with 3 when the kernel reported a fault, with 4 when the drivers were
@@ -203,7 +208,8 @@ drivers)
             for name in ipclite synx-driver smmu_proxy_dlkm camera; do
                 [ ! -d $S/sys/module/$(echo $name | tr - _) ] || continue
                 "$A" drivers $name > /dev/null || { say "$name did not load"; ours | tail -20; return 1; }
-                sleep 1
+                # It has found its parts when this returns. A moment for what it does beside that.
+                sleep 0.2
                 only_root > /dev/null
                 if fault; then say "the kernel reported a fault after $name"; after_fault; return 3; fi
             done
@@ -279,15 +285,18 @@ drivers)
         [ -z "$missing" ] || { say "drivers that are not loaded:$missing"; exit 1; }
         # Sound and the modem start by themselves after the phone, one after the other, and each keeps such a
         # note while it does (autostart.sh): a crash is put down to the part whose note is on disk. So the
-        # cameras wait until no other part is starting, which two looks a second apart must both say.
+        # cameras wait until no other part is starting. In the phone's first five minutes two looks a second
+        # apart must both say so, since the first part may just have finished and the second not begun.
         others() { ls $S/var/lib/tabula-*/starting 2>/dev/null | grep -v -x -F "$note"; }
+        looks=2
+        [ "$(cut -d. -f1 $S/proc/uptime 2>/dev/null || echo 0)" -lt 300 ] || looks=1
         quiet=0
         for wait in $(seq 1 150); do
             if [ -n "$(others)" ]; then quiet=0; else quiet=$((quiet + 1)); fi
-            [ $quiet -lt 2 ] || break
+            [ $quiet -lt $looks ] || break
             sleep 1
         done
-        [ $quiet -ge 2 ] || { say "another part of the phone is still starting:" $(others); exit 7; }
+        [ $quiet -ge $looks ] || { say "another part of the phone is still starting:" $(others); exit 7; }
         # Switching the phone off or restarting it meanwhile is not a crash. The phone's start program then
         # asks every process to end and gives it two seconds: the note goes at once, also while a driver
         # loads, which cannot be interrupted. That is why the work is done beside this, which only waits. A
@@ -314,21 +323,18 @@ drivers)
     fi
     exit $result
     ;;
-stream)
-    [ $# = 4 ] || { say "usage: camera-steps stream NAME WIDTHxHEIGHT PIPE"; exit 1; }
-    camera=$2 size=$3 pipe=$4
-    case $pipe in
-        $M/data/*) inside=/data/${pipe#$M/data/} ;;
-        *) say "the pipe must be under $M/data"; exit 1 ;;
-    esac
-    [ -p "$pipe" ] || { say "there is no pipe at $pipe"; exit 1; }
+corner)
+    # The input and the output are our program's, which the corner alone gets. What is said here goes to the
+    # other output, which is the service's log too.
+    exec 3<&0 4>&1 1>&2
+    [ $# = 1 ] || { say "usage: camera-steps corner"; exit 1; }
     [ -e $S/dev/video0 ] || { say "the camera drivers are not loaded"; exit 1; }
     only_root || exit 1
     [ $opened = 0 ] || say "devices found open to other programs again and closed: $opened"
     if launcher_runs; then say "a corner is running already"; exit 1; fi
-    # Asked to end, this asks our program in the corner, which then closes the camera in order, so that the
-    # corner ends by itself. A corner that is still there ten seconds later is ended from here. Either way this
-    # still says what happened. Asked before the corner has started, it starts none.
+    # Asked to end, this asks our program in the corner, which then closes its camera in order and leaves, so
+    # that the corner ends by itself. A corner that is still there ten seconds later is ended from here. Either
+    # way this still says what happened. Asked before the corner has started, it starts none.
     #
     # A second request can come at any moment while the first one is dealt with, as when the phone is switched
     # off: its start program asks, and so does the camera service. The shell (dash) then gives the command that
@@ -351,7 +357,7 @@ stream)
             "")
                 # More than once only for our program, which may just be starting.
                 (for round in 1 2 3 4 5; do ask_our_program; sleep 2; done; kill $corner 2>/dev/null) \
-                    > /dev/null 2>&1 &
+                    > /dev/null 2>&1 3<&- 4>&- &
                 watch=$!
                 ;;
         esac
@@ -368,17 +374,22 @@ stream)
     trap stop TERM INT HUP
     attach || exit 1
     instead || exit 1
-    # The logs of the last streams stay, in memory. They hold thousands of lines of Android's camera service.
-    ls -t $T/log/stream-*.log 2>/dev/null | tail -n +8 | while read -r old; do rm -f "$old" "${old%.log}.kernel"; done
-    name=stream-$(date +%H%M%S)
+    # The logs of the last corners stay, in memory. They hold thousands of lines of Android's camera service.
+    ls -t $T/log/corner-*.log 2>/dev/null | tail -n +8 | while read -r old; do rm -f "$old" "${old%.log}.kernel"; done
+    name=corner-$(date +%H%M%S)
     mark="tabula-camera $name $$"
     echo "$mark" >> $S/dev/kmsg
+    # For the looks between two cameras.
+    echo "$mark" > $T/log/mark
     [ -z "$asked" ] || { say "asked to end before the corner started"; exit 1; }
-    # Android's camera service is ready about four seconds after its start, and our program waits for it.
-    # The service ends itself when our program has left, and is not started again. The stream has no time limit.
+    # Android's camera service is ready some seconds after its start, and our program waits for it and
+    # then stays, for one camera after the other: the service ends itself when its caller leaves, and is not
+    # started again. The corner has no time limit.
     "$A" run $INSTEAD "$OWN" /system/bin/sh /own/start.sh ${TABULA_CAMERA_CORNER:-CAMERA=1 TRIES=1} WAIT=1 \
-        CAMERA_WAIT=60 LIMIT=none OUT="$inside" stream "$camera" "$size" > $T/log/$name.log 2>&1 &
+        CAMERA_WAIT=60 LIMIT=none serve <&3 3>&4 4>&- > $T/log/$name.log 2>&1 &
     corner=$!
+    # Only the corner has our program's input and output from here on, so that its answers end when it does.
+    exec 3<&- 4>&-
     [ -z "$asked" ] || ask
     wait $corner
     result=$?
@@ -396,11 +407,19 @@ stream)
     if fault; then say "the kernel reported a fault"; after_fault; exit 3; fi
     exit $result
     ;;
+look)
+    [ -e $S/dev/video0 ] || { say "the camera drivers are not loaded"; exit 1; }
+    mark=$(cat $T/log/mark 2>/dev/null)
+    [ -n "$mark" ] || { say "no corner has run"; exit 1; }
+    only_root || exit 1
+    [ $opened = 0 ] || say "devices found open to other programs again and closed: $opened"
+    if fault; then say "the kernel reported a fault"; after_fault; exit 3; fi
+    ;;
 release)
     "$A" release || exit 1
     ;;
 *)
-    echo "usage: camera-steps check | drivers | stream NAME WIDTHxHEIGHT PIPE | release" >&2
+    echo "usage: camera-steps check | drivers | corner | look | release" >&2
     exit 2
     ;;
 esac
