@@ -81,15 +81,20 @@ fn read_events(
 impl Service {
     /// Starts the service, or starts it again after it stopped.
     pub fn keep_running(&mut self, name: &str, arguments: &[&str]) -> Result<(), String> {
+        let mut command = Command::new("/usr/bin/python3");
+        command.arg(helper(name)).args(arguments);
+        self.keep_program_running(name, command)
+    }
+
+    /// The same for a program that is no script of ours.
+    pub fn keep_program_running(&mut self, name: &str, mut command: Command) -> Result<(), String> {
         if self.running.is_some()
             || self.last_start.is_some_and(|start| start.elapsed() < RESTART_AFTER)
         {
             return Ok(());
         }
         self.last_start = Some(Instant::now());
-        let mut process = Command::new("/usr/bin/python3")
-            .arg(helper(name))
-            .args(arguments)
+        let mut process = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

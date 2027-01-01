@@ -24,7 +24,7 @@ class KeyringPromptTests(unittest.TestCase):
         a.unset_state_flags.assert_called_once()
 
     def test_only_the_keyboard_itself_is_moved(self):
-        names = {"11": "Onboard\n", "12": "onboard\n"}
+        names = {"11": "Tabula Keyboard\n", "12": "tabula keyboard\n"}
 
         def run(command, **_options):
             output = "11\n12\n" if command[1] == "search" else names[command[2]]

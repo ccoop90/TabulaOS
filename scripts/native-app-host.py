@@ -3,6 +3,7 @@
 import argparse
 import ctypes as C
 import importlib.util
+import itertools
 import os
 from pathlib import Path
 import shutil
@@ -33,7 +34,6 @@ APP_NAMES = {
 
 # Home-screen apps fulfilled by open-source clients; they launch without a file.
 CLIENT_APPS = {
-    "browser": "GNOME Web",
     "files": "Thunar",
     "maps": "GNOME Maps",
     "notes": "Gnote",
@@ -59,8 +59,6 @@ def client_command_for(kind):
         return ["blueman-manager"]
     if kind == "online-accounts":
         return ["gnome-control-center", "online-accounts"]
-    if kind == "browser":
-        return ["epiphany"]
     if kind == "files":
         return ["thunar", str(Path.home())]
     if kind == "maps":
@@ -185,20 +183,6 @@ def editor_still_at(editor, x, y):
         return False
 
 
-def browser_viewport(bounds):
-    # Epiphany 46 reports AT-SPI bounds in logical, window-relative pixels.
-    # Its compact layout also has a navigation bar below the web view.
-    scale = max(1, int(os.environ.get("GDK_SCALE") or "1"))
-    return scale, bounds[3] // scale - 54
-
-
-def browser_panel_focus(source, editor):
-    # GTK can report focus on WebKit's container after the actual page entry.
-    return (editor is not None and source.get_role() == Atspi.Role.PANEL
-            and source.get_process_id() != editor.get_process_id()
-            and editor.get_state_set().contains(Atspi.StateType.FOCUSED))
-
-
 def editable_at_point(node, x, y):
     for _ in range(64):
         if node.get_state_set().contains(Atspi.StateType.EDITABLE):
@@ -211,6 +195,44 @@ def editable_at_point(node, x, y):
             return None
         node = child
     raise RuntimeError("Native editor accessibility path exceeds 64 levels.")
+
+
+def waiting_text(app, from_bottom):
+    """The long text of a GTK 4 app that has the cursor, if a tap so far above the bottom can be on it.
+
+    GTK 4 does not say where a field is, nor that one has the cursor from the beginning.
+    """
+    nodes = [app]
+    for node in itertools.islice(nodes, 400):
+        states = node.get_state_set()
+        if all(states.contains(state) for state in (
+                Atspi.StateType.EDITABLE, Atspi.StateType.FOCUSED, Atspi.StateType.MULTI_LINE)):
+            # Such a text fills its window up to the buttons at the top.
+            height = node.get_component_iface().get_extents(Atspi.CoordType.SCREEN).height
+            return node if from_bottom <= height else None
+        nodes += [node.get_child_at_index(index) for index in range(min(node.get_child_count(), 64))]
+    return None
+
+
+# An app gives its field this description if messages are written there that nobody may remember.
+PRIVATE = "private message"
+
+
+def field_kind(editor):
+    """What the keyboard should know: whether prose, a word or a password is written, and if it begins."""
+    try:
+        if editor.get_role() == Atspi.Role.PASSWORD_TEXT:
+            return "password", False
+        if editor.get_description() == PRIVATE:
+            kind = "private"
+        else:
+            kind = "text" if editor.get_state_set().contains(Atspi.StateType.MULTI_LINE) else "search"
+        text = editor.get_text_iface()
+        return kind, text is not None and text.get_character_count() == 0
+    except (AttributeError, GLib.Error):
+        # A field without a voice gets its letters unchanged.
+        return "password", False
+
 
 def reveal_editor(editor, bottom, previous_overflow):
     component = editor.get_component_iface()
@@ -333,8 +355,6 @@ def handoff_command_for(request, profile):
         return [client_command_for(kind)[0], "--gapplication-service"]
     if kind in CLIENT_APPS:
         command = client_command_for(kind)
-        if kind == "browser":
-            command.append("--new-window")
         command.append(request["uri"])
         return command
     profile = profile / kind
@@ -575,6 +595,7 @@ class XConnection:
             "XQueryExtension": ([C.c_void_p, C.c_char_p, C.POINTER(C.c_int),
                 C.POINTER(C.c_int), C.POINTER(C.c_int)], C.c_int),
             "XPending": ([C.c_void_p], C.c_int),
+            "XGetInputFocus": ([C.c_void_p, C.POINTER(C.c_ulong), C.POINTER(C.c_int)], C.c_int),
             "XNextEvent": ([C.c_void_p, C.POINTER(XEvent)], C.c_int),
             "XGetEventData": ([C.c_void_p, C.POINTER(EventCookie)], C.c_int),
             "XFreeEventData": ([C.c_void_p, C.POINTER(EventCookie)], None),
@@ -630,6 +651,11 @@ class XConnection:
         if self.xi.XISelectEvents(self.display, self.root, C.byref(mask), 1) != 0:
             raise RuntimeError("Cannot subscribe to native pointer selection.")
         self.call("XFlush")
+
+    def focus(self):
+        window, revert = C.c_ulong(), C.c_int()
+        self.call("XGetInputFocus", C.byref(window), C.byref(revert))
+        return window.value
 
     def pointer_selections(self):
         points = []
@@ -937,12 +963,9 @@ def main():
     focused_editor = None
     focused_window = str(parent)
     pending_reveal = None
-    def in_browser():
-        return (active_window in window_sessions and
-                launcher_names[window_sessions[active_window]] == display_name("browser"))
-
     def publish_input():
-        input_state.publish(f"{focus_serial} {int(editable)} {focused_window}")
+        kind, empty = field_kind(focused_editor) if editable else ("text", False)
+        input_state.publish(f"{focus_serial} {int(editable)} {focused_window} {kind} {int(empty)}")
     def notify_handoff_error(message):
         print(f"Mobile OS app handoff: {message}", file=sys.stderr, flush=True)
         dialog = Gtk.MessageDialog(
@@ -961,18 +984,11 @@ def main():
             return
         try:
             if not event.detail1:
-                if in_browser() and focused_editor is not None and event.source == focused_editor:
-                    focused_editor = None
-                    editable = False
-                    focus_serial += 1
-                    publish_input()
                 return
             pid = event.source.get_process_id()
             owner = next((process.pid for process in launchers
                           if owns_process(pid, process.pid)), None)
             if owner is not None or pid in window_pids.values():
-                if in_browser() and browser_panel_focus(event.source, focused_editor):
-                    return
                 editable = event.source.get_state_set().contains(Atspi.StateType.EDITABLE)
                 focused_editor = event.source if editable else None
                 focused = checked("xdotool", "getwindowfocus", "-f").stdout.strip()
@@ -984,11 +1000,21 @@ def main():
                 publish_input()
         except (GLib.Error, RuntimeError) as error:
             print(f"Mobile OS keyboard accessibility: {error}", file=sys.stderr, flush=True)
+    def give_focus_back():
+        try:
+            if not hidden.is_file() and active_window in children and x.focus() == parent:
+                activate_window(x, children[active_window])
+        except RuntimeError as error:
+            print(f"Mobile OS keyboard focus: {error}", file=sys.stderr, flush=True)
+        return False
     def field_selected(px, py):
         nonlocal focus_serial, editable, focused_editor, focused_window
         try:
-            if hidden.is_file() or active_window not in children or not point_in_surface(
-                    x, parent, bounds, px, py):
+            if hidden.is_file() or active_window not in children:
+                return
+            if not point_in_surface(x, parent, bounds, px, py):
+                # A tap on the shell's bar takes the focus. The keyboard has to type into the app.
+                GLib.timeout_add(200, give_focus_back)
                 return
             wid = children[active_window]
             focus = checked("xdotool", "getwindowfocus", "-f").stdout.strip()
@@ -997,17 +1023,21 @@ def main():
             elif focus != str(wid):
                 # Do not reclaim focus from another process's modal prompt.
                 return
-            if in_browser():
-                scale, _ = browser_viewport(bounds)
-                left, top = x.screen_position(parent, bounds[0], bounds[1])
-                px, py = (px - left) // scale, (py - top) // scale
             # A dialog can focus its entry before the focus event is observed.
-            if not editor_still_at(focused_editor, px, py):
+            found = editor_still_at(focused_editor, px, py)
+            if not found:
                 desktop = Atspi.get_desktop(0)
                 for index in range(desktop.get_child_count()):
                     app = desktop.get_child_at_index(index)
                     if app.get_process_id() != window_pids[active_window]:
                         continue
+                    if (app.get_toolkit_version() or "").startswith("4"):
+                        _, top = x.screen_position(parent, bounds[0], bounds[1])
+                        scale = max(1, int(os.environ.get("GDK_SCALE") or "1"))
+                        editor = waiting_text(app, (top + bounds[3] - py) // scale)
+                        if editor is not None:
+                            focused_editor, found = editor, True
+                        break
                     for window_index in range(app.get_child_count()):
                         editor = editable_at_point(
                             app.get_child_at_index(window_index), px, py)
@@ -1015,7 +1045,7 @@ def main():
                             focused_editor = editor
                             break
                     break
-            if editor_still_at(focused_editor, px, py):
+            if found or editor_still_at(focused_editor, px, py):
                 editable = True
                 focused_window = str(wid)
                 focus_serial += 1
@@ -1166,9 +1196,7 @@ def main():
                 backgrounded = set_container_backgrounded(
                     x, container, hide, backgrounded, children.values(), suspended_windows)
                 if backgrounded != was_backgrounded:
-                    # Keep a browser's field: it stays focused in its page, so a tap
-                    # on it sends no focus event, and lookups by point miss it.
-                    if backgrounded and not in_browser():
+                    if backgrounded:
                         focused_editor = None
                     active_window = None
                     editable = False
@@ -1205,8 +1233,6 @@ def main():
                             rect = component.get_extents(Atspi.CoordType.SCREEN)
                             _, top = x.screen_position(parent, updated[0], updated[1])
                             bottom = top + updated[3]
-                            if in_browser():
-                                _, bottom = browser_viewport(updated)
                             if rect.y != -(2 ** 31) and rect.height > 0:
                                 overflow = rect.y + rect.height - bottom
                                 if overflow > 0:

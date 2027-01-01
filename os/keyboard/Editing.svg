@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="240" height="20">
-    <rect id="HOME" x="0" y="0" width="40" height="20"/>
-    <rect id="LEFT" x="40" y="0" width="40" height="20"/>
-    <rect id="RGHT" x="80" y="0" width="40" height="20"/>
-    <rect id="END" x="120" y="0" width="40" height="20"/>
-    <rect id="RTSH" x="160" y="0" width="40" height="20"/>
-    <rect id="DELE" x="200" y="0" width="40" height="20"/>
-</svg>

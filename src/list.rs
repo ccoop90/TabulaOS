@@ -258,6 +258,7 @@ impl Widget for SlateList {
                 let item = list.item(cx, index, template);
                 item.label(cx, ids!(row_title)).set_text(cx, &row.title);
                 item.label(cx, ids!(row_detail)).set_text(cx, &row.detail);
+                item.widget(cx, ids!(row_detail)).set_visible(cx, !row.detail.is_empty());
                 item.label(cx, ids!(row_side)).set_text(cx, &row.side);
                 item.draw_all(cx, &mut Scope::empty());
                 self.drawn.push((index, item));

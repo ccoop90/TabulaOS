@@ -261,9 +261,7 @@ mount() {
                     (ROOT / "os/themes/Tabula" / version / name).read_bytes())
         for name in ("mobile-os-session.sh", "set-display-mode.sh"):
             self.assertEqual(installed[f"{library}/{name}"][0], 0o755)
-        for name in (f"{library}/runtime/keyboard/Gboard.theme",
-                     f"{library}/runtime/keyboard/Gboard.colors",
-                     f"{library}/openbox.xml", f"{library}/dunstrc",
+        for name in (f"{library}/openbox.xml", f"{library}/dunstrc",
                      f"{library}/assets/makepad_widgets/resources/font.ttf",
                      "etc/systemd/system/mobile-os-clock.service",
                      "etc/polkit-1/rules.d/50-mobile-os-power.rules",
@@ -277,8 +275,8 @@ mount() {
              b"native-app-open.py --service org.gnome.Settings"),
             ("etc/sysctl.d/60-mobile-os-webkit-sandbox.conf",
              b"-kernel.apparmor_restrict_unprivileged_userns = 0"),
-            ("usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override",
-             b"ask-for-default=false"),
+            (f"{library}/runtime/beacon/Readability.js", b"Apache License"),
+            (f"{library}/runtime/beacon/Readability-readerable.js", b"isProbablyReaderable"),
         ):
             self.assertIn(text, installed[name][1])
 
@@ -295,19 +293,8 @@ mount() {
         own = self.destination / "usr/local/lib/mobile-os-shell/runtime/own-file"
         own.write_text("unchanged")
 
-        # The settings of the apps only count once they are compiled.
-        (self.destination / "usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml").touch()
-        programs = self.root / "bin"
-        programs.mkdir()
-        compiler = programs / "glib-compile-schemas"
-        compiler.write_text('#!/bin/sh\necho "$@" > "$COMPILED"\n')
-        compiler.chmod(0o755)
-        compiled = self.root / "compiled"
-        result = self.run_installer("--app-runtime-update", COMPILED=str(compiled),
-                                    PATH=f"{programs}:{os.environ['PATH']}")
+        result = self.run_installer("--app-runtime-update")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(compiled.read_text(),
-                         f"--strict {self.destination}/usr/share/glib-2.0/schemas\n")
         installed = self.installed()
         self.assertEqual({name: installed.get(name) for name in new}, new)
         self.assertEqual(own.read_text(), "unchanged")

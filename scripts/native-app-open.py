@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlsplit
 MAX_REQUEST_BYTES = 16384
 # These kinds are opened by apps that are part of the shell. Courier fills in what the link says,
 # and the user sends or calls.
-SHELL_APPS = {"calls": "courier", "messages": "courier", "email": "courier", "vision": "vision"}
+SHELL_APPS = {"browser": "beacon", "calls": "courier", "messages": "courier", "email": "courier", "vision": "vision"}
 # Files are sent here by their MIME type, as mobile-os-open.desktop and mobileos-mimeapps.list say.
 FILE_KINDS = {extension: kind for kind, extensions in {
     "pdf": ".pdf",

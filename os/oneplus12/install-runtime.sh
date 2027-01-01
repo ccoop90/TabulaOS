@@ -15,25 +15,25 @@ xserver-xorg xinit xauth x11-utils x11-xserver-utils openbox dunst wmctrl xdotoo
 libx11-6 libxcursor1 libxi6 libxkbcommon0 libwayland-client0 libwayland-egl1
 dbus polkitd binutils xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk
 network-manager modemmanager bluez blueman pulseaudio pulseaudio-utils sound-theme-freedesktop
-python3-gi python3-qrcode libglib2.0-bin gir1.2-gtk-3.0
-onboard onboard-data at-spi2-core gir1.2-atspi-2.0 gnome-keyring gir1.2-gcr-3 gir1.2-secret-1
+python3-gi python3-qrcode python3-xapian libglib2.0-bin gir1.2-gtk-3.0
+libxtst6 at-spi2-core gir1.2-atspi-2.0 gnome-keyring gir1.2-gcr-3 gir1.2-secret-1
 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gir1.2-gst-plugins-bad-1.0
 gstreamer1.0-x gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
 gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-libcamera gstreamer1.0-nice
 evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2
 gnome-online-accounts gnome-control-center gnome-calendar gnome-clocks gnome-weather
-gnome-maps gnome-calculator gnote thunar epiphany-browser
+gnome-maps gnome-calculator gnote thunar gir1.2-webkit2-4.1
 evince libreoffice libreoffice-gtk3 mousepad vlc xarchiver
 EOF
 }
 
 files() { # each with its mode and its place
     for name in native-app-host native-app-open volume-key-monitor \
-        hardware-settings clock-service courier-service vision-service; do
+        hardware-settings clock-service courier-service vision-service almanac-service beacon-service beacon-filters; do
         echo "0644 scripts/$name.py $RUNTIME/$name.py"
     done
-    for name in Gboard.theme Gboard.colors; do
-        echo "0644 os/keyboard/$name $RUNTIME/keyboard/$name"
+    for name in Readability.js Readability-readerable.js; do
+        echo "0644 scripts/beacon/$name $RUNTIME/beacon/$name"
     done
     for name in gtk-3.0/gtk.css gtk-3.0/gtk-dark.css gtk-4.0/gtk.css gtk-4.0/gtk-dark.css; do
         echo "0644 os/themes/Tabula/$name $RUNTIME/themes/Tabula/$name"
@@ -48,7 +48,6 @@ files() { # each with its mode and its place
 0644 os/oneplus12/mobileos-portals.conf $DEST/etc/xdg/xdg-desktop-portal/mobileos-portals.conf
 0644 os/oneplus12/org.gnome.Settings.service $DEST/usr/local/share/dbus-1/services/org.gnome.Settings.service
 0644 os/oneplus12/60-mobile-os-webkit-sandbox.conf $DEST/etc/sysctl.d/60-mobile-os-webkit-sandbox.conf
-0644 os/oneplus12/60_mobile-os-apps.gschema.override $DEST/usr/share/glib-2.0/schemas/60_mobile-os-apps.gschema.override
 0644 os/oneplus12/mobile-os-clock.service $DEST/etc/systemd/system/mobile-os-clock.service
 0644 os/oneplus12/mobile-os-power.rules $DEST/etc/polkit-1/rules.d/50-mobile-os-power.rules
 0644 os/oneplus12/mobile-os-hardware.rules $DEST/etc/polkit-1/rules.d/50-mobile-os-hardware.rules
@@ -98,11 +97,7 @@ done
 install -d -m 0755 "$LIBRARY/assets/makepad_widgets"
 cp -a "$ROOT_DIR/makepad/widgets/resources" "$LIBRARY/assets/makepad_widgets/"
 
-# A new system compiles its schemas itself, once all of its programs are there.
 if [ -n "${2:-}" ]; then
-    if [ -f "$DEST/usr/share/glib-2.0/schemas/org.gnome.epiphany.gschema.xml" ]; then
-        glib-compile-schemas --strict "$DEST/usr/share/glib-2.0/schemas"
-    fi
     echo "Native app runtime updated; restart Mobile OS to activate it."
     echo "The option --packages lists the packages that it needs."
 fi

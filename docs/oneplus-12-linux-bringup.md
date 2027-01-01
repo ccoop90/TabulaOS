@@ -1784,7 +1784,7 @@ may require entering the password again. Locked SIMs / enterprise APNs require
 separate provisioning; this UI does not send a SIM PIN or bypass a SIM lock.
 
 The phone installer starts the shared X11 session rather than Cage-only
-Wayland, since the selected app clients and Onboard require X11. It installs
+Wayland, since the selected app clients and the keyboard require X11. It installs
 NetworkManager, BlueZ, ModemManager, Blueman, PulseAudio, Openbox and packaged
 Makepad fonts. Polkit authorizes only enumerated hardware actions for the
 active local `mobile` session, not arbitrary root commands. Brightness uses
@@ -2300,18 +2300,18 @@ X11/Openbox session, and enables NetworkManager, BlueZ, and ModemManager. This
 is a system configuration change, but it does not write partitions. Keep a
 working recovery path; the command is not applicable to OxygenOS or Android.
 
-Both deployment paths install the native-app host with the other helpers,
-the Onboard theme and the power policy under
+Both deployment paths install the native-app host with the other helpers
+and the power policy under
 `/usr/local/lib/mobile-os-shell/runtime` and the relevant system directories.
 There is no CEF library download, distribution argument, resource copy or
 `MAKEPAD_CEF_DIST_DIR` environment variable. The runtime installer's `--check`
 validates required source assets without writing the destination; without an option
 it refuses to overwrite an existing runtime, which `--app-runtime-update` replaces.
 
-Package lists include Python/AT-SPI, X11 host utilities, Onboard, the clients
+Package lists include Python/AT-SPI, X11 host utilities, the clients
 below, and shared desktop libraries. Reader helper routes remain available to
 external callers, but the shell has no legacy Files/preview entry point.
-Contained apps and Onboard remain **X11-only**.
+Contained apps and the keyboard remain **X11-only**.
 
 ### ARM64 emulation performance
 
@@ -2357,11 +2357,12 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 | CAMERA | `camera` | Tabula Vision's camera (built into the shell) |
 | VISION, also a slate on Home | `photos` | Tabula Vision (built into the shell): photos and videos |
 | ZEPHYR | `music` | Tabula Zephyr (built into the shell) |
+| ALMANAC | `almanac` | Tabula Almanac (built into the shell) |
 | MAPS | `maps` | GNOME Maps (`gnome-maps`) |
 | FILES | `files` | Thunar (`thunar`) |
 | NOTES | `notes` | Gnote (`gnote`) |
 | CALCULATOR | `calculator` | GNOME Calculator (`gnome-calculator`) |
-| BROWSER | `browser` | GNOME Web (`epiphany-browser`, executable `epiphany`) |
+| BEACON | `browser` | Tabula Beacon (built into the shell); WebKitGTK (`gir1.2-webkit2-4.1`) draws its pages |
 | SETTINGS, also a slate on Home | `settings` | Tabula's settings (built into the shell), with a button for GNOME Settings (`gnome-control-center`) |
 | CALENDAR | `calendar` | GNOME Calendar (`gnome-calendar`) |
 | CLOCK | `clock` | GNOME Clocks (`gnome-clocks`) |
@@ -2377,8 +2378,8 @@ Geary are in the same book, so they appear in Courier. The service opens a book
 with `BookClient.connect_sync(source, 2**32 - 1)`: any shorter wait is waited out in
 full even by the local book, which made every change take 10 seconds.
 
-`60_mobile-os-apps.gschema.override` disables GNOME Web's redundant
-default-browser prompt, since link routing is handled by `mobileos-mimeapps.list`.
+Links are routed by `mobileos-mimeapps.list`. GNOME Web is no longer installed, and neither is
+`60_mobile-os-apps.gschema.override` with its settings; a phone that still has them can lose both.
 GNOME Contacts is no longer installed. A phone that still has it also keeps
 `/usr/local/share/dbus-1/services/org.gnome.Contacts.service`, whose request is
 now refused, so nothing can open it outside the shell.
@@ -2390,10 +2391,10 @@ or SMS account, which disables Chatty's new-chat button, and Geary has no
 account configured, so their contact pickers could not be exercised in the
 UI there.
 
-#### GNOME Web sandbox
+#### WebKit sandbox
 
 WebKit runs its web processes under bubblewrap, and the sandbox stays
-enabled. Two VM-only causes made the browser abort on open (SIGTRAP):
+enabled, for Beacon as before for GNOME Web. Two VM-only causes made GNOME Web abort on open (SIGTRAP):
 
 - **Unprivileged user namespaces blocked.** Ubuntu's
   `kernel.apparmor_restrict_unprivileged_userns=1` blocked them, and the
@@ -2405,15 +2406,14 @@ enabled. Two VM-only causes made the browser abort on open (SIGTRAP):
   an ambient `CAP_WAKE_ALARM`. bubblewrap refuses to run with it ("Unexpected
   capabilities but not setuid"). `native-app-host.py` clears ambient
   capabilities with `prctl(PR_CAP_AMBIENT_CLEAR_ALL)` before launching
-  clients.
+  clients, and `beacon-service.py` does the same before it opens a page.
 
 The shell now logs the full host stderr to the journal
 (`mobile-os-shell: <app> host failed: ...`) and shows the last stderr line on
 Home. The host also replaces a stale handoff socket left by a killed host.
 
-GNOME Web replaced desktop Firefox, and Courier replaced Thunderbird and later Geary;
-no Android runtime or Android app is involved. GNOME Web uses its standard native
-XDG browser storage. Old Thunderbird/Firefox profiles are preserved,
+GNOME Web replaced desktop Firefox, and Beacon GNOME Web. Courier replaced Thunderbird and later Geary;
+no Android runtime or Android app is involved. Old Thunderbird/Firefox profiles are preserved,
 not automatically imported or deleted. Resizing a desktop app is not treated
 as proof of mobile usability; narrow-screen visual and interaction QA remains
 required for every selected app.
@@ -3585,7 +3585,7 @@ Problems seen on the phone, and what fixed them:
 | Wi-Fi login times out | wpa_supplicant 2.10 expects the driver's login type in the other byte order | `wpa-oneplus12.c` |
 | No Wi-Fi device | This phone's driver reads `wlan/WCNSS_qcom_cfg.ini`, not Qualcomm's usual path. It also asks the modem, which is not started, for the Wi-Fi address. | `wifi-address.c`, `native-hardware.sh`, `tabula-network.conf` |
 | Most apps do not open | Home tiles ignored any tap longer than half a second, and each frame took over a second. Slight movement also turned a tap into a scroll. | `src/main.rs`; `button.rs` and `scroll_bar.rs` in `makepad/widgets/core/src` |
-| Buttons ignore the finger for a while, and then work again | Seen on 2026-12-31. The screen bends around its sides, where the hand that holds the phone touches it. X11 gives programs without touch support only the first finger, so with one resting there no tap reached the shell: 0 of 30 in a test with touches sent through the touchscreen device | `touch-oneplus12.c` keeps back a finger that lands on the outer 2.7 mm until it moves, which is a swipe, or soon leaves, which is a tap. One that stays is never passed on: 100 of 100 taps then arrived. The owner has not tried it yet |
+| Buttons ignore the finger for a while, and then work again | Seen on 2026-12-31. The screen bends around its sides, where the hand that holds the phone touches it. X11 gives programs without touch support only the first finger, so with one resting there no tap reached the shell: 0 of 30 in a test with touches sent through the touchscreen device | `touch-oneplus12.c` keeps back a finger that lands on the outer 2.7 mm until it moves, which is a swipe, or soon leaves, which is a tap. One that stays is never passed on: 100 of 100 taps then arrived. The owner has tried it since: much better |
 | Apps draw line by line | Xorg waited for the panel after every batch of drawing | `xorg-oneplus12.c` sends pictures from its own thread |
 
 The kernel refuses atomic display changes to programs whose name starts with an
@@ -3868,8 +3868,8 @@ Rules that protect the phone:
 
 ### Mobile data
 
-**Not tried on the phone yet.** It was tested on a PC with a simulated modem and the real
-NetworkManager. The first use on the phone needs the owner's yes, because it can cost money.
+**No data has gone over it on the phone yet.** It was tested on a PC with a simulated modem and the
+real NetworkManager. On the phone it has been switched on, and waits while Wi-Fi is connected. The first use on the phone needs the owner's yes, because it can cost money.
 
 Settings has the buttons "On" and "Off" under MOBILE DATA. It is off until somebody
 switches it on, and it remembers that after a restart. Even then it opens only while
@@ -3887,6 +3887,10 @@ nothing else, such as Wi-Fi, leads to the internet, and never while roaming.
   UDP only to the ports that Linux hands out when a program asks something.
 - The modem usually knows the right network of the carrier. If "On" ends with an error,
   enter the carrier's APN in the field below the buttons.
+- For some seconds after its start the modem refuses to say whether it is registered (error 74).
+  Until 2026-12-31 the program did not ask again after that, so the Settings slate said "No
+  service" beside "LTE", which ModemManager reports, until the next restart. Now it asks again
+  every ten seconds, and the phone showed the right state 68 seconds after its start.
 - "Radio off" ends mobile data, and calls and texts too. GNOME Settings has a switch for
   mobile data as well, but that one does not work here.
 - `/var/log/tabula-ims.log` tells what happens, without addresses. The switch is kept in
@@ -4317,64 +4321,50 @@ build and boot validation steps that do not write to the device.
 
 ### Mobile OS on-screen keyboard
 
-On X11 sessions the **only** on-screen keyboard is open-source
-[Onboard](https://launchpad.net/onboard) (`onboard`, `onboard-data`), using
-`os/keyboard/Gboard.theme` and `Gboard.colors`. The shell starts
-`onboard --layout Phone` with isolated keyfile GSettings under
-`$XDG_RUNTIME_DIR/mobile-os-keyboard`; user desktop settings are not changed.
-That folder is written anew at each start and lies in memory, so the keyboard also
-comes up when the storage is full. The old `<data root>/keyboard` is no longer used
-and can be deleted.
-`MOBILE_OS_KEYBOARD_THEME_DIR` overrides the theme source directory.
-The old `MOBILE_OS_KEYBOARD=builtin` selection is no longer supported.
+Since 2026-12-31 the keyboard is Tabula's own (`src/keyboard/`). Before that it was
+[Onboard](https://launchpad.net/onboard), which the sections below still name where they
+tell what was tested then. A phone that still has Onboard can lose it.
 
-Onboard is a standalone undecorated, always-on-top X11 window placed over the
-shell's reserved keyboard panel. `xwininfo` supplies the shell origin; the
-window is moved/resized with the panel and unmapped when hidden. The worker
-uses Onboard's D-Bus `Show`/`Hide` methods before X11 placement, because simply
-remapping a window after its close key does not clear Onboard's internal hidden
-state. The unique D-Bus connection is matched to the keyboard process PID and
-checked for the keyboard's `Visible` property. GTK can create several connections
-with the same PID; choosing the first one can break recovery after process exit.
-Discovery retries briefly while the keyboard interface is being registered, so
-multiple instances cannot control the wrong keyboard. This requires
-`python3-dbus` and `gdbus` (`libglib2.0-bin`) alongside Onboard.
-`--xid` is not used because Makepad supplies no XEmbed socket. Onboard never
-takes focus and types into the focused shell field or contained client via
-XTest. `input-event-source='GTK'` avoids Onboard 1.4.1's first-tap XInput crash.
-Word suggestions, automatic capitals and key pop-ups are off. An editing row
-(Start, Left, Right, End, Select, Del) takes the place of the suggestion bar.
-Its layout is `os/keyboard/Editing.xml` and `Editing.svg`, built into the shell
-and written to the private profile as `word_suggestions.xml`, the name the
-Phone layout includes. Select holds Shift for the next key.
-The private keyfile also keeps `org.gnome.desktop.interface toolkit-accessibility=true`.
-It was added because Onboard, with word suggestions on, otherwise prompts to
-enable GNOME accessibility at startup, covering the shell.
-Under ARM64 emulation startup can take about 100 seconds (300-second timeout).
-Until Onboard is ready, no keyboard panel is shown.
+The shell starts itself a second time, as `mobile-os-shell --keyboard FOLDER`, so that
+typing goes on while the shell draws, and a fault in one does not end the other. They talk in
+lines of JSON over the standard input and output. The shell tells the kind of the field,
+whether it is empty and whether words may be learned from it, and where the keyboard has to
+be; the keyboard tells how high it wants to be. It draws with the processor, only what has
+changed, into an undecorated X11 window named `Tabula Keyboard` that no window manager
+touches. It lies over the panel that the shell leaves free, and is unmapped when hidden.
 
-If Onboard is absent, fails, or exits, the panel stays hidden, but Linux's
-Keyboard control remains available to retry starting it. Selecting a shell
-text field also retries a stopped keyboard. Without X11 `DISPLAY` (including
-Cage-only sessions) a retry reports the dependency error; non-Linux targets
-do not offer the keyboard. There is **no built-in fallback key grid or typing worker**.
-Home/Back navigation remains available, and ordinary hardware typing works.
+It never takes the focus. Characters go through XTest to the window that has it; those that the
+keyboard map lacks, such as emoji, are put on spare keycodes first. Fingers are read with XInput2
+touch events, each by itself, so two thumbs can overlap. A finger that came down elsewhere is
+none of its business. The phone ticks under a key with the vibration motor
+(`qcom-hv-haptics`), which `native-session.sh` opens to the group `input` at the start.
+Its driver ignores the request to stop an effect, and starts the timer that ends a constant one when
+that is loaded, not when it is played: one that is loaded ahead vibrates until the phone restarts.
+So each tick is the driver's own pattern of 13 ms, and is removed after it.
 
-The bottom toolbar offers Keyboard, plus Hide when Onboard is ready, alongside
-Home/Back. Focused shell Calendar/Clock/Weather text inputs and editable
-contained-client fields auto-show Onboard. Hide remains dismissed for the
-current focus; selecting the same shell or accessible native field again or changing fields opens
-it again. Onboard's own close key is detected as a hide, not a permanent
-disable: the shell releases the reserved panel and clears its cached window
-placement. The manual toggle supports
-clients whose accessibility bridge does not report editable focus (tap the
-field first). Onboard itself provides layouts, Shift, symbols and typing keys.
+The words lie in a tree of letters. For each letter typed, the search follows the place that can
+still lead to the best word, weighing how far the finger was from each key, the usual
+slips of spelling, how common a word is and how often it follows the one before. That takes
+0.4 ms a letter on a PC. Learned words and choices are in `words.json` and `settings.json` in
+`<data root>/keyboard`, for the user only.
+
+If the keyboard ends, the panel closes, and the next tap on Keyboard or on a text field starts it
+again. Without X11 `DISPLAY` there is no on-screen keyboard. Home/Back navigation remains
+available, and ordinary hardware typing works.
+
+The bottom toolbar offers Keyboard, plus Hide when it is ready, alongside Home/Back.
+Text fields of the shell, of web pages and of contained clients open it. Hide remains
+dismissed for the current focus; selecting the same field again or changing fields opens it
+again. A tap on the toolbar takes the focus from a contained client, and the host gives it back.
+GTK 4 does not say where a field is, nor that one has the cursor from the beginning; for a
+long text that fills its window the host finds out by itself, and for others the
+Keyboard button helps.
 
 The native focus worker uses AT-SPI focus events and XInput2 pointer releases;
-Rust IPC parsing and visibility state live in `src/onboard.rs`. Accessibility is restricted
-to the launched process session; only focus serial/editability/window IDs are
-published locally, not document contents or keystrokes. The session requires
-Python GI, AT-SPI, libXi/XInput2 2.1 and the clients' accessibility bridges. Onboard resizes the
+Rust IPC parsing and visibility state live in `src/keyboard/focus.rs`. Accessibility is restricted
+to the launched process session; only focus serial/editability/window IDs, the kind of the field
+and whether it is empty are published locally, not document contents or keystrokes. The session requires
+Python GI, AT-SPI, libXi/XInput2 2.1 and the clients' accessibility bridges. The keyboard resizes the
 contained surface above its panel; shell forms keep a scrollable viewport that
 reveals the focused field. When the native surface shrinks, the host tries
 AT-SPI's scroll-to operation and, when unsupported, adjusts an exposed
@@ -4408,7 +4398,7 @@ Native app startup and handoff window deadlines are 180 seconds. The former
 45-second deadline could expire before Geary created its windows under ARM64
 TCG, leaving a black reader surface behind an uncontained app. The host keeps
 the active contained dialog above main windows that clients raise later, and
-resizes all contained windows above Onboard without closing the app.
+resizes all contained windows above the keyboard without closing the app.
 
 #### Deployed keyboard verification (2026-11-03)
 

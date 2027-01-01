@@ -33,12 +33,12 @@ def attach_to_shell(dialog):
 
 def keyboard_windows():
     try:
-        found = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Onboard$"],
+        found = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Tabula Keyboard$"],
                                capture_output=True, text=True, timeout=2).stdout.split()
-        # xdotool ignores case, so Onboard's helper windows named "onboard" match too.
+        # xdotool ignores case. Only the exact name is the keyboard.
         return [window for window in found if subprocess.run(
             ["xdotool", "getwindowname", window],
-            capture_output=True, text=True, timeout=2).stdout.strip() == "Onboard"]
+            capture_output=True, text=True, timeout=2).stdout.strip() == "Tabula Keyboard"]
     except (OSError, subprocess.SubprocessError) as error:
         print(f"Keyring prompt: cannot find the normal keyboard: {error}", file=sys.stderr)
         return []

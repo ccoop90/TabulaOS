@@ -51,6 +51,17 @@ included in this source repository.
   the address book.
 - `src/vision/`: Tabula Vision, for photos, videos and the camera. Its service,
   `scripts/vision-service.py`, runs the camera and looks into videos with GStreamer.
+- `src/almanac/`: Tabula Almanac, for Wikipedia, Wikivoyage and field references without
+  a connection. It reads ZIM files. Its service, `scripts/almanac-service.py`, searches
+  them with Xapian and fetches them from the Kiwix library.
+- `src/beacon/`: Tabula Beacon, the web browser. Its service, `scripts/beacon-service.py`,
+  shows the pages with WebKitGTK, and `scripts/beacon-filters.py` turns filter lists into
+  WebKit's rules. `scripts/beacon/` holds Mozilla's Readability 0.6.0 (Apache License 2.0),
+  unchanged.
+- `src/keyboard/`: the on-screen keyboard, with corrections, next words, glide typing and
+  emoji. `english.zst` is made by `os/keyboard/make-words.py` from the English word list of
+  Android's LatinIME (Apache License 2.0), counts of neighbouring words in the sentences of
+  [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR) and Unicode's list of emoji (Unicode License).
 - `crates/remus-core/`: experimental, transport-independent Remus session
   building block.
 - `crates/remus-native/`: Linux transport and backend for authenticated sessions,
@@ -107,6 +118,8 @@ texts, email and contacts, and shows a call in progress, missed calls, and new t
 email. The Settings tile opens Settings, and shows the state of Wi-Fi, the mobile signal,
 mobile data, roaming, Bluetooth, NFC and airplane mode. The Vision tile opens photos and
 videos, and the Camera tile Vision's camera.
+The Almanac tile opens the offline library; its slate shows the page read last.
+The Beacon tile opens the web browser, and so do links in other apps.
 
 ### Build and test
 
@@ -554,7 +567,7 @@ the configured UDP relay ports are open. Relay and TURN are separate services;
 neither is deployed by the Android build. Rotate the shared TURN REST secret on
 both services together. Carrier or network UDP restrictions may prevent calls.
 
-Native-client containment and the Onboard keyboard require a Linux X11
+Native-client containment and the on-screen keyboard require a Linux X11
 session and the installed runtime packages. A desktop shell build alone does
 not install them or produce a bootable phone OS.
 
@@ -574,10 +587,10 @@ On Ubuntu/Mint, install the Home clients with:
 
 ```sh
 sudo apt-get install thunar gnome-maps gnote gnome-calculator \
-  epiphany-browser evolution-data-server gnome-online-accounts \
+  gir1.2-webkit2-4.1 evolution-data-server gnome-online-accounts \
   gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
   gir1.2-gst-plugins-base-1.0 gstreamer1.0-x gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-  gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav python3-xapian \
   gnome-control-center gnome-calendar gnome-clocks gnome-weather blueman
 ```
 
@@ -585,15 +598,21 @@ sudo apt-get install thunar gnome-maps gnote gnome-calculator \
 without one. Each is a GStreamer pipeline description, for example
 `videotestsrc is-live=true ! video/x-raw,width=1280,height=720`.
 
+`TABULA_ALMANAC_CATALOG` replaces the address of the Kiwix catalog that Almanac asks for
+packs, and `TABULA_BEACON_LISTS` the one from which Beacon fetches `easylist.txt` and
+`easyprivacy.txt`. `ALMANAC_PACK=file.zim cargo test --release --bin mobile-os-shell -- --ignored real_pack`
+reads the pages of a real pack.
+
 Home backgrounds apps; different apps can stay open and resume from their tiles.
 The shell uses dark mode only. Home shows its large clock once; native apps
 show time in the bottom navigation bar. The battery bar remains visible.
 Settings opens Tabula preferences with a GNOME Settings button; battery
 percentage defaults to off and its toggle is saved across restarts.
 The keyboard starts hidden and is positioned before being shown; manually
-showing it keeps it open until explicitly hidden. Its top row edits text:
-Start, Left, Right, End, Select and Del. Tap Select, then an arrow, to select.
-Word suggestions, automatic capitals and letter pop-ups are off.
+showing it keeps it open until explicitly hidden. The sign at the left of its top row
+opens keys for selecting, copying and moving the cursor, and the wheel at the right its
+settings. A finger that slides along the space bar moves the cursor. What the keyboard
+learns stays on the phone.
 This is not a sandbox: hardware and power controls affect the host, and
 system services such as the deployed clock scheduler are not provisioned.
 

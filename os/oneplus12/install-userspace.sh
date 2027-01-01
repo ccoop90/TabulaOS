@@ -104,7 +104,6 @@ if [ -n "$supplementary_groups" ]; then
 fi
 
 sh "$SCRIPT_DIR/install-runtime.sh" ""
-glib-compile-schemas /usr/share/glib-2.0/schemas
 install -D -m 0755 "$SHELL_BINARY" /usr/local/bin/mobile-os-shell
 install -D -m 0755 "$SCRIPT_DIR/update-userspace.sh" /usr/local/sbin/mobile-os-update
 install -D -m 0644 "$SCRIPT_DIR/mobile-os-shell.service" \

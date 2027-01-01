@@ -55,9 +55,9 @@ GNOME_SETTINGS = (720, 514)
 
 # The order Home starts with; it then sorts by use. See HOME_APPS in main.rs.
 APPS = ["courier", "browser", "camera", "photos", "maps", "music", "calendar",
-        "clock", "weather", "files", "notes", "calculator", "settings"]
+        "clock", "weather", "files", "notes", "calculator", "settings", "almanac"]
 # Pages of the shell itself.
-BUILT_IN = {"courier", "music", "photos", "camera"}
+BUILT_IN = {"courier", "music", "photos", "camera", "almanac", "browser"}
 
 
 def report(message):

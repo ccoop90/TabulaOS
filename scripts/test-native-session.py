@@ -48,7 +48,7 @@ class SessionTests(unittest.TestCase):
 
     def start(self, script, log=subprocess.PIPE, **environment):
         self.calls.write_text("")
-        text = re.sub(r"(?<![\w/.])/(usr|run|sys|var|etc|home|proc)/", rf"{self.phone}/\1/",
+        text = re.sub(r"(?<![\w/.])/(usr|run|sys|var|etc|home|proc|dev/input)/", rf"{self.phone}/\1/",
                       (ROOT / script).read_text())
         # This also waits for the end of everything that the script left running.
         result = subprocess.run(
@@ -70,6 +70,15 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(brightness.read_text(), "1400\n")
         self.assertIn(f"chgrp video {brightness}", self.called)
         self.assertEqual(brightness.stat().st_mode & 0o777, 0o664)
+
+    def test_the_phone_user_gets_the_volume_keys_and_the_vibration_motor_only(self):
+        for number, (name, mode) in enumerate((("gpio-keys", 0o640), ("qcom-hv-haptics", 0o660), ("touchpanel", 0o600))):
+            self.put(f"sys/class/input/event{number}/device/name", name + "\n")
+            self.put(f"dev/input/event{number}", "").chmod(0o600)
+            self.native_session()
+            device = self.phone / f"dev/input/event{number}"
+            self.assertEqual(device.stat().st_mode & 0o777, mode, name)
+            self.assertEqual(f"chgrp input {device}\n" in self.called, mode != 0o600, name)
 
     def test_the_log_has_space_of_its_own(self):
         log = self.put("var/log/direct-xinit.log", "begun\n")

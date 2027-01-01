@@ -18,11 +18,6 @@
       <fullscreen>yes</fullscreen>
       <layer>normal</layer>
     </application>
-    <application name="Onboard">
-      <decor>no</decor>
-      <focus>no</focus>
-      <layer>above</layer>
-    </application>
     <application name="native-keyring-prompt.py">
       <decor>no</decor>
       <focus>yes</focus>

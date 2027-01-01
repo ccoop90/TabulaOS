@@ -102,7 +102,6 @@ chroot "$ROOTFS_DIR" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
     systemd-sysv udev kmod util-linux dbus-x11 chrony protection-domain-mapper $ABI_PACKAGES
 
 sh "$SCRIPT_DIR/install-runtime.sh" "$ROOTFS_DIR"
-chroot "$ROOTFS_DIR" glib-compile-schemas /usr/share/glib-2.0/schemas
 install -D -m 0755 "$ROOT_DIR/target/$TARGET/release/mobile-os-shell" \
     "$ROOTFS_DIR/usr/local/bin/mobile-os-shell"
 install -D -m 0755 "$SCRIPT_DIR/update-userspace.sh" \

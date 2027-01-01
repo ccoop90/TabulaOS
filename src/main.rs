@@ -7,14 +7,19 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod almanac;
+use almanac::Almanac;
+mod beacon;
+use beacon::Beacon;
 mod courier;
 use courier::{Courier, Tab, Wish};
+mod door;
 mod file_browser;
 mod folders;
+mod keyboard;
+use keyboard::{InputState, Keyboard, Target};
 mod list;
 mod native_apps;
-mod onboard;
-use onboard::{InputState, Onboard};
 mod navigation;
 mod power;
 use native_apps::NativeApps;
@@ -46,17 +51,25 @@ mod program {
 
 fn main() {
     let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().is_some_and(|argument| argument == vision::decoder::OPTION) {
+    let option = arguments.next();
+    if option.as_ref().is_some_and(|argument| argument == vision::decoder::OPTION) {
         // Nobody listens any more if this fails.
         let _ = vision::decoder::answer(arguments);
+        return;
+    }
+    if option.is_some_and(|argument| argument == keyboard::OPTION) {
+        if let Err(error) = keyboard::run(arguments) {
+            eprintln!("Tabula Keyboard: {error}");
+            std::process::exit(1);
+        }
         return;
     }
     program::app_main();
 }
 
-const HOME_APPS: [(&str, &str, &str); 13] = [
+const HOME_APPS: [(&str, &str, &str); 14] = [
     ("courier", "Courier", "COURIER"),
-    ("browser", "Browser", "BROWSER"),
+    ("browser", "Beacon", "BEACON"),
     ("camera", "Camera", "CAMERA"),
     ("photos", "Vision", "VISION"),
     ("maps", "Maps", "MAPS"),
@@ -68,9 +81,10 @@ const HOME_APPS: [(&str, &str, &str); 13] = [
     ("notes", "Notes", "NOTES"),
     ("calculator", "Calculator", "CALCULATOR"),
     ("settings", "Settings", "SETTINGS"),
+    ("almanac", "Almanac", "ALMANAC"),
 ];
 
-fn home_app_slots() -> [&'static [LiveId]; 13] {
+fn home_app_slots() -> [&'static [LiveId]; 14] {
     [
         ids!(courier_button),
         ids!(browser_button),
@@ -85,12 +99,15 @@ fn home_app_slots() -> [&'static [LiveId]; 13] {
         ids!(notes_button),
         ids!(calculator_button),
         ids!(settings_button),
+        ids!(almanac_button),
     ]
 }
 
 /// The pictures on the slates: how much of the line's colour each point has.
-fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 4] {
+fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 6] {
     [
+        (ids!(almanac_icon), include_bytes!("icons/almanac.png")),
+        (ids!(beacon_icon), include_bytes!("icons/beacon.png")),
         (ids!(courier_icon), include_bytes!("icons/courier.png")),
         (ids!(remus_icon), include_bytes!("icons/remus.png")),
         (ids!(vision_icon), include_bytes!("icons/vision.png")),
@@ -735,6 +752,108 @@ script_mod! {
         }
     }
 
+    let HourRow = View{width: Fill height: 48 flow: Right spacing: 4 align: Align{x: 0.5 y: 0.5}}
+    let HourButton = SlateControl{width: 96 height: Fill draw_text +: {text_style: theme.font_bold{font_size: 14}}}
+    let HourPlace = View{width: Fill height: Fill align: Align{x: 0.5 y: 0.5}}
+    let HourLabel = Label{
+        width: Fit height: Fit text: ""
+        draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 14}}
+    }
+
+    mod.widgets.AlmanacLinkBase = #(almanac::view::AlmanacLink::register_widget(vm))
+
+    let AlmanacText = mod.widgets.Html{
+        width: Fill height: Fit
+        padding: 0
+        font_color: ShellText
+        draw_text +: {color: ShellText}
+        text_style_normal: theme.font_regular{font_size: 13 line_spacing: 1.35}
+        text_style_italic: theme.font_italic{font_size: 13 line_spacing: 1.35}
+        text_style_bold: theme.font_bold{font_size: 13 line_spacing: 1.35}
+        text_style_bold_italic: theme.font_bold_italic{font_size: 13 line_spacing: 1.35}
+        text_style_fixed: theme.font_code{font_size: 13 line_spacing: 1.35}
+        table_cell_layout: Layout{
+            flow: Flow.Right{wrap: true}
+            padding: Inset{left: 0 right: 8 top: 5 bottom: 5}
+        }
+        draw_block +: {
+            line_color: ShellText
+            code_color: RemusPanel
+            table_header_bg_color: ShellBg
+            table_border_color: ShellLine
+        }
+        a := mod.widgets.AlmanacLinkBase{width: Fit height: Fit color: SlateAmber pressed_color: ShellText}
+    }
+
+    let AlmanacItem = View{
+        width: Fill height: Fit flow: Right
+        padding: Inset{top: 2 bottom: 4}
+        marker := AlmanacText{width: 28 font_color: RemusSecondary}
+        body := AlmanacText{}
+    }
+
+    mod.widgets.AlmanacPageBase = #(almanac::view::AlmanacPage::register_widget(vm))
+    mod.widgets.AlmanacPage = set_type_default() do mod.widgets.AlmanacPageBase{
+        width: Fill
+        height: Fill
+        blocks := PortalList{
+            width: Fill
+            height: Fill
+            LargeHeading := View{
+                width: Fill height: Fit flow: Down spacing: 6
+                padding: Inset{top: 18 bottom: 6}
+                body := AlmanacText{text_style_normal: theme.font_bold{font_size: 18}}
+                RoundedView{width: Fill height: 1 draw_bg +: {color: ShellLine border_radius: 0}}
+            }
+            Heading := View{
+                width: Fill height: Fit
+                padding: Inset{top: 12 bottom: 4}
+                body := AlmanacText{text_style_normal: theme.font_bold{font_size: 14}}
+            }
+            TextBlock := View{
+                width: Fill height: Fit
+                padding: Inset{top: 4 bottom: 8}
+                body := AlmanacText{}
+            }
+            Item := AlmanacItem{}
+            InnerItem := AlmanacItem{padding: Inset{left: 24 top: 2 bottom: 4}}
+            InmostItem := AlmanacItem{padding: Inset{left: 48 top: 2 bottom: 4}}
+            Quote := View{
+                width: Fill height: Fit
+                padding: Inset{left: 14 top: 4 bottom: 8}
+                show_bg: true
+                draw_bg +: {
+                    line: uniform(ShellLine)
+                    pixel: fn() {
+                        if self.pos.x * self.rect_size.x < 2.0 {
+                            return self.line
+                        }
+                        return #0000
+                    }
+                }
+                body := AlmanacText{font_color: RemusSecondary}
+            }
+            CodeBlock := RoundedView{
+                width: Fill height: Fit
+                margin: Inset{top: 4 bottom: 8}
+                padding: 10
+                draw_bg +: {color: RemusPanel border_radius: 0}
+                body := AlmanacText{text_style_normal: theme.font_code{font_size: 12 line_spacing: 1.35}}
+            }
+            Pair := View{
+                width: Fill height: Fit
+                body := AlmanacText{}
+            }
+            Record := RoundedView{
+                width: Fill height: Fit
+                margin: Inset{top: 3 bottom: 3}
+                padding: 10
+                draw_bg +: {color: RemusPanel border_radius: 0}
+                body := AlmanacText{}
+            }
+        }
+    }
+
     let SlateBubble = View{
         width: Fill height: Fit
         RoundedView{
@@ -1332,6 +1451,203 @@ script_mod! {
                             }
                         }
 
+                        almanac_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 8
+                            almanac_header := View{
+                                width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                Label{
+                                    width: Fill height: Fit
+                                    text: "TABULA ALMANAC"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                }
+                                almanac_used := Label{
+                                    width: Fit height: Fit text: ""
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+                                }
+                            }
+                            almanac_tabs := View{
+                                width: Fill height: 48 flow: Right
+                                almanac_tab_search := SlateTab{text: "SEARCH"}
+                                almanac_tab_saved := SlateTab{text: "SAVED"}
+                                almanac_tab_packs := SlateTab{text: "PACKS"}
+                            }
+                            almanac_back := SlateTab{
+                                visible: false
+                                align: Align{x: 0.0 y: 0.5}
+                                padding: Inset{left: 12 right: 12}
+                                draw_text +: {text_style: theme.font_bold{font_size: 13} text_overflow: Ellipsis}
+                            }
+                            almanac_search_box := View{
+                                visible: false
+                                width: Fill height: Fit flow: Right align: Align{y: 0.5}
+                                almanac_words := CourierInput{
+                                    width: Fill empty_text: "Search"
+                                    autocorrect: Disabled
+                                    return_key_type: Search
+                                }
+                                almanac_clear := SlateTab{visible: false width: 64 text: "CLEAR"}
+                            }
+                            almanac_note := SlateNote{max_lines: 5 text_overflow: Ellipsis}
+                            almanac_list := mod.widgets.SlateList{visible: false}
+                            almanac_page := mod.widgets.AlmanacPage{visible: false}
+                            almanac_empty := ScrollYView{
+                                width: Fill height: Fill padding: 12
+                                almanac_empty_text := Label{
+                                    width: Fill height: Fit max_lines: 60
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            almanac_plan := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 4
+                                padding: Inset{top: 8 bottom: 8}
+                                almanac_automatic := SlateControl{height: 48 text: "AUTOMATIC UPDATES: ON"}
+                                almanac_planned := View{
+                                    width: Fill height: Fit flow: Down spacing: 4
+                                    almanac_every := SlateControl{height: 48 text: "CHECK EVERY WEEK"}
+                                    almanac_weekday := SlateControl{height: 48 text: "ON SUNDAYS"}
+                                    HourRow{
+                                        almanac_earlier := HourButton{text: "−"}
+                                        HourPlace{almanac_hour := HourLabel{}}
+                                        almanac_later := HourButton{text: "+"}
+                                    }
+                                    almanac_fetch := SlateControl{height: 48 margin: Inset{top: 12} text: "DOWNLOAD: RIGHT AFTER THE CHECK"}
+                                    almanac_fetch_time := HourRow{
+                                        almanac_fetch_earlier := HourButton{text: "−"}
+                                        HourPlace{almanac_fetch_hour := HourLabel{}}
+                                        almanac_fetch_later := HourButton{text: "+"}
+                                    }
+                                }
+                                almanac_plan_text := Label{
+                                    width: Fill height: Fit padding: Inset{top: 14} max_lines: 16
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 12}}
+                                }
+                            }
+                            almanac_updates := SlateTab{visible: false text: "UPDATES"}
+                            almanac_delete := SlateControl{visible: false height: 48 text: "DELETE"}
+                            almanac_main := SlatePrimary{visible: false}
+                            almanac_reading_actions := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                almanac_contents := SlateControl{height: Fill text: "CONTENTS"}
+                                almanac_save := SlateControl{height: Fill text: "SAVE"}
+                                almanac_smaller := SlateControl{height: Fill text: "A −"}
+                                almanac_larger := SlateControl{height: Fill text: "A +"}
+                            }
+                        }
+
+                        beacon_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            View{
+                                width: Fill height: 48 flow: Right align: Align{y: 0.5} spacing: 8
+                                beacon_plain := Label{
+                                    visible: false
+                                    width: Fit height: Fit text: "NOT SECURE"
+                                    draw_text +: {color: SlateAmber text_style: theme.font_bold{font_size: 9}}
+                                }
+                                beacon_words := CourierInput{
+                                    width: Fill empty_text: "Address or search"
+                                    autocapitalize: None
+                                    autocorrect: Disabled
+                                    return_key_type: Go
+                                }
+                                beacon_reload := SlateTab{visible: false width: 64 text: "RELOAD"}
+                            }
+                            beacon_progress := View{
+                                width: Fill height: 2
+                                show_bg: true
+                                draw_bg +: {
+                                    progress: uniform(0.0)
+                                    ink: uniform(SlateAmber)
+                                    track: uniform(ShellLine)
+                                    pixel: fn() {
+                                        if self.pos.x < self.progress {
+                                            return self.ink
+                                        }
+                                        return self.track
+                                    }
+                                }
+                            }
+                            beacon_note := SlateNote{margin: Inset{top: 6 bottom: 6} max_lines: 5 text_overflow: Ellipsis}
+                            beacon_offer := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right align: Align{y: 0.5} spacing: 4
+                                beacon_offer_text := Label{
+                                    width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
+                                    draw_text +: {color: SlateAmber text_style: theme.font_regular{font_size: 11}}
+                                }
+                                beacon_yes := SlateControl{width: 72 height: 40 text: "SAVE"}
+                                beacon_no := SlateControl{width: 64 height: 40 text: "NO"}
+                            }
+                            // The web page lies on this.
+                            beacon_surface := View{visible: false width: Fill height: Fill margin: Inset{left: -16 right: -16}}
+                            beacon_list := mod.widgets.SlateList{visible: false}
+                            beacon_reader := mod.widgets.AlmanacPage{visible: false}
+                            beacon_empty := View{
+                                width: Fill height: Fill padding: 12
+                                beacon_empty_text := Label{
+                                    width: Fill height: Fit max_lines: 20
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            beacon_site := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 4
+                                padding: Inset{top: 8 bottom: 8}
+                                beacon_of_site := View{
+                                    width: Fill height: Fit flow: Down spacing: 4
+                                    beacon_site_name := Label{
+                                        width: Fill height: Fit padding: Inset{top: 4 bottom: 6}
+                                        draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 14}}
+                                    }
+                                    beacon_save := SlateControl{height: 48 text: "SAVE THIS PAGE"}
+                                    beacon_blocking := SlateControl{height: 48 text: "BLOCK ADS AND TRACKERS: ON"}
+                                    beacon_scripts := SlateControl{height: 48 text: "SCRIPTS: ON"}
+                                    beacon_keep := SlateControl{height: 48 text: "STAY SIGNED IN: OFF"}
+                                }
+                                Label{
+                                    width: Fill height: Fit padding: Inset{top: 14 bottom: 6}
+                                    text: "EVERY SITE"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 11}}
+                                }
+                                View{
+                                    width: Fill height: 48 flow: Right spacing: 4 align: Align{x: 0.5 y: 0.5}
+                                    beacon_smaller := SlateControl{height: Fill text: "A −"}
+                                    View{
+                                        width: 72 height: Fill align: Align{x: 0.5 y: 0.5}
+                                        beacon_zoom := Label{
+                                            width: Fit height: Fit text: ""
+                                            draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 12}}
+                                        }
+                                    }
+                                    beacon_larger := SlateControl{height: Fill text: "A +"}
+                                }
+                                beacon_engine := SlateControl{height: 48 text: "SEARCH WITH: DUCKDUCKGO"}
+                                beacon_forget := SlateControl{height: 48 text: "FORGET EVERYTHING NOW"}
+                                beacon_lists := Label{
+                                    width: Fill height: Fit padding: Inset{top: 10} max_lines: 6
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                }
+                            }
+                            beacon_insecure := SlateControl{visible: false height: 48 margin: Inset{bottom: 8} text: "OPEN WITHOUT A SECURE CONNECTION"}
+                            beacon_main := SlatePrimary{visible: false margin: Inset{bottom: 8}}
+                            View{
+                                width: Fill height: 48 flow: Right
+                                beacon_back := SlateTab{text: "←"}
+                                beacon_forward := SlateTab{text: "→"}
+                                beacon_read := SlateTab{text: "READ"}
+                                beacon_pages := SlateTab{text: "PAGES"}
+                                beacon_menu := SlateTab{text: "MORE"}
+                            }
+                        }
+
                         vision_panel := View{
                             visible: false
                             clip_x: false
@@ -1597,6 +1913,16 @@ script_mod! {
                                             }
                                         }
                                     }
+                                    View{width: Fill height: 176 flow: Right spacing: 8
+                                        View{width: Fill height: Fill flow: Overlay
+                                            slate_beacon := PassiveSlate{text: "BEACON\nPrivate web"}
+                                            IconPlace{align: Align{x: 1.0 y: 1.0} padding: Inset{right: 10 bottom: 6} beacon_icon := SlateIcon{width: 96 height: 96}}
+                                        }
+                                        View{width: Fill height: Fill flow: Overlay
+                                            slate_almanac := PassiveSlate{text: "ALMANAC\nOffline"}
+                                            IconPlace{align: Align{x: 1.0 y: 1.0} padding: Inset{right: 10 bottom: 6} almanac_icon := SlateIcon{width: 96 height: 96}}
+                                        }
+                                    }
                                     vision_slate := View{width: Fill height: 180 flow: Overlay
                                         slate_gallery := PassiveSlate{text: "VISION\nPhotos & videos"}
                                         IconPlace{vision_icon := SlateIcon{}}
@@ -1680,7 +2006,7 @@ script_mod! {
                                 app_tiles := View{visible: false width: Fill height: Fit flow: Down spacing: 8
                                 View{width: Fill height: 68 flow: Right spacing: 12
                                     courier_button := UtilityTile{text: "COURIER"}
-                                    browser_button := UtilityTile{text: "BROWSER"}
+                                    browser_button := UtilityTile{text: "BEACON"}
                                     camera_button := UtilityTile{text: "CAMERA"}
                                 }
                                 View{width: Fill height: 68 flow: Right spacing: 12
@@ -1700,7 +2026,7 @@ script_mod! {
                                 }
                                 View{width: Fill height: 68 flow: Right spacing: 12
                                     settings_button := UtilityTile{text: "SETTINGS"}
-                                    View{width: Fill height: Fill}
+                                    almanac_button := UtilityTile{text: "ALMANAC"}
                                     View{width: Fill height: Fill}
                                 }
                                 Label{
@@ -1734,13 +2060,10 @@ script_mod! {
                     }
 
                     keyboard_panel := View{
+                        // The keyboard has a window of its own here, and tells how high.
                         width: Fill
-                        height: 276
-                        flow: Down
-                        padding: Inset{left: 4 right: 4 top: 6 bottom: 4}
-                        spacing: 2
+                        height: 318
                         visible: false
-
                     }
                     keyboard_toolbar := View{
                         width: Fill height: 48 flow: Right spacing: 4
@@ -1780,7 +2103,7 @@ pub struct App {
     #[rust]
     press: Press,
     #[rust]
-    onboard: Onboard,
+    keys: Keyboard,
     #[rust]
     weather_zip: String,
     #[rust]
@@ -1817,6 +2140,10 @@ pub struct App {
     #[rust]
     vision: Vision,
     #[rust]
+    almanac: Almanac,
+    #[rust]
+    beacon: Beacon,
+    #[rust]
     courier: Courier,
     /// Where Back leads from Vision and from contained apps.
     #[rust]
@@ -1849,6 +2176,8 @@ enum AppScreen {
     Weather,
     Zephyr,
     Vision,
+    Almanac,
+    Beacon,
     Courier,
     NativeReader,
 }
@@ -1856,7 +2185,7 @@ enum AppScreen {
 impl AppScreen {
     /// These are part of the shell. They have lists that scroll by themselves.
     fn is_own_app(self) -> bool {
-        matches!(self, Self::Zephyr | Self::Vision | Self::Courier)
+        matches!(self, Self::Zephyr | Self::Vision | Self::Almanac | Self::Beacon | Self::Courier)
     }
 }
 
@@ -1906,7 +2235,7 @@ fn home_slate_size(width: f64) -> f64 {
 }
 
 /// Where a part of the page is, in the pixels of the window.
-fn pixels(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId]) -> onboard::Bounds {
+fn pixels(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId]) -> keyboard::Bounds {
     let area = ui.widget(cx, id).area();
     let rect = area.rect(cx);
     let dpi = cx.get_dpi_factor_of(&area);
@@ -2029,10 +2358,14 @@ impl App {
             .set_visible(cx, false);
         self.ui.widget(cx, ids!(zephyr_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(vision_panel)).set_visible(cx, false);
+        self.ui.widget(cx, ids!(almanac_panel)).set_visible(cx, false);
+        self.ui.widget(cx, ids!(beacon_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(courier_panel)).set_visible(cx, false);
         self.refresh_zephyr_slate(cx);
         self.courier.leave();
         self.refresh_vision_slate(cx);
+        self.refresh_almanac_slate(cx);
+        self.refresh_beacon_slate(cx);
         self.refresh_courier_slate(cx);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: true});
@@ -2104,6 +2437,12 @@ impl App {
             .widget(cx, ids!(vision_panel))
             .set_visible(cx, screen == AppScreen::Vision);
         self.ui
+            .widget(cx, ids!(almanac_panel))
+            .set_visible(cx, screen == AppScreen::Almanac);
+        self.ui
+            .widget(cx, ids!(beacon_panel))
+            .set_visible(cx, screen == AppScreen::Beacon);
+        self.ui
             .widget(cx, ids!(courier_panel))
             .set_visible(cx, screen == AppScreen::Courier);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
@@ -2172,6 +2511,70 @@ impl App {
     fn refresh_vision_slate(&mut self, cx: &mut Cx) {
         let text = self.vision.slate();
         self.ui.button(cx, ids!(slate_gallery)).set_text(cx, &text);
+    }
+
+    fn open_almanac(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let data = self.store()?.root().to_path_buf();
+        self.show_workspace(cx, AppScreen::Almanac);
+        self.almanac.open(cx, &self.ui, &data);
+        self.ui.redraw(cx);
+        Ok(())
+    }
+
+    fn refresh_almanac_slate(&mut self, cx: &mut Cx) {
+        let text = self.almanac.slate();
+        self.ui.button(cx, ids!(slate_almanac)).set_text(cx, &text);
+    }
+
+    fn poll_almanac(&mut self, cx: &mut Cx) {
+        if self.almanac.poll(cx, &self.ui) {
+            self.refresh_almanac_slate(cx);
+        }
+    }
+
+    fn open_beacon(&mut self, cx: &mut Cx) {
+        self.show_workspace(cx, AppScreen::Beacon);
+        self.beacon.open(cx, &self.ui);
+        self.ui.redraw(cx);
+    }
+
+    fn refresh_beacon_slate(&mut self, cx: &mut Cx) {
+        let text = self.beacon.slate();
+        self.ui.button(cx, ids!(slate_beacon)).set_text(cx, &text);
+    }
+
+    fn poll_beacon(&mut self, cx: &mut Cx) {
+        if self.beacon.poll(cx, &self.ui) {
+            self.refresh_beacon_slate(cx);
+        }
+        self.grant_beacon_wishes(cx);
+    }
+
+    fn grant_beacon_wishes(&mut self, cx: &mut Cx) {
+        for wish in self.beacon.take_wishes() {
+            match wish {
+                beacon::Wish::Show => {
+                    if self.current_screen != AppScreen::Beacon {
+                        let place = self.place(cx);
+                        self.origins.opened_from(place);
+                    }
+                    self.open_beacon(cx);
+                }
+                beacon::Wish::Back => {
+                    if self.current_screen == AppScreen::Beacon {
+                        self.navigate_back(cx);
+                    }
+                }
+                beacon::Wish::OpenFile { path, kind } => {
+                    if let Err(error) = self.open_file(cx, kind, path) {
+                        self.beacon.say(format!("The file is in Downloads. {error}"));
+                        self.open_beacon(cx);
+                    } else {
+                        self.origins.opened_from(Some(Origin::Beacon));
+                    }
+                }
+            }
+        }
     }
 
     fn poll_vision(&mut self, cx: &mut Cx) {
@@ -2259,6 +2662,15 @@ impl App {
         if self.current_screen == AppScreen::Zephyr && self.zephyr.back(cx, &self.ui) {
             return;
         }
+        if self.current_screen == AppScreen::Almanac && self.almanac.back(cx, &self.ui) {
+            return;
+        }
+        if self.current_screen == AppScreen::Beacon {
+            if !self.beacon.back(cx, &self.ui) {
+                self.go_back(cx);
+            }
+            return;
+        }
         if self.current_screen == AppScreen::Vision {
             if !self.vision.back(cx, &self.ui) {
                 self.go_back(cx);
@@ -2278,6 +2690,7 @@ impl App {
     fn place(&mut self, cx: &mut Cx) -> Option<Origin> {
         match self.current_screen {
             AppScreen::Courier => Some(Origin::Courier),
+            AppScreen::Beacon => Some(Origin::Beacon),
             AppScreen::NativeReader => self.native_apps.foreground().map(Origin::App),
             _ if self.ui.widget(cx, ids!(power_settings)).visible() => Some(Origin::Settings),
             _ => None,
@@ -2289,6 +2702,7 @@ impl App {
         while let Some(origin) = self.origins.take() {
             match origin {
                 Origin::Courier => return self.open_courier(cx, None),
+                Origin::Beacon => return self.open_beacon(cx),
                 Origin::Settings => return self.open_power_settings(cx),
                 Origin::App(kind) => match self.native_apps.show(kind) {
                     Ok(()) => return self.show_native_app(cx),
@@ -2352,7 +2766,7 @@ impl App {
         }
     }
 
-    fn pixels(&self, cx: &mut Cx, id: &[LiveId]) -> onboard::Bounds {
+    fn pixels(&self, cx: &mut Cx, id: &[LiveId]) -> keyboard::Bounds {
         pixels(&self.ui, cx, id)
     }
 
@@ -2877,6 +3291,23 @@ impl App {
             self.open_zephyr(cx);
             return;
         }
+        if app_id == "browser" {
+            if let Err(error) = self.record_app_usage(app_id) {
+                log!("mobile-os-shell: {error}");
+            }
+            self.origins.clear();
+            self.open_beacon(cx);
+            return;
+        }
+        if app_id == "almanac" {
+            if let Err(error) = self.record_app_usage(app_id) {
+                log!("mobile-os-shell: {error}");
+            }
+            if let Err(error) = self.open_almanac(cx) {
+                self.ui.label(cx, ids!(utility_status)).set_text(cx, &format!("{name} unavailable: {error}"));
+            }
+            return;
+        }
         if app_id == "photos" || app_id == "camera" {
             if let Err(error) = self.record_app_usage(app_id) {
                 log!("mobile-os-shell: {error}");
@@ -3057,7 +3488,6 @@ impl MatchEvent for App {
         }
         self.keyboard_tick = Some(cx.start_interval(0.15));
         self.keyboard_layout(cx);
-        self.ensure_keyboard(cx);
         match DataStore::from_environment() {
             Ok(store) => {
                 match store.read_state("battery-percentage")
@@ -3108,6 +3538,11 @@ impl MatchEvent for App {
                     self.ui.widget(cx, ids!(first_run)).set_visible(cx, needed);
                 }
                 self.zephyr.load_settings(&store);
+                self.almanac.load(store.root());
+                self.beacon.load(store.root());
+                if let Err(error) = self.beacon.listen() {
+                    log!("mobile-os-shell: {error}");
+                }
                 if let Err(error) = self.vision.listen() {
                     log!("mobile-os-shell: {error}");
                 }
@@ -3133,6 +3568,7 @@ impl MatchEvent for App {
                 }
             }
         }
+        self.ensure_keyboard(cx);
         self.refresh_app_tiles(cx);
         self.update_font_sizes(cx);
         self.update_clock(cx);
@@ -3149,6 +3585,13 @@ impl MatchEvent for App {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         if self.zephyr.handle_actions(cx, &self.ui, actions, self.store.as_ref()) {
             self.refresh_zephyr_slate(cx);
+        }
+        if self.current_screen == AppScreen::Almanac {
+            self.almanac.handle_actions(cx, &self.ui, actions);
+        }
+        if self.current_screen == AppScreen::Beacon {
+            self.beacon.handle_actions(cx, &self.ui, actions);
+            self.grant_beacon_wishes(cx);
         }
         if self.current_screen == AppScreen::Vision {
             self.vision.handle_actions(cx, &self.ui, actions);
@@ -3285,6 +3728,8 @@ impl MatchEvent for App {
             (ids!(slate_weather), "Weather", "weather"),
             (ids!(slate_audio), "Zephyr", "music"),
             (ids!(slate_settings), "Settings", "settings"),
+            (ids!(slate_almanac), "Almanac", "almanac"),
+            (ids!(slate_beacon), "Beacon", "browser"),
             (ids!(slate_gallery), "Vision", "photos"),
         ] {
             if self.ui.button(cx, button).clicked(actions) {
@@ -3439,6 +3884,10 @@ impl AppMain for App {
             self.poll_zephyr(cx);
             self.poll_vision(cx);
             self.vision.tick(cx, &self.ui);
+            self.poll_almanac(cx);
+            self.almanac.tick(cx, &self.ui);
+            self.poll_beacon(cx);
+            self.beacon.tick(cx, &self.ui);
             self.poll_courier(cx);
             self.courier.tick(cx, &self.ui, self.current_screen == AppScreen::Courier);
             self.zephyr.tick(cx, &self.ui, self.current_screen == AppScreen::Zephyr);
@@ -3458,6 +3907,8 @@ impl AppMain for App {
             self.refresh_settings_slate(cx);
             self.poll_zephyr(cx);
             self.poll_vision(cx);
+            self.poll_almanac(cx);
+            self.poll_beacon(cx);
             self.poll_courier(cx);
         }
         self.ui.handle_event(cx, event, &mut Scope::empty());
@@ -3469,6 +3920,19 @@ impl AppMain for App {
                 self.refresh_zephyr_slate(cx);
             }
         }
+        if self.current_screen == AppScreen::Almanac {
+            self.almanac.handle_event(cx, &self.ui, event);
+        } else if self.almanac.is_open() {
+            self.almanac.leave();
+        }
+        if self.current_screen == AppScreen::Beacon {
+            self.beacon.handle_event(cx, &self.ui, event);
+            let surface = self.pixels(cx, ids!(beacon_surface));
+            self.beacon.follow_surface(surface);
+        } else if self.beacon.is_open() {
+            // The page must not lie on what is shown now.
+            self.beacon.leave();
+        }
         if self.current_screen == AppScreen::Vision {
             self.vision.handle_event(cx, &self.ui, event);
             self.grant_vision_wishes(cx);
@@ -3477,7 +3941,7 @@ impl AppMain for App {
             self.vision.leave(cx, &self.ui);
         }
         self.update_native_surface(cx);
-        self.update_onboard(cx);
+        self.update_keys(cx);
         if matches!(
             event,
             Event::MouseDown(_) | Event::TouchUpdate(_) | Event::KeyFocus(_)
@@ -3493,7 +3957,7 @@ impl AppMain for App {
                 _ => None,
             };
             if self.current_screen != AppScreen::NativeReader && point.is_some() {
-                for id in shell_text_inputs() {
+                for (id, _) in shell_text_inputs() {
                     let widget = self.ui.widget(cx, id);
                     if point.is_some_and(|point| widget.point_hits_area(cx, point)) {
                         self.ui.text_input(cx, id).take_key_focus(cx);
@@ -3512,6 +3976,9 @@ impl AppMain for App {
         {
             if self.current_screen == AppScreen::Courier {
                 self.courier.finish_focus(cx, &self.ui);
+            }
+            if self.current_screen == AppScreen::Beacon {
+                self.beacon.finish_focus(cx, &self.ui);
             }
             self.update_keyboard_focus(cx);
         }
@@ -3816,60 +4283,55 @@ fn format_timer(seconds: u64) -> String {
 
 impl App {
     fn ensure_keyboard(&mut self, cx: &mut Cx) {
-        #[cfg(target_os = "linux")]
-        if let Err(error) = self.onboard.start() {
+        // Without storage it can still type, and remembers until the phone is switched off.
+        let folder = self.store().map(|store| store.root().to_path_buf()).or_else(|_| folders::runtime_folder());
+        if let Err(error) = folder.and_then(|folder| self.keys.start(&folder.join("keyboard"))) {
             log!("mobile-os-shell: keyboard unavailable: {error}");
             self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = cx;
     }
 
     fn keyboard_layout(&mut self, cx: &mut Cx) {
-        self.ui
-            .widget(cx, ids!(keyboard_panel))
-            .set_visible(cx, self.keyboard.visible && self.onboard.ready());
-        self.ui
-            .widget(cx, ids!(keyboard_toggle))
-            .set_visible(cx, cfg!(target_os = "linux"));
-        self.ui
-            .widget(cx, ids!(keyboard_hide))
-            .set_visible(cx, self.onboard.ready());
+        let panel = self.ui.view(cx, ids!(keyboard_panel));
+        let width = self.ui.window(cx, ids!(main_window)).get_inner_size(cx).x;
+        let mut walk = panel.walk(cx);
+        walk.height = Size::Fixed(self.keys.height(width));
+        panel.set_walk(cx, walk);
+        panel.set_visible(cx, self.keyboard.visible && self.keys.ready());
+        self.ui.widget(cx, ids!(keyboard_hide)).set_visible(cx, self.keys.ready());
         self.ui.redraw(cx);
     }
 
-    fn update_onboard(&mut self, cx: &mut Cx) {
-        let was_ready = self.onboard.ready();
-        if let Some(reason) = self.onboard.poll() {
-            log!("mobile-os-shell: keyboard unavailable: {reason}");
-            // The next tap on Keyboard or on a field starts it again.
-            self.keyboard.hide();
-        }
-        if self.onboard.take_hidden() {
-            self.keyboard.hide();
+    fn update_keys(&mut self, cx: &mut Cx) {
+        let was_ready = self.keys.ready();
+        if self.keys.poll() {
+            if was_ready && !self.keys.ready() {
+                // The next tap on Keyboard or on a field starts it again.
+                self.keyboard.hide();
+            }
             self.keyboard_layout(cx);
         }
-        if was_ready != self.onboard.ready() {
-            self.keyboard_layout(cx);
-        }
-        if !self.onboard.ready() {
+        if !self.keys.ready() {
             return;
         }
         let drawn = !self.ui.widget(cx, ids!(keyboard_panel)).area().is_empty();
         let bounds = (self.keyboard.visible && drawn).then(|| self.pixels(cx, ids!(keyboard_panel)));
-        self.onboard.place(bounds);
+        self.keys.place(bounds);
     }
 
     fn update_keyboard_focus(&mut self, cx: &mut Cx) {
-        let mut target = String::new();
+        let mut target = None;
         if self.current_screen == AppScreen::NativeReader {
             if let Some(path) = self.native_apps.input_path() {
                 match fs::read_to_string(path) {
-                    Ok(state) => match onboard::NativeInputFocus::parse(&state) {
+                    Ok(state) => match keyboard::NativeInputFocus::parse(&state) {
                         Ok(focus) => {
-                            if focus.editable {
-                                target = format!("native-{}", focus.serial);
-                            }
+                            target = focus.editable.then(|| Target {
+                                name: format!("native-{}", focus.serial),
+                                kind: if focus.kind == "private" { "text" } else { focus.kind },
+                                empty: focus.empty,
+                                learn: focus.kind == "text",
+                            });
                         }
                         Err(error) => log!("mobile-os-shell: keyboard: {error}"),
                     },
@@ -3879,44 +4341,29 @@ impl App {
                     }
                 }
             }
+        } else if let Some(field) = self.beacon.field().filter(|_| self.current_screen == AppScreen::Beacon) {
+            target = Some(field);
         } else {
-            for id in shell_text_inputs() {
+            for (id, kind) in shell_text_inputs() {
                 let widget = self.ui.widget(cx, id);
                 if !widget.area().is_empty() && widget.key_focus(cx) {
-                    target = format!("{:?}", widget.widget_uid());
-                    if self.keyboard.visible && self.onboard.ready() {
-                        let scroll = if self.ui.widget(cx, ids!(power_settings)).visible() {
-                            self.ui.view(cx, ids!(apps_scroll))
-                        } else {
-                            self.ui.view(cx, ids!(shell_content_scroll))
-                        };
-                        let viewport = scroll.area().rect(cx);
-                        let rect = widget.area().rect(cx);
-                        if let Some(extent) = scroll.scroll_extent() {
-                            let delta = if rect.pos.y + rect.size.y
-                                > viewport.pos.y + viewport.size.y - 12.0
-                            {
-                                rect.pos.y + rect.size.y - (viewport.pos.y + viewport.size.y - 12.0)
-                            } else if rect.pos.y < viewport.pos.y + 12.0 {
-                                rect.pos.y - viewport.pos.y - 12.0
-                            } else {
-                                0.0
-                            };
-                            if delta.abs() > 0.5 {
-                                scroll.set_scroll_pos(
-                                    cx,
-                                    dvec2(0.0, (extent.pos.y + delta).max(0.0)),
-                                );
-                            }
-                        }
+                    target = Some(Target {
+                        name: format!("{:?}", widget.widget_uid()),
+                        kind,
+                        empty: self.ui.text_input(cx, id).text().is_empty(),
+                        learn: matches!(kind, "text" | "names" | "search"),
+                    });
+                    if self.keyboard.visible && self.keys.ready() {
+                        self.show_field(cx, &widget);
                     }
                     break;
                 }
             }
         }
         let previous = self.keyboard.visible;
-        let changed_target = self.keyboard.target != target;
-        self.keyboard.follow(target);
+        let name = target.as_ref().map_or(String::new(), |target| target.name.clone());
+        let changed_target = self.keyboard.target != name;
+        self.keyboard.follow(name);
         if self.keyboard.visible && changed_target {
             self.ensure_keyboard(cx);
         }
@@ -3926,7 +4373,33 @@ impl App {
             }
             self.keyboard_layout(cx);
         }
+        if self.keyboard.visible {
+            // Called up without a field, it types what it is told.
+            let unknown = Target { name: String::new(), kind: "plain", empty: false, learn: false };
+            self.keys.follow(target.unwrap_or(unknown));
+        }
         self.update_keyboard_content_height(cx);
+    }
+
+    /// Scrolls the page so that the keyboard does not cover the field.
+    fn show_field(&mut self, cx: &mut Cx, widget: &WidgetRef) {
+        let scroll = if self.ui.widget(cx, ids!(power_settings)).visible() {
+            self.ui.view(cx, ids!(apps_scroll))
+        } else {
+            self.ui.view(cx, ids!(shell_content_scroll))
+        };
+        let (viewport, rect) = (scroll.area().rect(cx), widget.area().rect(cx));
+        let Some(extent) = scroll.scroll_extent() else { return };
+        let delta = if rect.pos.y + rect.size.y > viewport.pos.y + viewport.size.y - 12.0 {
+            rect.pos.y + rect.size.y - (viewport.pos.y + viewport.size.y - 12.0)
+        } else if rect.pos.y < viewport.pos.y + 12.0 {
+            rect.pos.y - viewport.pos.y - 12.0
+        } else {
+            0.0
+        };
+        if delta.abs() > 0.5 {
+            scroll.set_scroll_pos(cx, dvec2(0.0, (extent.pos.y + delta).max(0.0)));
+        }
     }
 
     fn handle_keyboard_actions(&mut self, cx: &mut Cx, actions: &Actions) {
@@ -3934,7 +4407,7 @@ impl App {
             self.navigate_home(cx);
         }
         if self.ui.button(cx, ids!(keyboard_back)).clicked(actions) {
-            if self.keyboard.visible && self.onboard.ready() {
+            if self.keyboard.visible && self.keys.ready() {
                 self.keyboard.hide();
                 self.keyboard_layout(cx);
             } else {
@@ -4000,31 +4473,34 @@ fn settings_buttons() -> [SettingsButton; 22] {
     ]
 }
 
-fn shell_text_inputs() -> [&'static [LiveId]; 23] {
+/// The text fields of the shell, with what the keyboard should be like.
+fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 25] {
     [
-        ids!(calendar_event_when_input),
-        ids!(calendar_event_title_input),
-        ids!(timer_seconds_input),
-        ids!(clock_alarm_input),
-        ids!(weather_input),
-        ids!(settings_ssid),
-        ids!(settings_wifi_password),
-        ids!(settings_bluetooth_address),
-        ids!(settings_apn),
-        ids!(settings_brightness),
-        ids!(settings_volume),
-        ids!(courier_search),
-        ids!(courier_number),
-        ids!(courier_text),
-        ids!(courier_to),
-        ids!(courier_subject),
-        ids!(courier_body),
-        ids!(person_name),
-        ids!(person_phone),
-        ids!(person_other_phone),
-        ids!(person_email),
-        ids!(person_other_email),
-        ids!(person_note),
+        (ids!(calendar_event_when_input), "number"),
+        (ids!(calendar_event_title_input), "text"),
+        (ids!(timer_seconds_input), "number"),
+        (ids!(clock_alarm_input), "number"),
+        (ids!(weather_input), "number"),
+        (ids!(settings_ssid), "plain"),
+        (ids!(settings_wifi_password), "password"),
+        (ids!(settings_bluetooth_address), "plain"),
+        (ids!(settings_apn), "plain"),
+        (ids!(settings_brightness), "number"),
+        (ids!(settings_volume), "number"),
+        (ids!(courier_search), "search"),
+        (ids!(almanac_words), "search"),
+        (ids!(beacon_words), "url"),
+        (ids!(courier_number), "names"),
+        (ids!(courier_text), "text"),
+        (ids!(courier_to), "email"),
+        (ids!(courier_subject), "text"),
+        (ids!(courier_body), "text"),
+        (ids!(person_name), "names"),
+        (ids!(person_phone), "phone"),
+        (ids!(person_other_phone), "phone"),
+        (ids!(person_email), "email"),
+        (ids!(person_other_email), "email"),
+        (ids!(person_note), "text"),
     ]
 }
 
@@ -4035,7 +4511,7 @@ impl App {
                 .into_iter()
                 .any(|id| {
                     if id == ids!(keyboard_panel)
-                        && !(self.keyboard.visible && self.onboard.ready())
+                        && !(self.keyboard.visible && self.keys.ready())
                     {
                         return false;
                     }
@@ -4079,10 +4555,10 @@ impl App {
         let content = self.ui.view(cx, ids!(main_content));
         let mut walk = content.walk(cx);
         let preserve_form = self.keyboard.visible
-            && self.onboard.ready()
+            && self.keys.ready()
             && !matches!(
                 self.current_screen,
-                AppScreen::Home | AppScreen::NativeReader | AppScreen::Courier
+                AppScreen::Home | AppScreen::NativeReader | AppScreen::Courier | AppScreen::Beacon
             );
         let height = if preserve_form {
             Size::Fixed(

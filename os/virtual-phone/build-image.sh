@@ -31,10 +31,14 @@ if ! grep -a -q '/usr/local/lib/mobile-os-shell/assets' "$binary"; then
     echo "error: rebuild with MAKEPAD_PACKAGE_DIR=/usr/local/lib/mobile-os-shell/assets cargo build" >&2
     exit 1
 fi
-for app in Xorg xinit openbox dunst xdotool wmctrl onboard paplay nmcli bluetoothctl mmcli blueman-manager thunar gnome-maps \
-    gnote gnome-calculator epiphany gnome-control-center gnome-calendar gnome-clocks gnome-weather; do
+for app in Xorg xinit openbox dunst xdotool wmctrl paplay nmcli bluetoothctl mmcli blueman-manager thunar gnome-maps \
+    gnote gnome-calculator gnome-control-center gnome-calendar gnome-clocks gnome-weather; do
     command -v "$app" >/dev/null || { echo "error: missing app/runtime $app" >&2; exit 1; }
 done
+/usr/bin/python3 -c 'import gi; gi.require_version("WebKit2", "4.1")' || {
+    echo "error: Beacon requires WebKitGTK 4.1 with its Python bindings (gir1.2-webkit2-4.1)" >&2
+    exit 1
+}
 [[ -x /usr/bin/paplay ]] || { echo "error: /usr/bin/paplay is missing (pulseaudio-utils)" >&2; exit 1; }
 [[ -r /usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga ]] || {
     echo "error: Clock alert sound is missing (sound-theme-freedesktop)" >&2
@@ -66,7 +70,7 @@ system_paths=(usr bin sbin lib)
 tar -C / --exclude=usr/local --exclude=usr/src -cf - "${system_paths[@]}" \
     | tar -C "$root" -xf -
 for path in alternatives ld.so.conf ld.so.conf.d ld.so.cache pam.d security \
-    dbus-1 fonts X11 xdg gtk-2.0 gtk-3.0 onboard pulse alsa \
+    dbus-1 fonts X11 xdg gtk-2.0 gtk-3.0 pulse alsa \
     login.defs nsswitch.conf protocols services shells; do
     if [[ -e /etc/$path ]]; then
         mkdir -p "$root/etc"

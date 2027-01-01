@@ -13,28 +13,6 @@ host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
 
 class NativeAppHostTests(unittest.TestCase):
-    def test_browser_entry_is_not_dismissed_by_its_web_view_receiving_focus(self):
-        panel, entry = Mock(), Mock()
-        panel.get_role.return_value = host.Atspi.Role.PANEL
-        panel.get_process_id.return_value = 10
-        entry.get_process_id.return_value = 11
-        entry.get_state_set.return_value.contains.return_value = True
-        self.assertTrue(host.browser_panel_focus(panel, entry))
-        entry.get_state_set.return_value.contains.return_value = False
-        self.assertFalse(host.browser_panel_focus(panel, entry))
-        self.assertFalse(host.browser_panel_focus(panel, None))
-
-    def test_browser_field_reselection_and_clipping_use_logical_pixels(self):
-        editor = Mock()
-        editor.get_component_iface.return_value.get_extents.return_value = Mock(
-            x=16, y=741, width=432, height=46)
-        with patch.dict(os.environ, GDK_SCALE="3"):
-            scale, full = host.browser_viewport((0, 9, 1440, 3015))
-            _, reduced = host.browser_viewport((0, 9, 1440, 2271))
-        self.assertTrue(host.editable_contains_point(editor, 450 // scale, (2320 - 9) // scale))
-        self.assertGreater(full, 787)
-        self.assertLess(reduced, 741)
-
     def test_dialog_keeps_its_size_until_the_keyboard_reduces_available_space(self):
         bounds = (0, 9, 480, 860)
         self.assertEqual(host.client_bounds(bounds), (0, 0, 480, 860))
@@ -276,6 +254,40 @@ class NativeAppHostTests(unittest.TestCase):
         self.assertIs(host.editable_at_point(window, 290, 105), editor)
         self.assertIsNone(host.editable_at_point(window, 290, 200))
 
+    def accessible(self, *states, children=(), height=0):
+        node = Mock()
+        node.get_state_set.return_value.contains.side_effect = lambda state: state in states
+        node.get_child_count.return_value = len(children)
+        node.get_child_at_index.side_effect = children.__getitem__
+        node.get_component_iface.return_value.get_extents.return_value.height = height
+        return node
+
+    def test_a_tap_finds_the_text_that_already_has_the_cursor_in_gtk_4(self):
+        state = host.Atspi.StateType
+        text = self.accessible(state.EDITABLE, state.FOCUSED, state.MULTI_LINE, height=900)
+        other = self.accessible(state.EDITABLE, state.MULTI_LINE, height=900)
+        app = self.accessible(children=[self.accessible(children=[other]), self.accessible(children=[text])])
+        self.assertIs(host.waiting_text(app, 900), text)
+        self.assertIsNone(host.waiting_text(app, 950))  # on the buttons above it
+        line = self.accessible(state.EDITABLE, state.FOCUSED, height=900)
+        self.assertIsNone(host.waiting_text(self.accessible(children=[line]), 20))
+
+    def test_the_keyboard_learns_what_a_field_is_for(self):
+        state, role = host.Atspi.StateType, host.Atspi.Role
+        for of, states, description, length, expected in (
+            (role.TEXT, (state.MULTI_LINE,), "", 3, ("text", False)),
+            (role.ENTRY, (), "", 0, ("search", True)),
+            (role.ENTRY, (state.MULTI_LINE,), host.PRIVATE, 0, ("private", True)),
+            (role.PASSWORD_TEXT, (), host.PRIVATE, 0, ("password", False)),
+        ):
+            editor = self.accessible(*states)
+            editor.get_role.return_value = of
+            editor.get_description.return_value = description
+            editor.get_text_iface.return_value.get_character_count.return_value = length
+            self.assertEqual(host.field_kind(editor), expected)
+        editor.get_role.side_effect = host.GLib.Error("gone")
+        self.assertEqual(host.field_kind(editor), ("password", False))
+
     def test_pointer_hit_testing_stops_at_noneditable_leaves(self):
         node = Mock()
         node.get_state_set.return_value.contains.return_value = False
@@ -369,7 +381,6 @@ class NativeAppHostTests(unittest.TestCase):
 
     def test_client_apps_use_no_shell(self):
         self.assertEqual(host.client_command_for("files"), ["thunar", str(Path.home())])
-        self.assertEqual(host.client_command_for("browser"), ["epiphany"])
         self.assertEqual(host.client_command_for("remus"), ["tabula-remus"])
         for kind in host.CLIENT_APPS:
             command = host.client_command_for(kind)

@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 use crate::folders::runtime_folder;
-use crate::onboard::Bounds;
+use crate::keyboard::Bounds;
 #[cfg(target_os = "linux")]
 use makepad_widgets::{log, SignalToUI};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,6 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 #[cfg(any(target_os = "linux", test))]
 pub fn client_for_app(app_id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match app_id {
-        "browser" => Some(("browser", "GNOME Web", "epiphany")),
         "files" => Some(("files", "Thunar", "thunar")),
         "maps" => Some(("maps", "GNOME Maps", "gnome-maps")),
         "notes" => Some(("notes", "Gnote", "gnote")),
@@ -586,8 +585,8 @@ mod tests {
             Some(("remus", "Remus", "tabula-remus"))
         );
         assert_eq!(
-            client_for_app("browser"),
-            Some(("browser", "GNOME Web", "epiphany"))
+            client_for_app("notes"),
+            Some(("notes", "Gnote", "gnote"))
         );
         for app in [
             "files",
@@ -601,7 +600,7 @@ mod tests {
         ] {
             assert!(client_for_app(app).is_some(), "{app} needs a client");
         }
-        for native in ["phone", "connectivity", "music", "courier", "photos", "camera"] {
+        for native in ["phone", "connectivity", "music", "courier", "photos", "camera", "almanac", "browser"] {
             assert_eq!(client_for_app(native), None);
         }
     }
@@ -684,7 +683,7 @@ mod surface_tests {
         let (mut apps, _ends) = running(&directory, &["notes"]);
         apps.show("notes").unwrap();
         apps.request_close().unwrap();
-        std::fs::write(directory.join("notes.show"), "browser").unwrap();
+        std::fs::write(directory.join("notes.show"), "maps").unwrap();
         apps.hide().unwrap();
         assert!(directory.join("notes.hidden").exists());
         apps.show("notes").unwrap();
@@ -734,11 +733,11 @@ mod surface_tests {
     #[cfg(target_os = "linux")]
     fn a_link_brings_the_app_that_opens_it_forward() {
         let directory = folder("link");
-        let (mut apps, _ends) = running(&directory, &["browser", "notes"]);
+        let (mut apps, _ends) = running(&directory, &["maps", "notes"]);
         apps.show("notes").unwrap();
         assert_eq!(apps.take_wanted(), None);
         let note = directory.join("notes.show");
-        for (kind, wanted) in [("browser", Some("browser")), ("maps", None), ("notes", None)] {
+        for (kind, wanted) in [("maps", Some("maps")), ("files", None), ("notes", None)] {
             std::fs::write(&note, kind).unwrap();
             assert_eq!(apps.take_wanted(), wanted, "{kind}");
             assert!(!note.exists());
@@ -770,17 +769,17 @@ mod surface_tests {
         let directory = folder("inside");
         let (apps, _ends) = running(&directory, &["calendar", "notes"]);
         std::fs::write(directory.join("calendar.holds"), "online-accounts").unwrap();
-        std::fs::write(directory.join("notes.holds"), "browser
+        std::fs::write(directory.join("notes.holds"), "files
 maps").unwrap();
         let held = |host, name: &str| Some((host, Some(name.to_string())));
-        assert_eq!(apps.running("browser"), held("notes", "browser"));
+        assert_eq!(apps.running("files"), held("notes", "files"));
         assert_eq!(apps.running("maps"), held("notes", "maps"));
         assert_eq!(apps.running("settings"), held("calendar", "online-accounts"));
         assert_eq!(apps.running("notes"), Some(("notes", None)));
-        assert_eq!(apps.running("files"), None);
+        assert_eq!(apps.running("calculator"), None);
         // It has been closed there.
         std::fs::write(directory.join("notes.holds"), "").unwrap();
-        assert_eq!(apps.running("browser"), None);
+        assert_eq!(apps.running("files"), None);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

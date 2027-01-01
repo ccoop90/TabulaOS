@@ -14,7 +14,7 @@ mod stills;
 mod trash;
 
 use crate::list::{choose_tab, count, pointer, scrub, show_note, Place, Pointer, Scrub};
-use crate::onboard::Bounds;
+use crate::keyboard::Bounds;
 use crate::service::Service;
 use decoder::Decoded;
 use grid::{lines, Tile, VisionGrid};
@@ -191,7 +191,7 @@ impl Vision {
     pub fn listen(&mut self) -> Result<(), String> {
         #[cfg(unix)]
         {
-            self.door = Some(door::listen()?);
+            self.door = Some(crate::door::listen("vision", door::file_in)?);
         }
         Ok(())
     }

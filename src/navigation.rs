@@ -6,6 +6,7 @@ use makepad_widgets::{dvec2, Event};
 /// Where something was opened from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
+    Beacon,
     Courier,
     Settings,
     /// A contained app, by its kind.

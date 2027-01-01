@@ -21,7 +21,7 @@ works on the OnePlus 12.
 | Userspace | Native Linux; no Android framework, Android apps, or Android system services |
 | Phone rootfs | Ubuntu 24.04 packages, started by TabulaOS's own `/init` (`os/oneplus12/native-init.c`) instead of systemd. `build-rootfs.sh` makes a Debian trixie archive with systemd, which has not run on the phone |
 | Kernel | Android-derived 6.1 kernel with the phone's own driver modules |
-| Display session | X11 with Openbox for the contained native apps and Onboard keyboard, 1440 x 3168 at 90 Hz on the phone, drawn by the processor (Mesa llvmpipe), and only where something has changed. Cage-only Wayland does not support this integration |
+| Display session | X11 with Openbox for the contained native apps and the keyboard, 1440 x 3168 at 90 Hz on the phone, drawn by the processor (Mesa llvmpipe), and only where something has changed. Cage-only Wayland does not support this integration |
 | Audio and connectivity services | PulseAudio, NetworkManager and ModemManager work on the phone. BlueZ has not been tried there |
 | Test environment | ARM64 QEMU virtual phone, exercised at 448 x 1000; emulated hardware is not evidence of physical-phone compatibility |
 
@@ -57,7 +57,15 @@ and platform-native system permission dialogs.
   2026-12-29 or later it also lights a dark screen. Nothing rings while the
   phone is off. What was due then is shown after the start, without sound. All
   of this was tested on a PC only.
-- Onboard supplies the on-screen keyboard in the X11 session; physical
+- The on-screen keyboard is the shell's own. It corrects slips, offers words while
+  typing and after a word, reads words drawn with a finger, and has emoji, a number
+  page, accents and signs under long presses, keys for editing text, and its own
+  settings. Backspace right after a correction takes it back, and the keyboard then
+  leaves that word alone. It knows English only, and nothing is ever sent anywhere.
+  It learns words from text fields, except for passwords, addresses and numbers, web pages
+  and Remus messages; FORGET MY WORDS deletes them. In a test with simulated fingers
+  that miss the middle of the keys by a quarter of a key, 503 of 520 words came out as
+  meant, and 63 of 64 common misspellings were repaired. Physical
   keyboard input is available for shell fields. When the native app viewport
   shrinks, the host attempts to reveal a clipped focused field through its
   accessibility bridge. This depends on the app exposing usable scrolling.
@@ -82,8 +90,9 @@ client reports an error instead of falling back to an Android app.
 | Function | Client |
 |---|---|
 | Phone, messages, email, contacts | Tabula Courier, built into the shell |
-| Web browser | GNOME Web (Epiphany) |
+| Web browser | Tabula Beacon, built into the shell; WebKitGTK draws the pages |
 | Camera, photos, videos | Tabula Vision, built into the shell |
+| Offline knowledge | Tabula Almanac, built into the shell |
 | Music | Tabula Zephyr, built into the shell. Plays MP3, FLAC and Ogg Vorbis files from the `Music` folder; other formats are counted but not played. The OnePlus 12 speaker starts with the phone |
 | Maps | GNOME Maps |
 | Files | Thunar |
@@ -186,6 +195,66 @@ shows what the camera sees in a window of its own over the page, so the shell do
 to paint it. **On the OnePlus 12 the front camera and the main back camera work in Vision**
 (see [the cameras](oneplus-12-linux-bringup.md#the-cameras)). There is no flash, focus,
 zoom or exposure control.
+
+**Web:** Beacon draws its own controls, and WebKitGTK the pages, in a window that lies on the
+shell's. Every page has a sandboxed process; the four used last are kept awake. READ shows
+an article as plain text, without pictures, drawn by the shell. It is bright when the page
+looks like an article.
+
+Beacon blocks what EasyList and EasyPrivacy name, inside WebKit, before anything is sent. It
+fetches both lists from easylist.to when it is first opened, and again after four days, only
+while it runs. Until they are there it blocks 73 well-known advertisers and trackers from a
+list of its own. Rules that WebKit's format cannot say exactly are left out. Cookies of other
+sites are refused, and links lose parts such as `utm_source` and `fbclid`. Pages are asked
+for with https; one without it opens only after a warning, and one with a wrong certificate
+not at all. Location, camera, microphone and notifications are always refused, and WebRTC is
+off. Nothing is written into Downloads before the user agrees.
+
+Beacon has no history. Ten minutes after it was left, unless a page plays sound or a
+download runs, it closes its pages and deletes what sites have stored; FORGET EVERYTHING NOW
+does so at once. If the phone goes off before that, the data stays on the disk until Beacon
+is next opened, and is deleted then. STAY SIGNED IN spares one site. Saved pages and the
+choices for sites are kept in `beacon/beacon.json` in the shell's data folder. Beacon sends
+nothing but what pages, searches and the two lists need. The search service is DuckDuckGo,
+Startpage or Mojeek, and gets the words only when they are entered.
+
+A swipe inwards from either edge of the screen goes back. If a page cannot be opened, its
+address stays, to be tried again, and Back returns to the page from before.
+
+There is no WebAuthn, no saved password, no extension and no protected video, and a page
+cannot be searched yet. Drawing, typing, blocking and forgetting passed on a PC, on a local
+site and a few real ones. On the OnePlus 12 a page that the phone served to itself was there
+0.6 seconds after another app had sent its link, and a second one after 0.3; a page of text and
+pictures scrolled at 35 to 47 pictures a second. Real sites, touch and signing in to online
+accounts through Beacon are not verified there.
+
+**Offline knowledge:** Almanac shows packs from the Kiwix library. Nothing is installed at
+first; GET THE ESSENTIALS fetches Wikipedia in Simple English, Wikivoyage and WikEM, about
+1.7 GB. Shorter introductions, Appropedia, the World Factbook and the NHS medicines can be
+fetched one by one. Only the storage limits them: 500 MB of it stay free. Packs have no
+pictures. WikEM is written by emergency physicians for each other and does not replace a doctor.
+
+**WikEM is the edition of June 2020**, 17 MB, from the Internet Archive, with a fixed
+SHA-256. The Kiwix library withdrew its newer one in October 2026; that had grown to 347 MB by
+machine translations. Almanac shows the date, and takes a newer edition if the library offers
+one again. Doses and guidelines may have changed since.
+
+Search finds titles and other names of a page while typing, then words in the text. Links
+between Wikipedia, Wikivoyage, WikEM and Appropedia lead into the installed pack; links to
+other websites are plain text. Any ZIM file put into `almanac/` in the shell's data folder
+is shown too, also old ones that are compressed with XZ.
+
+A download can be paused and goes on where it stopped, also after a restart. It is used
+only if its SHA-256 is the one that the library publishes, and an update replaces the old
+pack only then. **The library has no partial updates, so an update fetches the whole pack
+again**, and needs room for both for a moment. UPDATES in PACKS sets when Almanac looks for newer
+editions (every day, week or month, and the day and hour) and when it fetches them: right
+after looking, at an hour of their own, or only by hand. At first it looks on Sundays at 3 AM
+and fetches at once. What was missed while the phone was off is made up for afterwards. A
+metered connection is never used for it; fetching by hand on one asks first. On a PC the packs of Wikivoyage and the NHS medicines came
+from the real Kiwix servers, and their pages were searched and read. On the OnePlus 12 only
+asking the library for its packs has been tried. Saved and recent pages are kept in
+`almanac/library.json`.
 
 ## Data, networking and security
 

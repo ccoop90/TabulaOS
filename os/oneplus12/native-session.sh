@@ -54,6 +54,10 @@ for device in /sys/class/input/event*; do
             chgrp input "/dev/input/${device##*/}" && chmod 0640 "/dev/input/${device##*/}" ||
                 complain "could not open the volume keys to the phone user"
             ;;
+        *haptics*) # The keyboard lets the phone tick under a key.
+            chgrp input "/dev/input/${device##*/}" && chmod 0660 "/dev/input/${device##*/}" ||
+                complain "could not open the vibration motor to the phone user"
+            ;;
     esac
 done
 
