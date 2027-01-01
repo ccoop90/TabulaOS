@@ -13,9 +13,7 @@ polkit.addRule(function(action, subject) {
         "org.freedesktop.ModemManager1.Device.Control",
         "org.freedesktop.ModemManager1.Location",
         "org.freedesktop.ModemManager1.Messaging",
-        "org.freedesktop.ModemManager1.Voice",
-        "org.blueman.network.setup",
-        "org.blueman.rfkill.setstate"
+        "org.freedesktop.ModemManager1.Voice"
     ];
     if (allowed.indexOf(action.id) !== -1) {
         return polkit.Result.YES;

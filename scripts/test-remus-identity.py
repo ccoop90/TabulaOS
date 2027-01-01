@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("tabula_remus", HERE / "tabula-remus.py")
+spec = importlib.util.spec_from_file_location("tabula_remus", HERE / "remus-service.py")
 client = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(client)
 
@@ -34,7 +34,7 @@ class IdentityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if os.environ.get("REMUS_TEST_SECRET_SERVICE") != "1":
-            raise RuntimeError("Run this test only with an isolated Secret Service")
+            raise unittest.SkipTest("Needs REMUS_TEST_SECRET_SERVICE=1 and a Secret Service of its own, never the real keyring")
 
     def test_identity_survives_reload_and_is_not_replaced(self):
         store = client.IdentityStore()

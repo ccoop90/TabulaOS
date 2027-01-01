@@ -395,10 +395,6 @@ impl Chronos {
         std::mem::take(&mut self.accounts_wanted)
     }
 
-    pub fn say(&mut self, note: String) {
-        self.note = note;
-    }
-
     // The service
 
     fn keep_running(&mut self) {

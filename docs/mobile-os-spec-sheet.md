@@ -45,9 +45,7 @@ and platform-native system permission dialogs.
 - Home's calendar zone stays in its place and belongs to Tabula Chronos. It shows
   this week with a dot for each event, the next event, and the next alarm or the
   timer that runs. All of it can be tapped.
-- Home's weather widget uses US ZIP/National Weather Service data. Its button opens
-  GNOME Weather, whose data is separate. The old controls remain available under
-  Old Weather.
+- Home's weather comes from Tabula Cumulo, and a tap opens it.
 - The time button opens the world clocks of Chronos.
 - Alarms, timers and reminders ring until somebody answers or ten minutes have
   passed, also when the shell is busy or an app is open; a reminder is heard once.
@@ -72,11 +70,9 @@ and platform-native system permission dialogs.
   withdraw its own notification. Chronos's persistent alerts use a separate
   presenter; application notification delivery and wake remain unverified
   on the handset.
-- Settings opens Tabula's settings: battery percentage, Wi-Fi, Bluetooth, the
-  mobile radio, mobile data and its APN, brightness, volume and mute (also with
-  the volume keys), Restart and Shut down. Two buttons open GNOME Settings and
-  its online accounts. GNOME's panels and hardware integration remain
-  unverified, and a control is not proof that the OnePlus hardware works.
+- Settings has a page each for Wi-Fi, Bluetooth, the mobile network, sound, the display,
+  the battery, accounts, the date and time, storage, this phone, and Restart or switch off.
+  A control is not proof that the OnePlus hardware works.
 
 ## Applications
 
@@ -93,20 +89,23 @@ client reports an error instead of falling back to an Android app.
 | Offline knowledge | Tabula Almanac, built into the shell |
 | Music | Tabula Zephyr, built into the shell. Plays MP3, FLAC and Ogg Vorbis files from the `Music` folder; other formats are counted but not played. The OnePlus 12 speaker starts with the phone |
 | Maps and directions | Tabula Compass, built into the shell |
-| Files | Thunar |
-| Notes | Gnote |
+| Files and archives | Tabula Citadel, built into the shell |
+| Notes, checklists, drafts, text files | Tabula Folio, built into the shell. CSV files open in the Text Editor |
 | Calculator | Tabula Abacus, built into the shell |
 | Calendar, world clocks, alarms, timers | Tabula Chronos, built into the shell |
-| Weather | GNOME Weather |
-| Settings | Tabula preferences and hardware controls, with a GNOME Settings button |
+| Weather | Tabula Cumulo, built into the shell |
+| Private messages, posts and calls | Tabula Remus, built into the shell; its cryptography is a program in Rust |
+| Settings | Built into the shell. Google's and Microsoft's sign-in open in a window of GNOME's |
+| PDF files, CSV and other text files, sound files, office documents | GTK and other Linux apps for now: a PDF reader, a text editor, VLC and LibreOffice |
 
 Home has one Courier slate for all of these, and the app list has one COURIER tile. The slate
 shows a call in progress, missed calls, and new texts and email, and opens the Inbox, where calls,
 texts and email are listed together. Missed calls stay marked there until Courier is left.
 
 The slates of Tabula's own apps carry their icons in gold lines: a raven with a letter for Courier, a
-wolf for Remus, a hawk for Zephyr, a lighthouse for Beacon, an open book for Almanac, a compass rose
-for Compass, an hourglass for Chronos, an abacus for Abacus and an eye for Vision. The pictures in `src/icons/` are grey: a
+wolf for Remus, a hawk for Zephyr, a lighthouse for Beacon, an open book for Almanac, a quill on a page for Folio,
+a compass rose for Compass, an hourglass for Chronos, an abacus for Abacus, a sun with a cloud for Cumulo, a stag with a tower
+for Citadel and an eye for Vision. The pictures in `src/icons/` are grey: a
 point's brightness says how much gold it gets, so the colour stays in the shell.
 
 Home's Settings slate opens Settings. It shows the state of Wi-Fi, the mobile signal, mobile data,
@@ -117,7 +116,7 @@ offer is "Unavailable". There is no airplane mode switch yet: it counts as on wh
 Courier uses the Evolution Data Server address book, which GNOME apps can use too. Native link
 and attachment handoff covers supported HTTP(S), email, SMS, geographic,
 folder and file requests; telephone, SMS and email links fill in a draft in Courier,
-and photos and videos open in Vision. App windows
+photos and videos open in Vision, texts in Folio, and folders and archives in Citadel. App windows
 are managed within the shell with a Back control. Home backgrounds the
 current app; selecting its tile resumes it. Multiple app sessions can remain
 open; selecting another app backgrounds the previous session without closing
@@ -379,15 +378,70 @@ from the real Kiwix servers, and their pages were searched and read. On the OneP
 asking the library for its packs has been tried. Saved and recent pages are kept in
 `almanac/library.json`.
 
+**Notes:** Folio keeps every note as a file in `Documents/Folio`: Markdown (`.md`, `.markdown`) or
+plain text (`.txt`). There is no account, database or format of its own, and nothing is sent anywhere.
+Files and folders that other programs put there appear too. Notes in `Drafts` are drafts, which show
+how many words they have. A note with a line such as `- [ ] Milk` is a checklist. Only which notes are
+pinned is kept apart, in the shell's state.
+
+A note opens to be read. A tap ticks a task, follows a link, or begins to write at that line. Links lead
+to other notes, or to the app for the web, email, calls, texts or places. Raw HTML is shown as text and
+pictures only by their description. While writing, Enter goes on with a list, and buttons over the keyboard
+make tasks, lists, headings, bold and italic. A finger scrolls the text, and selects once it has rested on
+a word.
+
+What is typed is saved after a second or two without a key, every eight seconds at the latest, and when
+Folio is left. A file is replaced in one step and keeps its line ends and rights. If another
+program has changed it meanwhile, its version stays and Folio's becomes a second note, "(from Folio)". A
+new file is named after its first line and readable only by the user. DELETE moves a note to the trash that
+Vision uses; BRING IT BACK stays for 12 seconds. Files up to 2 MB can be read and up to 200 KB changed,
+because the text field lays out the whole text for every letter. Files that are not UTF-8 are only counted.
+
+**Gnote** is no longer installed. At its first start Folio copies Gnote's notes as Markdown, with their
+dates, and leaves Gnote's own files alone. Text with a tab shows a small box for it while it is written;
+the tab itself is kept.
+
+**Weather:** Cumulo shows the weather now, warnings, the next hours as a curve, ten days and details such as
+the wind, the sun, the UV index and the air, for up to 20 places. A tap on a day shows its hours. Forecasts, air and
+places come from Open-Meteo; its free service is for uses that earn no money. Warnings come from the National Weather
+Service, and only for the United States. The servers learn a place to about a kilometre and no name.
+Nothing asks where the phone is until HERE is tapped; that sends the internet address to ipwho.is, and the answer is rough.
+The last forecast is kept and says how old it is. While Cumulo is on the screen it is renewed after ten minutes, otherwise
+after 30. A new severe warning is a notification that stays until it is tapped.
+
+**Files:** Citadel opens on places: the user's folders, the trash and drives that are mounted. Nothing in
+TabulaOS mounts a drive on the USB socket yet. Files can be
+searched by name, sorted, chosen, copied, moved, renamed, shared by email, compressed and thrown away. Nothing is
+ever replaced: a newcomer with a name that exists gets a number. A copy and an unpacked archive have a hidden name until
+they are complete. What was deleted can be brought back from the trash, which Vision and Folio use too; DELETE FOR GOOD
+asks for a second tap. ZIP, TAR, GZ, BZ2 and XZ archives can be looked into and unpacked, each into
+a folder of its own. Nothing in an archive is written outside of that folder. Citadel makes ZIP files.
+7Z and RAR files cannot be opened.
+
+**Remus:** Remus keeps its identity, its contacts and everything written in the keyring, as the GTK client before it did,
+and uses the same entries. Messages, posts and calls work with saved contacts while both are connected,
+through the relay or directly over IPv4. See the README for what was tested. It has not been independently security reviewed.
+
+**Settings:** Wi-Fi joins open networks and those with a password, with WPA2 or WPA3, also hidden ones, and keeps them. Networks with a
+name for each user (WPA Enterprise), and those with WEP, are refused. Bluetooth shows the number of a pairing and asks
+before it agrees. Email accounts at any provider with IMAP, and Nextcloud's calendar and contacts, are added in Settings itself;
+the password is tried over an encrypted connection first and kept in the keyring. To find a mail server, only the part of the
+address after the @ is looked up. A new time zone counts from the next start on.
+
+On 2027-01-01 Folio, Cumulo, Citadel, Remus and the new Settings were tried in a simulated phone on a PC. That run had stand-ins
+for Wi-Fi, Bluetooth and the modem, and a second Remus beside the first.
+The same day they ran on the OnePlus 12. There a tick in a checklist reached its file, an archive was unpacked, a forecast came, and Settings
+changed the brightness, the volume and mute and listed the Wi-Fi networks. These were simulated touches and requests. Remus
+opened and asked for the keyring; its messages and calls were not tried on the phone with this version. Bluetooth has no driver running there yet.
+
 ## Data, networking and security
 
 - Shell state defaults to `$XDG_DATA_HOME/mobile-os-shell` or
   `~/.local/share/mobile-os-shell`; `MOBILE_OS_DATA_DIR` can override it.
   Native clients manage their own data. Old application data is not
   automatically migrated or deleted.
-- Wi-Fi controls support open and WPA2-personal networks, and existing
-  NetworkManager profiles. WPA3-only and enterprise networks require an
-  already-provisioned profile. New shell-created profiles do not save the PSK.
+- NetworkManager keeps the passwords of joined Wi-Fi networks, readable for root only. Enterprise networks
+  require an already-provisioned profile.
 - Browser web processes use the WebKit bubblewrap sandbox in the tested VM.
   X11 client containment itself is not a general application sandbox.
 - Hardware actions use narrowly scoped polkit permissions for the phone's
@@ -420,5 +474,4 @@ styles, already-running or D-Bus-activated applications may use their own
 appearance. Exact Home-style presentation and mobile layout across third-party
 applications remain unverified. VLC's Qt interface remained light in an
 isolated dark-theme test, including with Qt's GTK platform integration; it
-does not currently match the shell theme. GNOME Settings supplies its own
-grouped pages, whose hardware integration is also unverified.
+does not currently match the shell theme.

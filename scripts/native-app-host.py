@@ -29,36 +29,17 @@ APP_NAMES = {
     "pdf": "Document Reader",
     "text": "Text Editor",
     "media": "VLC",
-    "archive": "Archive Manager",
 }
 
-# Home-screen apps fulfilled by open-source clients; they launch without a file.
+# What the shell opens without a file. Settings adds email and Nextcloud by itself; signing in to
+# Google or Microsoft still needs GNOME's page.
 CLIENT_APPS = {
-    "files": "Thunar",
-    "notes": "Gnote",
-    "remus": "Remus",
-    "weather": "GNOME Weather",
-    "settings": "GNOME Settings",
-    "bluetooth-settings": "Bluetooth pairing",
     "online-accounts": "Online accounts",
 }
 
 def client_command_for(kind):
-    if kind in ("weather", "settings"):
-        return [{
-            "weather": "gnome-weather",
-            "settings": "gnome-control-center",
-        }[kind]]
-    if kind == "bluetooth-settings":
-        return ["blueman-manager"]
     if kind == "online-accounts":
         return ["gnome-control-center", "online-accounts"]
-    if kind == "files":
-        return ["thunar", str(Path.home())]
-    if kind == "notes":
-        return ["gnote"]
-    if kind == "remus":
-        return ["tabula-remus"]
     raise ValueError("Unsupported client application: " + kind)
 
 def display_name(kind):
@@ -329,8 +310,6 @@ def command_for(kind, path, profile):
         return ["mousepad", "--disable-server", "--opening-mode=window", str(path)]
     if kind == "media":
         return ["vlc", "--no-one-instance", "--no-video-title-show", "--no-qt-video-autoresize", "--no-qt-privacy-ask", "--no-metadata-network-access", str(path)]
-    if kind == "archive":
-        return ["xarchiver", str(path)]
     raise ValueError("Unsupported native application: " + kind)
 
 
@@ -338,8 +317,6 @@ def handoff_command_for(request, profile):
     kind = request["kind"]
     if len(request) == 1:
         return client_command_for(kind)
-    if kind == "files":
-        return ["thunar", request["file"]]
     if "service" in request:
         # Activated by the session bus; the client then receives the caller's action.
         return [client_command_for(kind)[0], "--gapplication-service"]

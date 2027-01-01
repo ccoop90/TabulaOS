@@ -12,12 +12,16 @@ pub enum Kind {
     Text,
     /// A list's line, and how deep it is in other lists.
     Item(u8),
+    /// A list's line with a box to tick, and whether it is. Folio's notes have them.
+    Task(u8, bool),
     Quote,
     Code,
     /// One row of a table with two columns.
     Pair,
     /// A row of a wider table, one value per line.
     Record,
+    /// A line across the page.
+    Rule,
 }
 
 #[derive(Clone, Debug, PartialEq)]

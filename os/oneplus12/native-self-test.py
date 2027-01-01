@@ -32,15 +32,12 @@ from gi.repository import Gdk, GdkPixbuf
 
 RESULTS = Path("/var/log/tabula-self-test")
 DATA = Path("/home/mobile/.local/share/mobile-os-shell")
-# Where the shell keeps its notes about open apps: the XDG_RUNTIME_DIR from native-session.sh.
-NOTES = Path("/run/user/1000")
 TOUCHSCREEN = "/dev/input/tabula-touch"
 TRACING = Path("/sys/kernel/tracing")
 PANEL_EVENTS = TRACING / "events/sde/sde_evtlog/enable"
 # How long the picture must stay the same. Drawing is far slower in the emulator.
 EMULATED = "tabula.qemu=1" in Path("/proc/cmdline").read_text()
 STILL_SECONDS = 6 if EMULATED else 1.5
-OPEN_SECONDS = 180 if EMULATED else 45
 
 EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 KEY_POWER, BTN_TOOL_FINGER, BTN_TOUCH = 116, 0x145, 0x14A
@@ -51,13 +48,10 @@ HOME_KEY = (952, 3090)
 ALL_APPS = (720, 2880)
 TILE_COLUMNS = (260, 720, 1180)
 TILE_ROWS = (1334, 1560, 1790, 2016, 2246)
-GNOME_SETTINGS = (720, 514)
 
 # The order Home starts with; it then sorts by use. See HOME_APPS in main.rs.
 APPS = ["courier", "browser", "camera", "photos", "maps", "music", "chronos",
         "weather", "files", "notes", "calculator", "settings", "almanac"]
-# Pages of the shell itself.
-BUILT_IN = {"courier", "music", "photos", "camera", "almanac", "browser", "maps", "chronos", "calculator"}
 
 
 def report(message):
@@ -204,29 +198,13 @@ def open_all_apps(finger):
     return drawn - tapped
 
 
-def open_built_in(finger, app, tap):
+def open_app(finger, app, tap):
     """Taps an app that is a page of the shell, so there is no window to wait for."""
     start = time.monotonic()
     finger.tap(*tap)
     picture, changed = settle(60)
     save(app, picture)
     report(f"{app}: built in, finished drawing after {changed - start:.1f} s")
-
-
-def open_app(finger, app, tap):
-    """Taps something that should open an app, and reports what happened."""
-    start = time.monotonic()
-    finger.tap(*tap)
-    while not list(NOTES.glob(f"surface-*-{app}.activity")):
-        if time.monotonic() - start > OPEN_SECONDS:
-            save(app)
-            report(f"{app}: DID NOT OPEN within {OPEN_SECONDS} s")
-            return
-        time.sleep(0.05)
-    opened = time.monotonic() - start
-    picture, changed = settle(60)
-    save(app, picture)
-    report(f"{app}: window after {opened:.1f} s, finished drawing after {changed - start:.1f} s")
 
 
 def output(*command):
@@ -301,8 +279,6 @@ def run():
     for old in RESULTS.glob("*"):
         old.unlink()
     # A run that was cut off leaves these behind, and they would look like open apps.
-    for old in NOTES.glob("surface-*.activity"):
-        old.unlink(missing_ok=True)  # An app that is just ending removes its own.
     while not shell_window():
         time.sleep(0.5)
     settle(60)
@@ -317,15 +293,7 @@ def run():
         report(f"app list: drawn after {open_all_apps(finger):.1f} s")
         slot = usage_order().index(app)
         tile = (TILE_COLUMNS[slot % 3], TILE_ROWS[slot // 3])
-        if app == "settings":
-            # Tabula's own settings open first; GNOME's are a button in them.
-            finger.tap(*tile)
-            save("tabula-settings", settle(30)[0])
-            tile = GNOME_SETTINGS
-        if app in BUILT_IN:
-            open_built_in(finger, app, tile)
-        else:
-            open_app(finger, app, tile)
+        open_app(finger, app, tile)
         go_home(finger)
     save("home-after")
     check_network()

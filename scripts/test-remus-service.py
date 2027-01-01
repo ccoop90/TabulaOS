@@ -18,15 +18,18 @@ import unittest
 from unittest.mock import patch
 
 import gi
-gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, GLib
 
 HERE = Path(__file__).resolve().parent
-TRANSPORT = HERE.parents[1] / "crates/remus-native/target/debug/tabula-remus-transport"
-spec = importlib.util.spec_from_file_location("tabula_remus", HERE / "tabula-remus.py")
+TRANSPORT = HERE.parent / "crates/remus-native/target/debug/tabula-remus-transport"
+spec = importlib.util.spec_from_file_location("tabula_remus", HERE / "remus-service.py")
 client = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(client)
-from test_voice_call import needs_gstreamer
+call_spec = importlib.util.spec_from_file_location("test_remus_call", HERE / "test-remus-call.py")
+call_tests = importlib.util.module_from_spec(call_spec)
+call_spec.loader.exec_module(call_tests)
+needs_gstreamer = call_tests.needs_gstreamer
 
 
 class Keyring:
@@ -41,6 +44,18 @@ class Keyring:
     def password_store_sync(store, _attributes, _collection, _label, value, _cancellable):
         store.value = value
         return True
+
+    class Service:
+        get_sync = staticmethod(lambda *_args: None)
+
+    class ServiceFlags:
+        NONE = 0
+
+    class Collection:
+        for_alias_sync = staticmethod(lambda *_args: None)
+
+    class CollectionFlags:
+        NONE = 0
 
 
 client.Secret = Keyring
@@ -159,7 +174,7 @@ class RelayBridgeTest(unittest.TestCase):
                 relay = server_context.wrap_socket(server.accept()[0], server_side=True)
                 local.sendall(b"Hello")
                 self.assertEqual(relay.recv(5), b"Hello")
-                # The window stops it when it ends the session and again when the session has ended.
+                # The service stops it when it ends the session and again when the session has ended.
                 bridge.stop()
                 self.assertEqual(local.recv(1), b"")
                 bridge.stop(wait=True)
@@ -193,25 +208,51 @@ class FakeVoiceCall:
         self.closed = True
 
 
+class Person(client.Remus):
+    """A service with what the shell would show of it."""
+
+    def __init__(self, private):
+        self.events = []
+        self.notices = []
+        self.lines = []
+        self.posts = []
+        super().__init__(MemoryStore(private), str(TRANSPORT), self.show, lambda *notice: self.notices.append(notice))
+        self.refresh_identity()
+
+    def show(self, event, data=None):
+        self.events.append(event if data is None else (event, data))
+        if event["event"] == "history":
+            self.lines = event["items"]
+        elif event["event"] == "message":
+            self.lines.append(event["item"])
+        elif event["event"] == "feed":
+            self.posts = event["posts"]
+
+    def messages(self):
+        return "".join(
+            f"You{f' ({item['delivery']})' if item['delivery'] else ''}: {item['text']}\n" if item["sent"]
+            else f"Contact: {item['text']}\n" for item in self.lines)
+
+    def happened(self, kind):
+        return [event for event in self.events if isinstance(event, dict) and event["event"] == kind]
+
+
+@unittest.skipUnless(TRANSPORT.is_file(), "the transport has not been built")
 class DirectMessagingTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        if not Gtk.init_check()[0]:
-            raise unittest.SkipTest("GTK display unavailable")
-        if not TRANSPORT.is_file():
-            raise RuntimeError("Build the native transport before running this test")
-
     def setUp(self):
-        self.first = client.RemusWindow(MemoryStore("03" + "00" * 31), str(TRANSPORT))
-        self.second = client.RemusWindow(MemoryStore("09" + "00" * 31), str(TRANSPORT))
-        self.first.show_all()
-        self.second.show_all()
-        self.wait_for(lambda: self.first.identity.get_text() and self.second.identity.get_text())
+        self.first = self.person("03" + "00" * 31)
+        self.second = self.person("09" + "00" * 31)
+        self.wait_for(lambda: self.first.identity and self.second.identity)
+        for owner, what in ((client, "ask_screen"), (client.Remus, "play_ring")):
+            fake = patch.object(owner, what, lambda *_args: None)
+            fake.start()
+            self.addCleanup(fake.stop)
 
-    def tearDown(self):
-        self.first.destroy()
-        self.second.destroy()
-        self.pump()
+    def person(self, private):
+        person = Person(private)
+        self.addCleanup(self.pump)
+        self.addCleanup(person.close)
+        return person
 
     @staticmethod
     def pump():
@@ -226,111 +267,83 @@ class DirectMessagingTest(unittest.TestCase):
             if condition():
                 return
             time.sleep(0.01)
-        self.fail(f"Timed out: {self.first.status.get_text()}; {self.second.status.get_text()}")
-
-    @staticmethod
-    def shown(view):
-        buffer = view.get_buffer()
-        return buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
-
-    def messages(self, window):
-        return self.shown(window.messages)
-
-    def feed(self, window):
-        return self.shown(window.feed_text)
+        self.fail(f"Timed out: {self.first.status}; {self.second.status}")
 
     def save_contacts(self):
-        """Make the windows contacts of each other and return their keys."""
-        first_key = self.first.identity.get_text()
-        second_key = self.second.identity.get_text()
-        self.first.store.save_contact("Second", second_key)
-        self.second.store.save_contact("First", first_key)
-        self.first.refresh_contacts(second_key)
-        self.second.refresh_contacts(first_key)
+        """Make the two contacts of each other, with the conversation open, and return their keys."""
+        first_key, second_key = self.first.identity, self.second.identity
+        self.first.save_contact("Second", second_key)
+        self.second.save_contact("First", first_key)
+        self.first.look_at(second_key)
+        self.second.look_at(first_key)
         return first_key, second_key
 
     def listen(self, host="127.0.0.1"):
-        self.first.address.set_text(host + ":0")
-        self.first.listen_button.clicked()
+        self.first.start_session(self.second.identity, "listen", host + ":0")
         self.wait_for(lambda: self.first.listening_address is not None)
-        self.second.address.set_text(self.first.listening_address)
 
-    def connect_windows(self, host="127.0.0.1"):
+    def join(self):
+        self.second.start_session(self.first.identity, "connect", self.first.listening_address)
+
+    def connect(self, host="127.0.0.1"):
         """Connect them and wait until each knows what the other supports."""
         self.listen(host)
-        self.second.connect_button.clicked()
+        self.join()
         self.wait_for(lambda: self.first.contact_version == self.second.contact_version == 8)
+
+    def send(self, person, text):
+        person.send_message(person.looks_at, text)
 
     def test_direct_chat_and_connection_errors(self):
         second_peer, first_peer = self.save_contacts()
-        self.connect_windows()
-        self.first.message.set_text("Hello")
-        self.first.send_button.clicked()
-        self.wait_for(lambda: "Contact: Hello" in self.messages(self.second))
-        self.second.message.set_text("Hi")
-        self.second.send_button.clicked()
-        self.wait_for(lambda: "Contact: Hi" in self.messages(self.first))
-        self.wait_for(lambda: self.messages(self.first) == "You (delivered): Hello\nContact: Hi\n")
-        self.wait_for(lambda: self.messages(self.second) == "Contact: Hello\nYou (delivered): Hi\n")
-        self.first.feed_button.clicked()
-        self.first.post_entry.set_text("Hello, contacts")
-        self.first.post_button.clicked()
+        self.connect()
+        self.send(self.first, "Hello")
+        self.wait_for(lambda: "Contact: Hello" in self.second.messages())
+        self.send(self.second, "Hi")
+        self.wait_for(lambda: "Contact: Hi" in self.first.messages())
+        self.wait_for(lambda: self.first.messages() == "You (delivered): Hello\nContact: Hi\n")
+        self.wait_for(lambda: self.second.messages() == "Contact: Hello\nYou (delivered): Hi\n")
+        self.first.look_at(feed=True)
+        self.second.look_at(feed=True)
+        self.first.post_social("Hello, contacts")
         self.wait_for(lambda: any(
             post["text"] == "Hello, contacts" for post in self.second.store.social_feed()))
-        self.wait_for(lambda: "First ·" in self.feed(self.second))
-        self.assertIn("You ·", self.feed(self.first))
+        self.wait_for(lambda: self.second.posts)
+        self.assertEqual([(post["own"], post["name"]) for post in self.first.posts + self.second.posts],
+                         [(True, "Former contact"), (False, "First")])
         self.wait_for(lambda: not self.first.store.pending_social(first_peer))
-        self.first.disconnect_button.clicked()
+        self.first.disconnect()
         self.wait_for(lambda: self.first.process is None and self.second.process is None)
-        self.assertEqual(self.first.status.get_text(), "Connection stopped.")
-        self.assertEqual(self.second.status.get_text(), "The other side ended the connection.")
+        self.assertEqual(self.first.status, "The connection has ended.")
+        self.assertEqual(self.second.status, "The other side ended the connection.")
 
-        self.first.peer.set_text("invalid")
-        self.first.connect_button.clicked()
-        self.assertIn("verified", self.first.status.get_text())
+        self.first.start_session("invalid", "connect", "127.0.0.1:1")
+        self.assertIn("Save this contact", self.first.status)
         self.assertIsNone(self.first.process)
-
-        self.first.peer.set_text(first_peer)
-        self.first.address.set_text("invalid")
-        self.first.connect_button.clicked()
+        self.first.start_session(first_peer, "connect", "invalid")
         self.wait_for(lambda: self.first.process is None)
-        self.assertIn("invalid", self.first.status.get_text().lower())
-        self.assertEqual(self.messages(self.first), "You (delivered): Hello\nContact: Hi\n")
+        self.assertIn("invalid", self.first.status.lower())
+        self.assertEqual(self.first.messages(), "You (delivered): Hello\nContact: Hi\n")
 
-    def test_saving_selecting_and_removing_a_contact(self):
-        key = self.second.identity.get_text()
-        self.first.contact_name.set_text("Alice")
-        self.first.peer.set_text(key)
-        self.first.save_button.clicked()
-        self.assertEqual(self.first.saved_contacts.get_active_id(), key)
-        self.first.peer.set_text("")
-        self.first.contact_name.set_text("")
-        self.first.saved_contacts.set_active_id("")
-        self.first.saved_contacts.set_active_id(key)
-        self.assertEqual(self.first.peer.get_text(), key)
-        self.assertEqual(self.first.contact_name.get_text(), "Alice")
-
-        def confirm_removal():
-            for window in Gtk.Window.list_toplevels():
-                if isinstance(window, Gtk.MessageDialog):
-                    window.response(Gtk.ResponseType.OK)
-                    return False
-            return True
-
-        GLib.idle_add(confirm_removal)
-        self.first.remove_button.clicked()
+    def test_saving_renaming_and_removing_a_contact(self):
+        key = self.second.identity
+        self.first.save_contact(" Alice ", "tabula-remus:key:v1:" + key)
+        self.assertEqual(self.first.store.contacts(), [{"name": "Alice", "key": key}])
+        self.assertEqual(self.first.happened("saved"), [{"event": "saved", "peer": key}])
+        self.first.save_contact("Alice B.", key)
+        self.assertEqual(self.first.contact_names, {key: "Alice B."})
+        self.first.remove_contact(key)
         self.assertEqual(self.first.store.contacts(), [])
-        self.first.peer.set_text("")
-        self.first.contact_name.set_text("Self")
-        self.first.peer.set_text(self.first.identity.get_text())
-        self.first.save_button.clicked()
-        self.assertIn("own identity", self.first.status.get_text())
+        self.first.save_contact("Self", self.first.identity)
+        self.assertIn("own identity", self.first.status)
+        self.first.save_contact("Nobody", "tabula-remus:key:v1:invalid")
+        self.assertIn("Could not save contact", self.first.status)
         self.assertEqual(self.first.store.contacts(), [])
 
-    def test_public_key_payloads_and_qr_share(self):
-        key = self.second.identity.get_text()
-        self.assertEqual(client.parse_shared_key(key), key)
+    def test_codes_of_all_versions_and_the_picture(self):
+        key = self.second.identity
         for payload in (
+                key,
                 "tabula-remus:key:v1:" + key,
                 "tabula-remus:key:v2:" + key + ":192.168.1.10",
                 "tabula-remus:contact:v1:" + key,
@@ -338,104 +351,106 @@ class DirectMessagingTest(unittest.TestCase):
             self.assertEqual(client.parse_shared_key(payload), key)
         with self.assertRaises(ValueError):
             client.parse_shared_key("tabula-remus:key:v1:invalid")
+        self.first.take({"do": "picture"})
+        event, picture = self.first.events[-1]
+        self.assertEqual(event, {"event": "picture"})
+        loader = GdkPixbuf.PixbufLoader()
+        loader.write(picture)
+        loader.close()
+        image = loader.get_pixbuf()
+        self.assertEqual(image.get_width(), image.get_height())
+        # A quiet edge of four units, then the dark corner of the code.
+        pixels, step = image.get_pixels(), image.get_rowstride()
+        channels = image.get_n_channels()
+        self.assertEqual([pixels[y * step + y * channels] for y in (0, 31, 32, 39, 40)], [255, 255, 0, 0, 255])
 
-        self.first.contact_name.set_text("Shared key")
-        self.first.peer.set_text("tabula-remus:key:v1:" + key)
-        self.first.save_button.clicked()
-        self.assertIn({"name": "Shared key", "key": key}, self.first.store.contacts())
-        self.assertEqual(
-            client.shared_key_payload(self.first.identity.get_text()),
-            "tabula-remus:key:v1:" + self.first.identity.get_text())
-        pixbuf = client.render_qr_pixbuf(
-            client.shared_key_payload(self.first.identity.get_text()), scale=2)
-        self.assertGreater(pixbuf.get_width(), 80)
-        self.assertEqual(pixbuf.get_bits_per_sample(), 8)
-
-        def close_dialog():
-            for window in Gtk.Window.list_toplevels():
-                if isinstance(window, Gtk.Dialog):
-                    window.response(Gtk.ResponseType.CLOSE)
-                    return False
-            return True
-
-        GLib.idle_add(close_dialog)
-        self.first.show_identity_qr(None)
-
-    def test_phone_sized_window(self):
-        key = self.second.identity.get_text()
-        self.first.store.save_contact("W" * 80, key)
-        self.first.refresh_contacts(key)
+    def test_state_for_the_shell(self):
+        """Who wrote last, what has not been seen, and a notice that does not tell what it says."""
+        first_key, second_key = self.save_contacts()
+        self.second.look_at()
+        self.connect()
+        self.send(self.first, "Secret words")
+        self.wait_for(lambda: self.second.unread[first_key] == 1)
+        state = self.second.state()
+        contact = state["contacts"][0]
+        self.assertEqual((contact["name"], contact["unread"], contact["last"], contact["sent"]),
+                         ("First", 1, "Secret words", False))
+        self.assertEqual(self.second.notices, [("Remus", "New message from First")])
+        self.assertEqual(state["session"]["peer"], first_key)
+        self.assertTrue(state["session"]["connected"])
+        self.second.remove_contact(first_key)
+        self.assertIn("End the connection", self.second.status)
+        self.second.look_at(first_key)
+        self.assertEqual(self.second.state()["contacts"][0]["unread"], 0)
+        self.first.post_social("News")
+        self.wait_for(lambda: self.second.new_posts == 1)
+        self.second.look_at(feed=True)
+        self.assertEqual(self.second.new_posts, 0)
+        self.assertEqual(len(self.second.posts), 1)
         self.pump()
-        self.assertLessEqual(self.first.get_preferred_width()[0], 360)
-        self.assertLessEqual(self.first.get_preferred_height()[0], 640)
-        self.assertEqual(self.first.view_stack.get_visible_child_name(), "contacts")
-        self.first.chat_button.clicked()
-        self.assertEqual(self.first.view_stack.get_visible_child_name(), "chat")
-        self.first.calls_button.clicked()
-        self.assertEqual(self.first.view_stack.get_visible_child_name(), "calls")
-        self.first.feed_button.clicked()
-        self.assertEqual(self.first.view_stack.get_visible_child_name(), "feed")
-        self.first.settings_button.clicked()
-        self.assertEqual(self.first.view_stack.get_visible_child_name(), "settings")
+        self.assertEqual(self.second.happened("state")[-1], self.second.state())
 
     def test_cancelled_keyring_can_be_retried_without_offering_a_new_identity(self):
         store = MemoryStore("03" + "00" * 31)
         with patch.object(store, "load", side_effect=OSError("Keyring locked")):
-            window = client.RemusWindow(store, str(TRANSPORT))
-            self.addCleanup(window.destroy)
-            window.show_all()
-            self.wait_for(lambda: window.retry_button.get_visible())
-            self.assertFalse(window.create_button.get_visible())
-            self.assertFalse(window.save_button.get_sensitive())
-            self.assertIn("Keyring locked", window.status.get_text())
-        window.retry_button.clicked()
-        self.wait_for(lambda: window.identity.get_text())
-        self.assertEqual(window.identity.get_text(), self.first.identity.get_text())
-        self.assertFalse(window.retry_button.get_visible())
+            person = Person("03" + "00" * 31)
+            self.addCleanup(person.close)
+            person.store = store
+            self.wait_for(lambda: person.ready)
+            person.refresh_identity()
+            self.wait_for(lambda: person.ready)
+            self.assertTrue(person.locked)
+            self.assertFalse(person.can_create)
+            self.assertIn("Keyring locked", person.status)
+        person.take({"do": "load"})
+        self.wait_for(lambda: person.identity)
+        self.assertEqual(person.identity, self.first.identity)
+        self.assertFalse(person.locked)
+
+    def test_new_identity_is_made_only_when_there_is_none(self):
+        person = self.person("")
+        person.store.value = None
+        self.wait_for(lambda: person.ready)
+        person.take({"do": "load"})
+        self.wait_for(lambda: person.ready and person.can_create)
+        self.assertFalse(person.locked)
+        person.take({"do": "create"})
+        self.wait_for(lambda: person.identity)
+        self.assertFalse(person.can_create)
+        self.assertEqual(person.state()["code"], "tabula-remus:key:v1:" + person.identity)
+        made = person.identity
+        person.take({"do": "create"})
+        self.wait_for(lambda: person.ready)
+        self.assertIn("Could not create identity", person.status)
+        person.take({"do": "load"})
+        self.wait_for(lambda: person.ready)
+        self.assertEqual(person.identity, made)
 
     def test_post_offline_fans_out_on_separate_connections(self):
-        third = client.RemusWindow(MemoryStore("11" + "00" * 31), str(TRANSPORT))
-        third.show_all()
-        try:
-            self.wait_for(lambda: third.identity.get_text())
-            self.assertFalse(self.first.post_button.get_sensitive())
-            author = self.first.identity.get_text()
-            second = self.second.identity.get_text()
-            third_key = third.identity.get_text()
-            self.first.store.save_contact("Second", second)
-            self.first.store.save_contact("Third", third_key)
-            self.second.store.save_contact("Author", author)
-            third.store.save_contact("Author", author)
-            self.first.refresh_contacts()
-            self.second.refresh_contacts()
-            third.refresh_contacts()
-            self.assertTrue(self.first.post_button.get_sensitive())
-            self.first.post_entry.set_text("Queued while offline")
-            self.first.post_button.clicked()
-            for other in (self.second, third):
-                key = other.identity.get_text()
-                self.assertEqual(len(self.first.store.pending_social(key)), 1)
-                self.first.peer.set_text(key)
-                other.peer.set_text(author)
-                self.first.address.set_text("127.0.0.1:0")
-                self.first.listen_button.clicked()
-                self.wait_for(lambda: self.first.listening_address is not None)
-                other.address.set_text(self.first.listening_address)
-                other.connect_button.clicked()
-                self.wait_for(lambda: any(
-                    post["text"] == "Queued while offline" for post in other.store.social_feed()))
-                self.wait_for(lambda: not self.first.store.pending_social(key))
-                self.first.disconnect_button.clicked()
-                self.wait_for(lambda: self.first.process is None and other.process is None)
-        finally:
-            third.destroy()
-            self.pump()
+        third = self.person("11" + "00" * 31)
+        self.wait_for(lambda: third.identity)
+        author = self.first.identity
+        self.first.save_contact("Second", self.second.identity)
+        self.first.save_contact("Third", third.identity)
+        self.second.save_contact("Author", author)
+        third.save_contact("Author", author)
+        self.first.post_social("Queued while offline")
+        for other in (self.second, third):
+            key = other.identity
+            self.assertEqual(len(self.first.store.pending_social(key)), 1)
+            self.first.start_session(key, "listen", "127.0.0.1:0")
+            self.wait_for(lambda: self.first.listening_address is not None)
+            other.start_session(author, "connect", self.first.listening_address)
+            self.wait_for(lambda: any(
+                post["text"] == "Queued while offline" for post in other.store.social_feed()))
+            self.wait_for(lambda: not self.first.store.pending_social(key))
+            self.first.disconnect()
+            self.wait_for(lambda: self.first.process is None and other.process is None)
 
     def test_unacknowledged_delivery_retries_and_reports_errors(self):
         _, peer = self.save_contacts()
         for number in range(10):
-            self.first.message.set_text(f"Message {number}")
-            self.first.queue_button.clicked()
+            self.send(self.first, f"Message {number}")
         ids = [item["id"] for item in self.first.store.pending_messages(peer)[0]]
         process = self.first.process = object()
         sent = {}
@@ -455,32 +470,29 @@ class DirectMessagingTest(unittest.TestCase):
             with patch.object(self.first.store, "add_message", side_effect=OSError("keyring unavailable")):
                 self.first.handle_deliveries(process, peer, events)
             self.pump()
-            self.assertIn("You: Shown although it is not saved", self.messages(self.first))
-            self.assertIn("keyring unavailable", self.first.status.get_text())
+            self.assertIn("You: Shown although it is not saved", self.first.messages())
+            self.assertIn("keyring unavailable", self.first.status)
         finally:
             self.first.process = None
 
     def test_queued_message_delivers_after_connect_and_gets_receipt(self):
         first_key, second_key = self.save_contacts()
-        self.assertTrue(self.first.queue_button.get_sensitive())
-        self.first.message.set_text("queued while disconnected")
-        self.first.message.emit("activate")
+        self.send(self.first, "queued while disconnected")
         self.assertEqual(len(self.first.store.pending_messages(second_key)[0]), 1)
-        self.assertIn("You (queued): queued while disconnected", self.messages(self.first))
-        self.connect_windows()
-        self.wait_for(lambda: "Contact: queued while disconnected" in self.messages(self.second))
+        self.assertIn("You (queued): queued while disconnected", self.first.messages())
+        self.connect()
+        self.wait_for(lambda: "Contact: queued while disconnected" in self.second.messages())
         self.wait_for(lambda: not self.first.store.pending_messages(second_key)[0])
         self.wait_for(lambda: not self.second.store.pending_messages(first_key)[0])
-        self.wait_for(lambda: "You (delivered): queued while disconnected" in self.messages(self.first))
+        self.wait_for(lambda: "You (delivered): queued while disconnected" in self.first.messages())
         self.assertEqual([item["text"] for item in self.second.store.history(first_key)],
                          ["queued while disconnected"])
 
-    def test_queued_messages_arrive_in_order_and_the_window_saves_nothing(self):
+    def test_queued_messages_arrive_in_order_and_the_main_thread_saves_nothing(self):
         first_key, _ = self.save_contacts()
         texts = [f"Message {number}" for number in range(20)]
         for text in texts:
-            self.first.message.set_text(text)
-            self.first.queue_button.clicked()
+            self.send(self.first, text)
         threads = set()
         save = self.second.store._save_state
 
@@ -489,39 +501,27 @@ class DirectMessagingTest(unittest.TestCase):
             save(state)
 
         with patch.object(self.second.store, "_save_state", save_state):
-            self.connect_windows()
+            self.connect()
             self.wait_for(lambda: len(self.second.store.history(first_key)) == len(texts))
         self.assertEqual([item["text"] for item in self.second.store.history(first_key)], texts)
         self.assertNotIn(threading.main_thread(), threads)
-        self.wait_for(lambda: self.messages(self.second) == "".join(f"Contact: {text}\n" for text in texts))
-
-    def test_newest_message_is_visible(self):
-        _, second_key = self.save_contacts()
-        for number in range(100):
-            self.first.store.add_message(second_key, False, f"Message {number}")
-        self.first.chat_button.clicked()
-        self.first.message.set_text("Newest")
-        self.first.queue_button.clicked()
-        scroll = self.first.messages.props.vadjustment
-        self.wait_for(lambda: scroll.get_upper() > 1000
-                      and scroll.get_value() == scroll.get_upper() - scroll.get_page_size())
+        self.wait_for(lambda: self.second.messages() == "".join(f"Contact: {text}\n" for text in texts))
 
     def test_message_to_a_silent_contact_is_delivered_later(self):
         self.save_contacts()
-        self.connect_windows()
+        self.connect()
         self.second.process.send_signal(signal.SIGSTOP)
-        self.first.message.set_text("Are you there?")
-        self.first.send_button.clicked()
+        self.send(self.first, "Are you there?")
         self.second.process.kill()
         self.wait_for(lambda: self.first.process is None and self.second.process is None)
-        self.assertEqual(self.messages(self.first), "You (queued): Are you there?\n")
-        self.connect_windows()
-        self.wait_for(lambda: self.messages(self.second) == "Contact: Are you there?\n")
-        self.wait_for(lambda: self.messages(self.first) == "You (delivered): Are you there?\n")
+        self.assertEqual(self.first.messages(), "You (queued): Are you there?\n")
+        self.connect()
+        self.wait_for(lambda: self.second.messages() == "Contact: Are you there?\n")
+        self.wait_for(lambda: self.first.messages() == "You (delivered): Are you there?\n")
 
-    def test_closing_the_window_keeps_live_messages(self):
+    def test_closing_keeps_live_messages(self):
         first_key, _ = self.save_contacts()
-        self.connect_windows()
+        self.connect()
         save = self.second.store._save_state
 
         def save_slowly(state):
@@ -534,20 +534,18 @@ class DirectMessagingTest(unittest.TestCase):
                 self.first.write_command({"action": "send", "text": text})
             deadline = time.monotonic() + 5
             while not self.second.store.history(first_key) and time.monotonic() < deadline:
-                time.sleep(0.01)  # The window handles no events in this time.
-            self.second.destroy()
+                time.sleep(0.01)  # The service handles no events in this time.
+            self.second.close()
         self.assertEqual([item["text"] for item in self.second.store.history(first_key)], texts)
 
     def test_connected_contact_is_shown_and_answered(self):
         _, second_key = self.save_contacts()
         self.first.store.save_contact("Other", "12" * 32)
-        self.first.refresh_contacts("12" * 32)
-        self.first.peer.set_text(second_key)
-        self.connect_windows()
-        self.assertEqual(self.first.selected_contact.get_text(), "Second")
-        self.first.message.set_text("Only for you")
-        self.first.queue_button.clicked()
-        self.wait_for(lambda: "Contact: Only for you" in self.messages(self.second))
+        self.first.refresh_contacts()
+        self.connect()
+        self.assertEqual(self.first.state()["session"]["peer"], second_key)
+        self.send(self.first, "Only for you")
+        self.wait_for(lambda: "Contact: Only for you" in self.second.messages())
 
     def test_posts_of_android_contacts(self):
         """They can be longer than ours. What cannot be shown is confirmed, so that it is not repeated."""
@@ -565,58 +563,55 @@ class DirectMessagingTest(unittest.TestCase):
             outgoing.append({"id": item_id, "recipient": first_key, "created": now,
                              "ciphertext": base64.b64encode(bytes.fromhex(sealed["ciphertext"])).decode()})
         self.second.store.publish_social(second_key, "Mine", now, outgoing)
-        self.connect_windows()
+        self.connect()
         self.wait_for(lambda: not self.second.store.pending_social(first_key))
         self.assertEqual({post["text"] for post in self.first.store.social_feed()},
                          {"x" * 4096, family, "a b"})
 
     def test_text_cannot_pass_for_another_message(self):
         self.save_contacts()
-        self.connect_windows()
+        self.connect()
         self.second.write_command({"action": "send", "text": "Hi\0\nYou: Agreed"})
-        self.wait_for(lambda: self.messages(self.first) == "Contact: Hi \nYou: Agreed\n")
-        buffer = self.first.messages.get_buffer()
-        self.assertNotEqual(buffer.get_start_iter().get_tags(), buffer.get_iter_at_line(1).get_tags())
+        self.wait_for(lambda: self.first.messages() == "Contact: Hi \nYou: Agreed\n")
+        self.assertEqual(len(self.first.lines), 1)
 
     def test_long_text_is_refused_and_the_session_goes_on(self):
         self.save_contacts()
-        self.connect_windows()
-        self.first.message.set_text("x" * 5000)
-        self.first.send_button.clicked()
-        self.assertIn("at most 4096 bytes", self.first.status.get_text())
+        self.connect()
+        self.send(self.first, "x" * 5000)
+        self.assertIn("at most 4096 bytes", self.first.status)
         with patch.object(self.first, "contact_version", 0):  # The oldest clients get live messages.
-            self.first.send_button.clicked()
-            self.assertIn("at most 4096 bytes", self.first.status.get_text())
-        self.assertEqual(self.first.message.get_text(), "x" * 5000)
-        self.first.message.set_text("Short")
-        self.first.send_button.clicked()
-        self.wait_for(lambda: self.messages(self.second) == "Contact: Short\n")
+            self.send(self.first, "x" * 5000)
+            self.assertIn("at most 4096 bytes", self.first.status)
+        self.assertEqual(self.first.happened("sent"), [])  # so the shell keeps the text
+        self.send(self.first, "Short")
+        self.wait_for(lambda: self.second.messages() == "Contact: Short\n")
 
     def test_stranger_does_not_end_listening(self):
         self.save_contacts()
         self.listen()
         host, port = self.first.listening_address.split(":")
         socket.create_connection((host, port)).close()
-        self.wait_for(lambda: f"Refused a connection from {host}:" in self.first.status.get_text())
-        self.second.connect_button.clicked()
+        self.wait_for(lambda: f"Refused a connection from {host}:" in self.first.status)
+        self.join()
         self.wait_for(lambda: self.first.connected and self.second.connected)
 
     def test_invalid_connections_are_reported(self):
-        self.first.peer.set_text(self.second.identity.get_text())
-        self.first.relay_button.clicked()
+        self.first.start_session(self.second.identity, "relay", "localhost:1", "127.0.0.1")
         self.assertIsNone(self.first.process)
-        self.assertIn("Save this contact before you connect.", self.first.status.get_text())
-        self.save_contacts()
-        self.first.relay_address.set_text("localhost:0")
-        self.first.relay_button.clicked()
-        self.assertIsNone(self.first.process)
-        self.assertIn("valid relay", self.first.status.get_text())
+        self.assertIn("Save this contact before you connect.", self.first.status)
+        _, peer = self.save_contacts()
+        for address, turn, message in (("localhost:0", "127.0.0.1", "valid relay"), ("localhost:1", "::1", "TURN IPv4")):
+            self.first.start_session(peer, "relay", address, turn)
+            self.assertIsNone(self.first.process)
+            self.assertIn(message, self.first.status)
 
     @contextmanager
     def call_session(self, version=8):
-        """A session of the first window without a transport; gives the call signals that it sends."""
+        """A session of the first without a transport; gives the call signals that it sends."""
         self.save_contacts()
         self.first.process = object()
+        self.first.peer = self.second.identity
         self.first.connected = True
         self.first.contact_version = version
         self.first.connection_info = {
@@ -634,24 +629,24 @@ class DirectMessagingTest(unittest.TestCase):
 
     def test_call_signaling_and_controls(self):
         with self.call_session() as signals:
-            self.first.start_call(None)
+            self.first.start_call()
             call, call_id = self.first.voice_call, self.first.active_call_id
-            self.assertTrue(self.first.hangup_button.get_sensitive())
+            self.assertEqual(self.first.state()["call"]["phase"], "calling")
             self.first.handle_call_signal({"id": call_id, "kind": "answer", "payload": "answer-sdp"})
             self.assertEqual(call.received, "answer-sdp")
             call.connected()
-            self.assertEqual(self.first.status.get_text(), "Call connected.")
+            self.assertEqual(self.first.state()["call"]["phase"], "running")
             self.assertFalse(self.first.watch_call(call_id))
-            self.first.mute_button.set_active(True)
+            self.first.take({"do": "mute", "on": True})
             self.assertTrue(call.muted)
-            self.first.hangup(None)
+            self.first.hangup()
             self.assertTrue(call.closed)
             self.assertIsNone(self.first.voice_call)
             self.assertEqual(signals, [(call_id, "offer"), (call_id, "hangup")])
 
             call_id = "ab" * 16
             self.first.handle_call_signal({"id": call_id, "kind": "offer", "payload": "offer-sdp"})
-            self.first.call_question.response(Gtk.ResponseType.YES)
+            self.first.take({"do": "answer", "yes": True})
             self.assertIsNotNone(self.first.voice_call)
             self.assertEqual(signals[2:], [(call_id, "answer")])
             self.first.handle_call_signal({"id": call_id, "kind": "hangup", "payload": ""})
@@ -661,41 +656,41 @@ class DirectMessagingTest(unittest.TestCase):
         with self.call_session() as signals:
             offer = {"id": "ab" * 16, "kind": "offer", "payload": "offer-sdp"}
             self.first.handle_call_signal(offer)
-            question = self.first.call_question
-            self.assertEqual(question.props.text, "Incoming voice call from Second")
+            call = {"peer": self.second.identity, "phase": "ringing", "muted": False}
+            self.assertEqual(self.first.state()["call"], call)
             self.first.handle_call_signal(offer)  # Android repeats it.
-            self.assertIs(self.first.call_question, question)
+            self.assertEqual(self.first.state()["call"], call)
             self.first.handle_call_signal({**offer, "id": "cd" * 16})
             self.assertEqual(signals, [("cd" * 16, "decline")])
             self.first.handle_call_signal({"id": "ab" * 16, "kind": "hangup", "payload": ""})
-            self.assertIsNone(self.first.call_question)
-            self.assertEqual(self.first.status.get_text(), "Call ended.")
+            self.assertIsNone(self.first.state()["call"])
+            self.assertEqual(self.first.status, "Call ended.")
 
             self.first.handle_call_signal(offer)
             self.first.session_ended(self.first.process, 0)
-            self.assertIsNone(self.first.call_question)
+            self.assertIsNone(self.first.state()["call"])
             self.assertIsNone(self.first.active_call_id)
 
     def test_calls_end_after_a_while_without_an_answer(self):
         with self.call_session() as signals:
-            self.first.start_call(None)
+            self.first.start_call()
             call, call_id = self.first.voice_call, self.first.active_call_id
             self.assertTrue(self.first.watch_call(call_id))
             self.first.call_deadline = 0
             self.assertFalse(self.first.watch_call(call_id))
             self.assertTrue(call.closed)
             self.assertEqual(signals, [(call_id, "offer"), (call_id, "offer"), (call_id, "hangup")])
-            self.assertIn("not connected in time", self.first.status.get_text())
+            self.assertIn("not connected in time", self.first.status)
 
             self.first.handle_call_signal({"id": "ab" * 16, "kind": "offer", "payload": "offer-sdp"})
             self.first.call_deadline = 0
             self.first.watch_call("ab" * 16)
-            self.assertIsNone(self.first.call_question)
-            self.assertEqual(self.first.status.get_text(), "You missed a call from your contact.")
+            self.assertIsNone(self.first.state()["call"])
+            self.assertEqual(self.first.status, "You missed a call from your contact.")
 
     def test_earlier_linux_versions_get_an_offer_once(self):
         with self.call_session(version=9) as signals:
-            self.first.start_call(None)
+            self.first.start_call()
             self.assertTrue(self.first.watch_call(self.first.active_call_id))
             self.assertEqual(signals, [(self.first.active_call_id, "offer")])
 
@@ -705,14 +700,13 @@ class DirectMessagingTest(unittest.TestCase):
             probe.connect(("192.0.2.1", 9))
             address = probe.getsockname()[0]
         self.save_contacts()
-        self.connect_windows(address)
+        self.connect(address)
         with patch.dict(os.environ, {"REMUS_TEST_AUDIO": "1"}):
-            self.first.call_button.clicked()
-            self.wait_for(lambda: self.second.call_question is not None)
-            self.second.call_question.response(Gtk.ResponseType.YES)
-            self.wait_for(lambda: self.first.status.get_text() == "Call connected."
-                          and self.second.status.get_text() == "Call connected.")
-            self.first.hangup_button.clicked()
+            self.first.start_call()
+            self.wait_for(lambda: self.second.ringing is not None)
+            self.second.answer_call(True)
+            self.wait_for(lambda: self.first.call_running and self.second.call_running)
+            self.first.hangup()
             self.wait_for(lambda: self.first.voice_call is None and self.second.voice_call is None)
 
     @unittest.skipUnless(os.environ.get("REMUS_TEST_RELAY_PORT")
@@ -722,55 +716,51 @@ class DirectMessagingTest(unittest.TestCase):
         port = os.environ["REMUS_TEST_RELAY_PORT"]
         ca_file = os.environ["REMUS_TEST_RELAY_CA"]
         _, second_key = self.save_contacts()
-        self.first.relay_address.set_text(f"localhost:{port}")
-        self.second.relay_address.set_text(f"localhost:{port}")
 
-        self.first.relay_button.clicked()
+        def relay(person, host="localhost"):
+            person.start_session(person.looks_at, "relay", f"{host}:{port}", "127.0.0.1")
+
+        relay(self.first)
         rejected_bridge = self.first.relay_bridge
         self.wait_for(lambda: self.first.process is None)
-        self.assertIn("certificate", self.first.status.get_text().lower())
+        self.assertIn("certificate", self.first.status.lower())
         self.wait_for(lambda: not Path(rejected_bridge.path).exists())
 
         context_factory = client.ssl.create_default_context
         with patch.object(client.ssl, "create_default_context",
                           side_effect=lambda: context_factory(cafile=ca_file)):
-            self.first.relay_address.set_text(f"127.0.0.1:{port}")
-            self.first.relay_button.clicked()
+            relay(self.first, "127.0.0.1")
             rejected_bridge = self.first.relay_bridge
             self.wait_for(lambda: self.first.process is None)
-            self.assertIn("certificate", self.first.status.get_text().lower())
+            self.assertIn("certificate", self.first.status.lower())
             self.wait_for(lambda: not Path(rejected_bridge.path).exists())
-            self.first.relay_address.set_text(f"localhost:{port}")
-            self.first.relay_button.clicked()
+            relay(self.first)
             cancelled_bridge = self.first.relay_bridge
-            self.wait_for(lambda: "Connecting" in self.first.status.get_text())
-            self.first.disconnect_button.clicked()
+            self.wait_for(lambda: "Connecting" in self.first.status)
+            self.first.disconnect()
             self.wait_for(lambda: self.first.process is None)
             self.wait_for(lambda: not Path(cancelled_bridge.path).exists())
-            self.first.message.set_text("Queued through relay")
-            self.first.queue_button.clicked()
-            self.first.post_entry.set_text("Feed through relay")
-            self.first.post_button.clicked()
-            self.first.relay_button.clicked()
-            self.second.relay_button.clicked()
+            self.send(self.first, "Queued through relay")
+            self.first.post_social("Feed through relay")
+            relay(self.first)
+            relay(self.second)
             first_bridge = self.first.relay_bridge
             second_bridge = self.second.relay_bridge
             self.wait_for(lambda: self.first.connected and self.second.connected)
-            self.wait_for(lambda: "Contact: Queued through relay" in self.messages(self.second))
-            self.wait_for(lambda: "You (delivered): Queued through relay" in self.messages(self.first))
+            self.wait_for(lambda: "Contact: Queued through relay" in self.second.messages())
+            self.wait_for(lambda: "You (delivered): Queued through relay" in self.first.messages())
             self.wait_for(lambda: any(
                 post["text"] == "Feed through relay" for post in self.second.store.social_feed()))
             self.wait_for(lambda: not self.first.store.pending_social(second_key))
-            self.second.message.set_text("Reply through relay")
-            self.second.send_button.clicked()
-            self.wait_for(lambda: "Contact: Reply through relay" in self.messages(self.first))
-            self.first.disconnect_button.clicked()
+            self.send(self.second, "Reply through relay")
+            self.wait_for(lambda: "Contact: Reply through relay" in self.first.messages())
+            self.first.disconnect()
             self.wait_for(lambda: self.first.process is None and self.second.process is None)
             self.wait_for(lambda: not Path(first_bridge.path).exists()
                           and not Path(second_bridge.path).exists())
-            self.first.relay_button.clicked()
+            relay(self.first)
             closing_bridge = self.first.relay_bridge
-            self.first.destroy()
+            self.first.close()
             self.assertFalse(Path(closing_bridge.path).exists())
 
     @unittest.skipUnless(os.environ.get("REMUS_TEST_ANDROID_SERIAL")
@@ -797,15 +787,13 @@ class DirectMessagingTest(unittest.TestCase):
             context_factory = client.ssl.create_default_context
             with patch.object(client.ssl, "create_default_context",
                               side_effect=lambda: context_factory(cafile=os.environ["REMUS_TEST_RELAY_CA"])):
-                for window, other, reversed_roles in ((self.first, self.second, False),
+                for person, other, reversed_roles in ((self.first, self.second, False),
                                                       (self.second, self.first, True)):
-                    peer = other.identity.get_text()
-                    window.store.save_contact("Android", peer)
-                    window.refresh_contacts(peer)
-                    window.message.set_text("Queued from Linux")
-                    window.queue_button.clicked()
-                    window.relay_address.set_text(f"localhost:{relay_port}")
-                    window.relay_button.clicked()
+                    peer = other.identity
+                    person.save_contact("Android", peer)
+                    person.look_at(peer)
+                    self.send(person, "Queued from Linux")
+                    person.start_session(peer, "relay", f"localhost:{relay_port}", "127.0.0.1")
                     instrumentation = subprocess.Popen(
                         adb + ["shell", "am", "instrument", "-w", "-e", "native_interop_port", str(port),
                                "-e", "native_queued_message_test", "true",
@@ -817,9 +805,9 @@ class DirectMessagingTest(unittest.TestCase):
                     output, error = instrumentation.communicate(timeout=10)
                     self.assertEqual(instrumentation.returncode, 0, error)
                     self.assertIn("result=PASS:", output)
-                    self.wait_for(lambda: "Contact: Queued from Android" in self.messages(window))
-                    self.wait_for(lambda: not window.store.pending_messages(peer)[0])
-                    self.wait_for(lambda: window.process is None)
+                    self.wait_for(lambda: "Contact: Queued from Android" in person.messages())
+                    self.wait_for(lambda: not person.store.pending_messages(peer)[0])
+                    self.wait_for(lambda: person.process is None)
         finally:
             if instrumentation is not None and instrumentation.poll() is None:
                 instrumentation.terminate()
@@ -836,14 +824,12 @@ class DirectMessagingTest(unittest.TestCase):
         device = subprocess.run(adb + ["shell", "getprop", "ro.kernel.qemu"], capture_output=True,
                                 text=True, check=True, timeout=10)
         self.assertEqual(device.stdout.strip(), "1")
-        peer = self.second.identity.get_text()
-        self.first.store.save_contact("Android", peer)
-        self.first.refresh_contacts(peer)
-        self.first.message.set_text("Queued from Linux")
-        self.first.queue_button.clicked()
+        peer = self.second.identity
+        self.first.save_contact("Android", peer)
+        self.first.look_at(peer)
+        self.send(self.first, "Queued from Linux")
         self.assertEqual(len(self.first.store.pending_messages(peer)[0]), 1)
-        self.first.address.set_text("127.0.0.1:0")
-        self.first.listen_button.clicked()
+        self.first.start_session(peer, "listen", "127.0.0.1:0")
         self.wait_for(lambda: self.first.listening_address is not None)
         host_port = self.first.listening_address.rsplit(":", 1)[1]
         reverse = subprocess.run(adb + ["reverse", "tcp:0", f"tcp:{host_port}"],
@@ -860,7 +846,7 @@ class DirectMessagingTest(unittest.TestCase):
             output, error = instrumentation.communicate(timeout=10)
             self.assertEqual(instrumentation.returncode, 0, error)
             self.assertIn("result=PASS:", output)
-            self.wait_for(lambda: "Contact: Queued from Android" in self.messages(self.first))
+            self.wait_for(lambda: "Contact: Queued from Android" in self.first.messages())
             self.wait_for(lambda: not self.first.store.pending_messages(peer)[0])
         finally:
             if instrumentation is not None and instrumentation.poll() is None:

@@ -1,4 +1,5 @@
 //! The trash of the home directory: what DELETE takes away stays there until the user empties it.
+//! Vision, Folio and Citadel share it.
 //!
 //! It follows freedesktop.org's trash specification, so other apps can use the same one. A note
 //! beside each file tells where it was.
@@ -31,6 +32,18 @@ fn note_of(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".trashinfo");
     path.parent().unwrap_or(path).with_file_name("info").join(name)
+}
+
+/// Where the trash has this from, if that is known.
+pub fn origin(path: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(note_of(path)).ok()?;
+    let place = text.lines().find_map(|line| line.strip_prefix("Path=")).map(decoded)?;
+    place.is_absolute().then_some(place)
+}
+
+/// The path itself, or one like it that nothing has yet.
+pub fn free_name(path: &Path) -> Option<PathBuf> {
+    names_for(path).find(|path| path.symlink_metadata().is_err())
 }
 
 /// The names that a file can have if others have its own, which comes first.
@@ -81,24 +94,22 @@ pub fn throw_away(path: &Path, folder: &Path) -> io::Result<PathBuf> {
 
 /// Takes a file out of the trash, back to where it was, and returns where it is now.
 pub fn bring_back(path: &Path) -> Result<PathBuf, String> {
-    let note = note_of(path);
-    let text = fs::read_to_string(&note).map_err(|error| format!("It is not known where this was: {error}"))?;
-    let place = text.lines().find_map(|line| line.strip_prefix("Path=")).map(decoded);
-    let place = place.filter(|place| place.is_absolute()).ok_or("It is not known where this was.")?;
+    let place = origin(path).ok_or("It is not known where this was.")?;
     let moved = || {
         fs::create_dir_all(place.parent().unwrap_or(&place))?;
-        let free = names_for(&place).find(|place| place.symlink_metadata().is_err());
-        let free = free.ok_or(io::ErrorKind::AlreadyExists)?;
+        let free = free_name(&place).ok_or(io::ErrorKind::AlreadyExists)?;
         fs::rename(path, &free).map(|()| free)
     };
     let place = moved().map_err(|error: io::Error| format!("It could not be restored: {error}"))?;
-    let _ = fs::remove_file(note);
+    let _ = fs::remove_file(note_of(path));
     Ok(place)
 }
 
-/// Deletes a file for good, whether it is in the trash or not.
+/// Deletes a file or a folder for good, whether it is in the trash or not.
 pub fn destroy(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    // A link to a folder is not the folder.
+    let folder = path.symlink_metadata().is_ok_and(|about| about.is_dir());
+    match if folder { fs::remove_dir_all(path) } else { fs::remove_file(path) } {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }

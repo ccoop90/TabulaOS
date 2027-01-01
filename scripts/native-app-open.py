@@ -15,15 +15,17 @@ MAX_REQUEST_BYTES = 16384
 # These kinds are opened by apps that are part of the shell. Courier fills in what the link says,
 # and the user sends or calls.
 SHELL_APPS = {"browser": "beacon", "calls": "courier", "messages": "courier", "email": "courier", "maps": "compass",
-              "vision": "vision", "calendar": "chronos"}
+              "vision": "vision", "folio": "folio", "calendar": "chronos",
+              "files": "citadel", "archive": "citadel"}
 # Files are sent here by their MIME type, as mobile-os-open.desktop and mobileos-mimeapps.list say.
 FILE_KINDS = {extension: kind for kind, extensions in {
     "pdf": ".pdf",
-    "text": ".txt .md .csv",
+    "folio": ".md .markdown .txt",
+    "text": ".csv",
     "vision": ".png .jpg .jpeg .webp .gif .bmp .mp4 .m4v .mov .webm .mkv .avi .3gp",
     "media": ".mp3 .ogg .oga .opus",
     "calendar": ".ics",
-    "archive": ".zip .tar .gz .tgz",
+    "archive": ".zip .tar .gz .tgz .bz2 .xz .tbz2 .txz",
     "office": ".doc .docx .odt .rtf .xls .xlsx .ods .ppt .pptx .odp",
 }.items() for extension in extensions.split()}
 
@@ -78,7 +80,7 @@ def request_for(uri):
             raise ValueError("The requested attachment is not a regular file.")
         kind = FILE_KINDS.get(path.suffix.lower())
         if not kind:
-            raise ValueError("No contained app is configured for this attachment type.")
+            raise ValueError("No app is configured for this attachment type.")
         return {"kind": kind, "file": str(path)}
     raise ValueError("No contained app is configured for this URI scheme.")
 

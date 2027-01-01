@@ -8,8 +8,10 @@ use makepad_widgets::{dvec2, Event};
 pub enum Origin {
     Beacon,
     Chronos,
+    Citadel,
     Compass,
     Courier,
+    Folio,
     Settings,
     /// A contained app, by its kind.
     App(&'static str),

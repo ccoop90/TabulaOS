@@ -1,16 +1,22 @@
 #!/usr/bin/python3
-"""Experimental native Remus client for messages, feed posts and calls."""
+"""Remus for the shell: messages, feed posts and calls with saved contacts.
+
+Experimental. It keeps the identity, the contacts and everything that was written in the system's keyring, and
+talks to a contact through `tabula-remus-transport` from `crates/remus-native`, which does the cryptography.
+Requests and events are one JSON object per line; `src/remus/` is the other side. Nothing of what is written or
+of who it is for is logged.
+"""
 
 import asyncio
 import base64
 from collections import Counter
 import fcntl
-from datetime import datetime
 import hmac
 import ipaddress
 import json
 import os
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 import queue
 import re
@@ -24,15 +30,14 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 import gi
-gi.require_version("Gtk", "3.0")
 gi.require_version("Secret", "1")
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf, GLib, Gtk, Pango, Secret
+from gi.repository import Gio, GLib, Secret
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from voice_call import CallFailure, VoiceCall
+from remus_call import CallFailure, VoiceCall
 
 MAX_STATE_BYTES = 512 * 1024
 # For the message history, the feed and both outboxes.
@@ -59,6 +64,7 @@ KEY_V1_PREFIX = "tabula-remus:key:v1:"
 KEY_V2_PREFIX = "tabula-remus:key:v2:"
 CONTACT_V1_PREFIX = "tabula-remus:contact:v1:"
 INVITE_V1_PREFIX = "tabula-remus:invite:v1:"
+RING_SOUND = "/usr/share/sounds/freedesktop/stereo/phone-incoming-call.oga"
 
 
 def parse_shared_key(payload):
@@ -84,27 +90,20 @@ def shared_key_payload(key):
     return KEY_V1_PREFIX + key
 
 
-def render_qr_pixbuf(payload, scale=7):
-    try:
-        import qrcode
-    except ImportError as error:
-        raise OSError("QR sharing requires the python3-qrcode package.") from error
+def qr_png(payload, scale=8):
+    """A picture of the code, in black and white with the quiet edge that readers need."""
+    import qrcode
     qr = qrcode.QRCode(border=4, box_size=1)
     qr.add_data(payload)
     qr.make(fit=True)
     matrix = qr.get_matrix()
-    logical_size = len(matrix)
-    width = height = logical_size * scale
-    pixels = bytearray(width * height * 3)
-    for y, row in enumerate(matrix):
-        for x, dark in enumerate(row):
-            color = b"\x00\x00\x00" if dark else b"\xff\xff\xff"
-            for pixel_y in range(scale):
-                offset = ((y * scale + pixel_y) * width + x * scale) * 3
-                pixels[offset:offset + scale * 3] = color * scale
-    return GdkPixbuf.Pixbuf.new_from_bytes(
-        GLib.Bytes.new(bytes(pixels)), GdkPixbuf.Colorspace.RGB, False, 8,
-        width, height, width * 3)
+    width = len(matrix) * scale
+    lines = b"".join((b"\0" + bytes(0 if dark else 255 for dark in row for _ in range(scale))) * scale for row in matrix)
+
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, width, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(lines)) + chunk(b"IEND", b""))
 
 
 class RelayBridge:
@@ -511,6 +510,13 @@ class IdentityStore:
                 item["delivery"] = "expired"
         return items
 
+    def latest(self):
+        """What was last written with each contact."""
+        state = self._load_state()
+        if state is None:
+            return {}
+        return {item["peer"]: {"last": item["text"][:200], "at": item["timestamp"], "sent": item["sent"]} for item in state["history"]}
+
     def add_message(self, peer, sent, text, timestamp=None):
         if not isinstance(peer, str) or not re.fullmatch(r"[0-9a-f]{64}", peer):
             raise ValueError("Message history requires a valid contact identity.")
@@ -788,255 +794,113 @@ class IdentityStore:
             self._save_state(state)
 
 
-class RemusWindow(Gtk.Window):
-    def __init__(self, store=None, transport="tabula-remus-transport"):
-        super().__init__(title="Remus")
+def when(at, exact=False):
+    """How long ago something was, as briefly as a list needs it."""
+    then, now = datetime.fromtimestamp(at), datetime.now()
+    clock = f"{then.hour % 12 or 12}:{then.minute:02} {'AM' if then.hour < 12 else 'PM'}"
+    days = (now.date() - then.date()).days
+    if days == 0:
+        return clock
+    if 0 < days < 7:
+        day = then.strftime("%a")
+    else:
+        day = f"{then.strftime('%b')} {then.day}" + (f", {then.year}" if then.year != now.year else "")
+    return f"{day} {clock}" if exact else day
+
+
+def own_address():
+    """The address that this phone has in its network. Nothing is sent to find it."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))
+        return probe.getsockname()[0]
+
+
+class Remus:
+    """What the client knows and does. Everything that the shell shows is in `state()`.
+
+    It all runs on the main thread, except for what a session's worker does: that one saves what arrives and
+    sends what waits, and reports back through the main loop.
+    """
+
+    def __init__(self, store=None, transport="tabula-remus-transport", tell=lambda _event: None, notify=lambda _title, _text: None):
         self.store = store if store is not None else IdentityStore()
         self.transport = transport
+        self.tell = tell
+        self.notify = notify
+        self.identity = ""
+        self.can_create = False
+        self.ready = False  # the identity has been looked for, with or without success
+        self.locked = False  # it may be there, but could not be read
+        self.status = ""
+        self.contact_names = {}
+        self.latest = {}  # what was last written with each contact
+        self.unread = Counter()
+        self.looks_at = None  # the contact whose conversation is on screen
+        self.looks_at_feed = False
+        self.new_posts = 0
         self.process = None
+        self.peer = None  # the contact of the session
         self.relay_bridge = None
         self.connected = False
         self.contact_version = 0  # 0 until the contact announces queued deliveries
         self.deliveries = None
         self.worker = None
         self.command_lock = threading.Lock()
-        self.can_create = False
         self.reported_error = False
         self.listening_address = None
         self.connection_info = None
         self.active_call_id = None  # set while a call rings, connects or runs
         self.voice_call = None
-        self.call_question = None
+        self.ringing = None  # the offer of a call that has not been answered yet
+        self.ring = None
+        self.muted = False
+        self.call_running = False
         self.call_offer = None
         self.call_deadline = None
-        self.active_view = "contacts"
-        self.contact_names = {}
-        self.destroying = False
-        self.set_default_size(420, 720)
-        self.connect("destroy", self.on_destroy)
-        icon = Path(__file__).resolve().with_name("remus-logo.png")
-        if icon.is_file():
-            try:
-                self.set_icon_from_file(str(icon))
-            except GLib.Error as error:
-                print(f"Could not load Remus icon: {error}", file=sys.stderr)
+        self.closing = False
+        self.told = None
+        self.telling = False
 
-        self.set_name("remus")
-        style = Gtk.CssProvider()
-        style.load_from_data(b"""
-            #remus, #remus viewport, #remus textview text {
-                background-color: #101114; color: #eceae4;
-            }
-            #remus button, #remus entry {
-                background-image: none; background-color: #17191e; color: #eceae4;
-                text-shadow: none; box-shadow: none; border: 1px solid #2e323b;
-                min-height: 44px; padding: 0 8px;
-            }
-            #remus entry:focus { border-color: #d49a42; }
-            #remus button:hover { background-color: #2e323b; }
-            #remus button.primary { background-color: #d49a42; color: #101114; font-weight: bold; }
-            #remus button:disabled { background-color: #17191e; color: #5a606d; }
-            #remus .secondary, #remus button.settings { color: #a3a8b3; font-size: 12px; }
-            #remus .title { font-weight: bold; }
-            #remus button.settings, #remus button.tab {
-                background-color: transparent; border: none; border-radius: 0;
-                border-bottom: 3px solid transparent;
-            }
-            #remus button.tab { font-size: 23px; font-weight: bold; color: #a3a8b3; }
-            #remus button.selected { color: #eceae4; border-bottom-color: #d49a42; }
-        """)
-        Gtk.StyleContext.add_provider_for_screen(
-            self.get_screen(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        self.connect("destroy", lambda window: Gtk.StyleContext.remove_provider_for_screen(
-            window.get_screen(), style))
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
-        self.add(root)
-        header = Gtk.Box(spacing=8)
-        title = Gtk.Label(label="REMUS", xalign=0, hexpand=True)
-        title.get_style_context().add_class("title")
-        title.get_style_context().add_class("secondary")
-        header.pack_start(title, True, True, 0)
-        self.settings_button = Gtk.Button(label="Settings")
-        self.settings_button.get_style_context().add_class("settings")
-        header.pack_end(self.settings_button, False, False, 0)
-        root.pack_start(header, False, False, 0)
-        self.status = Gtk.Label(label="Loading identity…", xalign=0, wrap=True)
-        self.status.get_style_context().add_class("secondary")
-        root.pack_start(self.status, False, False, 0)
-        notice = Gtk.Label(
-            label=("Experimental text and seven-day contact feed. Verify identity codes in person. "
-                   "Queued items are sent while connected. The relay can see connection metadata and contact "
-                   "identities. Calls require an active connection and background delivery is unavailable. "
-                   "Do not use for sensitive messages."),
-            xalign=0, wrap=True)
-        tabs = Gtk.ScrolledWindow()
-        tabs.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
-        views = Gtk.Box(spacing=4)
-        tabs.add(views)
-        root.pack_start(tabs, False, False, 0)
-        self.contacts_button = Gtk.Button(label="contacts")
-        self.chat_button = Gtk.Button(label="messages")
-        self.calls_button = Gtk.Button(label="calls")
-        self.feed_button = Gtk.Button(label="social")
-        self.tabs = {"chat": self.chat_button, "calls": self.calls_button,
-                     "contacts": self.contacts_button, "feed": self.feed_button,
-                     "settings": self.settings_button}
-        for view, button in self.tabs.items():
-            button.connect("clicked", self.show_view, view)
-            if view != "settings":
-                button.get_style_context().add_class("tab")
-                views.pack_start(button, False, False, 0)
-        self.selected_contact = Gtk.Label(label="No contact selected", xalign=0,
-                                          ellipsize=Pango.EllipsizeMode.END)
-        self.selected_contact.get_style_context().add_class("secondary")
-        root.pack_start(self.selected_contact, False, False, 0)
-        self.view_stack = Gtk.Stack(vexpand=True)
-        root.pack_start(self.view_stack, True, True, 0)
-        self.contacts_panel = self._page(self.view_stack, "contacts")
-        self.chat_panel = self._page(self.view_stack, "chat")
-        self.calls_panel = self._page(self.view_stack, "calls")
-        self.feed_panel = self._page(self.view_stack, "feed")
-        self.settings_panel = self._page(self.view_stack, "settings")
-        self.settings_panel.pack_start(notice, False, False, 0)
+    def state(self):
+        session = None
+        if self.process is not None:
+            session = {"peer": self.peer, "connected": self.connected, "address": self.listening_address,
+                       "relay": self.relay_bridge is not None}
+        call = None
+        if self.active_call_id is not None:
+            phase = "ringing" if self.ringing is not None else "running" if self.call_running else "calling"
+            call = {"peer": self.peer, "phase": phase, "muted": self.muted}
+        contacts = []
+        for key, name in self.contact_names.items():
+            last = self.latest.get(key)
+            about = {"last": last["last"], "sent": last["sent"], "at": last["at"], "when": when(last["at"])} if last else {}
+            contacts.append({"key": key, "name": name, "unread": self.unread[key], **about})
+        return {"event": "state", "ready": self.ready, "locked": self.locked, "can_create": self.can_create, "identity": self.identity,
+                "code": shared_key_payload(self.identity) if self.identity else "", "status": self.status,
+                "contacts": contacts,
+                "new_posts": self.new_posts, "session": session, "call": call}
 
-        self.contacts_panel.pack_start(Gtk.Label(label="Your identity code", xalign=0),
-                                       False, False, 0)
-        self.identity = Gtk.Entry(editable=False)
-        self.contacts_panel.pack_start(self.identity, False, False, 0)
-        sharing = Gtk.Box(spacing=8)
-        self.copy_identity_button = Gtk.Button(label="COPY KEY")
-        self.share_identity_button = Gtk.Button(label="SHOW QR")
-        self.copy_identity_button.connect("clicked", self.copy_identity)
-        self.share_identity_button.connect("clicked", self.show_identity_qr)
-        sharing.pack_start(self.copy_identity_button, True, True, 0)
-        sharing.pack_start(self.share_identity_button, True, True, 0)
-        self.contacts_panel.pack_start(sharing, False, False, 0)
-        self.create_button = Gtk.Button(label="CREATE IDENTITY")
-        self.create_button.connect("clicked", self.create_identity)
-        self.contacts_panel.pack_start(self.create_button, False, False, 0)
-        self.retry_button = Gtk.Button(label="Retry identity lookup", no_show_all=True)
-        self.retry_button.connect("clicked", lambda _button: self.refresh_identity())
-        self.contacts_panel.pack_start(self.retry_button, False, False, 0)
-        saved = Gtk.Box(spacing=8)
-        self.saved_contacts = Gtk.ComboBoxText(hexpand=True)
-        self.saved_contacts.get_cells()[0].set_property("ellipsize", Pango.EllipsizeMode.END)
-        self.saved_contacts.connect("changed", self.select_contact)
-        self.remove_button = Gtk.Button(label="REMOVE")
-        self.remove_button.connect("clicked", self.remove_contact)
-        saved.pack_start(self.saved_contacts, True, True, 0)
-        saved.pack_start(self.remove_button, False, False, 0)
-        self.contacts_panel.pack_start(saved, False, False, 0)
-        contact = Gtk.Box(spacing=8)
-        self.contact_name = Gtk.Entry(placeholder_text="Contact name", hexpand=True)
-        self.save_button = Gtk.Button(label="SAVE")
-        self.save_button.connect("clicked", self.save_contact)
-        contact.pack_start(self.contact_name, True, True, 0)
-        contact.pack_start(self.save_button, False, False, 0)
-        self.contacts_panel.pack_start(contact, False, False, 0)
-        self.peer = Gtk.Entry(placeholder_text="Verified contact identity code")
-        self.contacts_panel.pack_start(self.peer, False, False, 0)
-        self.address = Gtk.Entry(placeholder_text="IPv4 address:port")
-        self.settings_panel.pack_start(self.address, False, False, 0)
-        self.settings_panel.pack_start(Gtk.Label(
-            label="Listen on your local address, or connect to your contact's address.",
-            xalign=0, wrap=True), False, False, 0)
-        actions = Gtk.Box(spacing=8)
-        self.listen_button = Gtk.Button(label="LISTEN")
-        self.connect_button = Gtk.Button(label="CONNECT")
-        self.disconnect_button = Gtk.Button(label="END", sensitive=False)
-        self.listen_button.connect("clicked", self.start_session, "listen")
-        self.connect_button.connect("clicked", self.start_session, "connect")
-        self.disconnect_button.connect("clicked", self.disconnect)
-        for button in (self.listen_button, self.connect_button, self.disconnect_button):
-            actions.pack_start(button, True, True, 0)
-        self.settings_panel.pack_start(actions, False, False, 0)
-        call_actions = Gtk.Box(spacing=8)
-        self.call_button = Gtk.Button(label="CALL", sensitive=False)
-        self.hangup_button = Gtk.Button(label="HANG UP", sensitive=False)
-        self.mute_button = Gtk.ToggleButton(label="MUTE", sensitive=False)
-        self.call_button.connect("clicked", self.start_call)
-        self.hangup_button.connect("clicked", self.hangup)
-        self.mute_button.connect("toggled", self.toggle_mute)
-        for button in (self.call_button, self.hangup_button, self.mute_button):
-            call_actions.pack_start(button, True, True, 0)
-        self.calls_panel.pack_start(call_actions, False, False, 0)
-        relay = Gtk.Box(spacing=8)
-        self.relay_address = Gtk.Entry(
-            text="relay.tabulaconnect.com:41415", placeholder_text="Relay host:port", hexpand=True)
-        self.relay_button = Gtk.Button(label="RELAY")
-        self.relay_button.connect("clicked", self.start_session, "relay")
-        relay.pack_start(self.relay_address, True, True, 0)
-        relay.pack_start(self.relay_button, False, False, 0)
-        self.settings_panel.pack_start(relay, False, False, 0)
-        self.turn_address = Gtk.Entry(
-            text="146.190.70.31", placeholder_text="TURN IPv4 address")
-        self.settings_panel.pack_start(self.turn_address, False, False, 0)
-        self.messages = self._text_view(self.chat_panel)
-        composer = Gtk.Box(spacing=8)
-        self.message = Gtk.Entry(placeholder_text="Message", hexpand=True, sensitive=False, width_chars=6)
-        self.message.get_accessible().set_description("private message")
-        self.send_button = Gtk.Button(label="SEND", sensitive=False)
-        self.queue_button = Gtk.Button(label="QUEUE", sensitive=False)
-        self.message.connect("activate", self.send_message)
-        self.send_button.connect("clicked", self.send_message)
-        self.queue_button.connect("clicked", self.queue_message)
-        composer.pack_start(self.message, True, True, 0)
-        composer.pack_start(self.send_button, False, False, 0)
-        composer.pack_start(self.queue_button, False, False, 0)
-        self.chat_panel.pack_start(composer, False, False, 0)
-        self.feed_text = self._text_view(self.feed_panel)
-        post_composer = Gtk.Box(spacing=8)
-        self.post_entry = Gtk.Entry(placeholder_text="Share with saved contacts", hexpand=True)
-        self.post_entry.get_accessible().set_description("private message")
-        self.post_button = Gtk.Button(label="POST")
-        self.post_entry.connect("activate", self.post_social)
-        self.post_button.connect("clicked", self.post_social)
-        post_composer.pack_start(self.post_entry, True, True, 0)
-        post_composer.pack_start(self.post_button, False, False, 0)
-        self.feed_panel.pack_start(post_composer, False, False, 0)
-        for button in (self.create_button, self.retry_button, self.save_button,
-                       self.send_button, self.call_button, self.post_button):
-            button.get_style_context().add_class("primary")
-        self.create_button.set_no_show_all(True)
-        self.set_session_controls(False)
-        self.show_view(self.contacts_button, "contacts")
-        self.refresh_identity()
+    def changed(self):
+        """Tells the shell the new state once whatever goes on now is done."""
+        if not self.telling:
+            self.telling = True
+            GLib.idle_add(self.tell_state)
 
-    @staticmethod
-    def _page(stack, name):
-        page_scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
-        page_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=4)
-        page_scroll.add(page)
-        stack.add_named(page_scroll, name)
-        return page
+    def tell_state(self):
+        self.telling = False
+        state = self.state()
+        if state != self.told and not self.closing:
+            self.told = state
+            self.tell(state)
+        return False
 
-    @staticmethod
-    def _text_view(page):
-        view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        scroll = Gtk.ScrolledWindow(vexpand=True)
-        scroll.add(view)
-        page.pack_start(scroll, True, True, 0)
-        # The newest entry is the last one.
-        scroll.get_vadjustment().connect(
-            "changed", lambda adjustment: adjustment.set_value(adjustment.get_upper()))
-        # Only authors start at the margin, so that no line of a text can pass for another message.
-        buffer = view.get_buffer()
-        buffer.create_tag("author", foreground="#d49a42", weight=Pango.Weight.BOLD, indent=-24)
-        buffer.create_tag("text", left_margin=24)
-        return view
-
-    @staticmethod
-    def _add_entry(view, author, text):
-        buffer = view.get_buffer()
-        buffer.insert_with_tags_by_name(buffer.get_end_iter(), author, "author")
-        buffer.insert_with_tags_by_name(buffer.get_end_iter(), text + "\n", "text")
+    def say(self, status):
+        self.status = status
+        self.changed()
 
     def refresh_identity(self, create=False):
-        self.status.set_text("Saving identity…" if create else "Loading identity…")
-        self.retry_button.hide()
-        self.create_button.hide()
-        self.view_stack.set_sensitive(False)
+        self.ready = False
+        self.say("Saving identity…" if create else "Loading identity…")
         threading.Thread(target=self.load_identity, args=(create,), daemon=True).start()
 
     def load_identity(self, create):
@@ -1061,125 +925,97 @@ class RemusWindow(Gtk.Window):
             GLib.idle_add(self.identity_loaded, "", [], prefix + str(error))
 
     def identity_loaded(self, public_key, contacts, error):
-        if self.destroying:
+        if self.closing:
             return
-        self.view_stack.set_sensitive(True)
-        self.identity.set_text(public_key)
+        self.ready = True
+        self.identity = public_key
         self.can_create = not error and not public_key
-        self.create_button.set_visible(self.can_create)
-        self.retry_button.set_visible(bool(error))
-        self.populate_contacts(contacts, "")
-        if error:
-            self.status.set_text(error)
-        elif public_key:
-            self.status.set_text("Verify identity codes in person before connecting.")
-            if self.active_view == "feed":
-                self.refresh_feed()
-        else:
-            self.status.set_text("No identity found. Create one to begin.")
+        self.locked = bool(error)
+        self.populate_contacts(contacts)
+        self.say(error or "")
 
-    def create_identity(self, _button):
-        dialog = Gtk.MessageDialog(
-            transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
-            buttons=Gtk.ButtonsType.OK_CANCEL, text="Create a new identity?")
-        dialog.format_secondary_text(
-            "Keep your system keyring available. If an old identity is missing, creating a new one "
-            "will not restore your previous contacts.")
-        dialog.connect("response", self.confirm_create)
-        dialog.show_all()
-
-    def confirm_create(self, dialog, response):
-        dialog.destroy()
-        if response == Gtk.ResponseType.OK:
-            self.refresh_identity(create=True)
-
-    def copy_identity(self, _button):
-        key = self.identity.get_text()
-        if not key:
-            self.status.set_text("Create an identity before sharing it.")
-            return
-        clipboard = Gtk.Clipboard.get_default(self.get_display())
-        clipboard.set_text(shared_key_payload(key), -1)
-        clipboard.store()
-        self.status.set_text("Remus public-key payload copied.")
-
-    def show_identity_qr(self, _button):
-        try:
-            payload = shared_key_payload(self.identity.get_text())
-            image = Gtk.Image.new_from_pixbuf(render_qr_pixbuf(payload))
-            image.set_tooltip_text(payload)
-            code = Gtk.Entry(text=payload, editable=False)
-            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=8)
-            content.pack_start(image, False, False, 0)
-            content.pack_start(code, False, False, 0)
-            dialog = Gtk.Dialog(
-                title="Share Remus identity", transient_for=self, modal=True,
-                destroy_with_parent=True)
-            dialog.get_content_area().add(content)
-            dialog.add_button("COPY", Gtk.ResponseType.APPLY)
-            dialog.add_button("CLOSE", Gtk.ResponseType.CLOSE)
-            while True:
-                dialog.show_all()
-                if dialog.run() != Gtk.ResponseType.APPLY:
-                    break
-                self.copy_identity(None)
-            dialog.destroy()
-        except (OSError, ValueError) as error:
-            self.status.set_text("Could not share public key: " + str(error))
-
-    def refresh_contacts(self, selected=""):
-        self.populate_contacts(self.store.contacts(), selected)
-
-    def populate_contacts(self, contacts, selected):
+    def populate_contacts(self, contacts):
         self.contact_names = {contact["key"]: contact["name"] for contact in contacts}
-        self.saved_contacts.remove_all()
-        self.saved_contacts.append("", "Choose a saved contact")
-        for contact in contacts:
-            self.saved_contacts.append(contact["key"], contact["name"])
-        self.saved_contacts.set_active_id(selected)
-        self.set_session_controls(self.process is not None)
+        try:
+            self.latest = self.store.latest() if contacts else {}
+        except (GLib.Error, OSError, ValueError) as error:
+            self.say("Could not load message history: " + str(error))
+        self.changed()
 
-    def show_view(self, _button, view):
-        self.active_view = view
-        for name, button in self.tabs.items():
-            context = button.get_style_context()
-            if name == view:
-                context.add_class("selected")
-            else:
-                context.remove_class("selected")
-        self.view_stack.set_visible_child_name(view)
-        if view == "feed" and self.view_stack.get_sensitive():
-            self.refresh_feed()
+    def refresh_contacts(self):
+        self.populate_contacts(self.store.contacts())
 
-    def refresh_feed(self):
+    def look_at(self, peer=None, feed=False):
+        """The shell shows this conversation now, or the feed, or neither."""
+        self.looks_at, self.looks_at_feed = peer, feed
+        if peer:
+            del self.unread[peer]
+            self.show_history(peer)
+        if feed:
+            self.new_posts = 0
+            self.show_feed()
+        self.changed()
+
+    def show_history(self, peer):
+        try:
+            items = self.store.history(peer)
+        except (GLib.Error, OSError, ValueError) as error:
+            self.say("Could not load message history: " + str(error))
+            return
+        self.tell({"event": "history", "peer": peer, "items": [
+            {"sent": item["sent"], "text": item["text"], "when": when(item["timestamp"], True), "delivery": item.get("delivery", "")}
+            for item in items]})
+
+    def show_feed(self):
         try:
             posts = self.store.social_feed()
-            self.feed_text.get_buffer().set_text("")
-            for post in posts:
-                author = "You" if post["author"] == self.identity.get_text() else self.contact_names.get(
-                    post["author"], "Former contact")
-                created = datetime.fromtimestamp(post["timestamp"] / 1000).strftime("%b %d %H:%M")
-                self._add_entry(self.feed_text, f"{author} · {created}\n", post["text"] + "\n")
-            if not posts:
-                self.feed_text.get_buffer().set_text("No posts from your contacts in the last seven days.")
-            self.status.set_text("Feed shows saved posts from you and saved contacts. Posts expire after seven days.")
-        except (GLib.Error, OSError, ValueError, OverflowError) as error:
-            self.status.set_text("Could not load social feed: " + str(error))
+        except (GLib.Error, OSError, ValueError) as error:
+            self.say("Could not load social feed: " + str(error))
+            return
+        self.tell({"event": "feed", "posts": [
+            {"own": post["author"] == self.identity, "name": self.contact_names.get(post["author"], "Former contact"),
+             "text": post["text"], "when": when(post["timestamp"] // 1000, True)} for post in posts]})
 
-    def post_social(self, _button):
-        text = printable(self.post_entry.get_text().strip())
+    def save_contact(self, name, payload):
+        try:
+            key = parse_shared_key(payload)
+            if key == self.identity:
+                raise ValueError("Your own identity cannot be saved as a contact.")
+            self.store.save_contact(name.strip(), key)
+            self.refresh_contacts()
+            self.say("")
+            self.tell({"event": "saved", "peer": key})
+        except (GLib.Error, OSError, ValueError) as error:
+            self.say("Could not save contact: " + str(error))
+
+    def remove_contact(self, key):
+        if self.process is not None and key == self.peer:
+            self.say("End the connection with this contact first.")
+            return
+        try:
+            self.store.remove_contact(key)
+            self.unread.pop(key, None)
+            self.refresh_contacts()
+            self.say("Contact removed.")
+            self.tell({"event": "removed", "peer": key})
+        except (GLib.Error, OSError, ValueError) as error:
+            self.say("Could not remove contact: " + str(error))
+
+    def post_social(self, text):
+        text = printable(text.strip())
         timestamp = int(time.time() * 1000)
         try:
-            outgoing = [self.seal(recipient, OFFLINE_SOCIAL_TYPE, text, timestamp)
-                        for recipient in self.contact_names]
-            self.store.publish_social(self.identity.get_text(), text, timestamp, outgoing)
-            self.post_entry.set_text("")
-            self.refresh_feed()
-            self.status.set_text(
-                f"Post queued for {len(outgoing)} saved contact(s); delivery starts on connection.")
+            check_text(text, MAX_SOCIAL_TEXT_BYTES)
+            outgoing = [self.seal(recipient, OFFLINE_SOCIAL_TYPE, text, timestamp) for recipient in self.contact_names]
+            self.store.publish_social(self.identity, text, timestamp, outgoing)
+            self.tell({"event": "posted"})
+            self.show_feed()
+            away = [key for key in self.contact_names if not (self.connected and key == self.peer)]
+            self.say("Every other contact gets your post with the next connection." if len(away) < len(self.contact_names) and away
+                     else "Your contacts get your post with the next connection." if away else "")
             self.wake_worker()
         except (GLib.Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            self.status.set_text("Could not share social post: " + str(error))
+            self.say("Could not share social post: " + str(error))
 
     def seal(self, recipient, kind, content, created):
         """An item for the outbox that only the recipient can read."""
@@ -1208,7 +1044,7 @@ class RemusWindow(Gtk.Window):
         return event
 
     def handle_deliveries(self, process, peer, deliveries):
-        """Save what arrives and send what waits, in order and without holding up the window."""
+        """Save what arrives and send what waits, in order and without holding up the rest."""
         version = 0
         sent = {}
         while True:
@@ -1219,7 +1055,7 @@ class RemusWindow(Gtk.Window):
             if event is None:
                 return
             kind = event.get("event")
-            if self.destroying and kind not in ("sent", "message"):
+            if self.closing and kind not in ("sent", "message"):
                 continue  # The contact keeps it and sends it again.
             try:
                 if kind == "delivery_ready":
@@ -1234,7 +1070,7 @@ class RemusWindow(Gtk.Window):
                     self.receive_delivery(process, peer, event["frame"], sent)
                 elif kind == "social":
                     self.receive_post(process, peer, event["text"], event["timestamp"])
-                if version and not self.destroying:
+                if version and not self.closing:
                     self.send_pending(process, peer, version, sent)
             except (GLib.Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                 GLib.idle_add(self.report, process, "Could not save or deliver an item: " + str(error))
@@ -1267,85 +1103,37 @@ class RemusWindow(Gtk.Window):
                 sent[item["id"]] = now
                 under_way.add(item["id"])
 
-    def select_contact(self, selector):
-        if self.destroying:
-            return
-        key = selector.get_active_id()
-        self.selected_contact.set_text(self.contact_names.get(key, "No contact selected"))
-        if key and key in self.contact_names:
-            self.contact_name.set_text(self.contact_names[key])
-            self.peer.set_text(key)
-        if self.process is None:
-            self.messages.get_buffer().set_text("")
-            if key and key in self.contact_names:
-                self.show_history(key)
-            self.set_session_controls(False)
-
-    def save_contact(self, _button):
-        try:
-            name = self.contact_name.get_text().strip()
-            key = parse_shared_key(self.peer.get_text())
-            if key and key == self.identity.get_text():
-                raise ValueError("Your own identity cannot be saved as a contact.")
-            self.store.save_contact(name, key)
-            self.refresh_contacts(key)
-            self.status.set_text("Contact saved. Verify their identity code before connecting.")
-        except (GLib.Error, OSError, ValueError) as error:
-            self.status.set_text("Could not save contact: " + str(error))
-
-    def remove_contact(self, _button):
-        key = self.saved_contacts.get_active_id()
-        if not key:
-            self.status.set_text("Select a saved contact to remove.")
-            return
-        dialog = Gtk.MessageDialog(
-            transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
-            buttons=Gtk.ButtonsType.OK_CANCEL,
-            text="Remove contact " + self.contact_names[key] + "?")
-        response = dialog.run()
-        dialog.destroy()
-        if response != Gtk.ResponseType.OK:
-            return
-        try:
-            self.store.remove_contact(key)
-            self.refresh_contacts()
-            self.contact_name.set_text("")
-            self.peer.set_text("")
-            self.status.set_text("Contact removed.")
-        except (GLib.Error, OSError, ValueError) as error:
-            self.status.set_text("Could not remove contact: " + str(error))
-
-    def start_session(self, _button, action):
+    def start_session(self, peer, action, address="", turn_address=""):
+        """Connects to a contact: over the relay, or directly as the one who listens or the one who connects."""
         if self.process is not None:
+            self.say("There is a connection already. End it first.")
             return
         try:
             private = self.store.load()
             if private is None:
                 raise ValueError("Create an identity first.")
-            peer = parse_shared_key(self.peer.get_text())
             if peer not in self.contact_names:
                 raise ValueError("Save this contact before you connect.")
-            address = self.address.get_text().strip()
+            address = address.strip()
             if action == "relay":
-                relay_address = self.relay_address.get_text().strip()
-                match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9.-]{0,252}):([0-9]{1,5})", relay_address)
+                match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9.-]{0,252}):([0-9]{1,5})", address)
                 if match is None or not 1 <= int(match.group(2)) <= 65535:
                     raise ValueError("Enter a valid relay host:port.")
-                relay_host, relay_port = match.group(1), int(match.group(2))
-                turn_address = self.turn_address.get_text().strip()
-                if ipaddress.ip_address(turn_address).version != 4:
+                if ipaddress.ip_address(turn_address.strip()).version != 4:
                     raise ValueError("Enter a TURN IPv4 address.")
-            # The selected contact is the one that is shown, written to and connected.
-            self.saved_contacts.set_active_id(peer)
+            elif action == "listen":
+                # The contact has to be told which address this is, so it is a real one.
+                address = address or own_address() + ":0"
+            elif action != "connect":
+                raise ValueError("There is no such connection.")
             process = subprocess.Popen(
                 [self.transport], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True, bufsize=1)
             self.process = process
+            self.peer = peer
             self.listening_address = None
             self.reported_error = False
             self.connection_info = None
-            self.show_history(peer)
-            self.set_session_controls(True)
             self.deliveries = queue.Queue(maxsize=64)
             self.worker = threading.Thread(
                 target=self.handle_deliveries, args=(process, peer, self.deliveries), daemon=True)
@@ -1354,28 +1142,27 @@ class RemusWindow(Gtk.Window):
             setup = {"action": action, "private_key": private, "peer_key": peer}
             if action == "relay":
                 self.relay_bridge = RelayBridge(
-                    relay_host, relay_port, lambda message: self.relay_failed(process, message))
+                    match.group(1), int(match.group(2)), lambda message: self.relay_failed(process, message))
                 self.relay_bridge.start()
                 setup["bridge_path"] = self.relay_bridge.path
-                setup["turn_address"] = turn_address
+                setup["turn_address"] = turn_address.strip()
             else:
                 setup["address"] = address
             setup["call_signals"] = True
             self.write_command(setup)
-            self.status.set_text("Starting relay connection…" if action == "relay"
-                                 else "Starting direct connection…")
+            self.say("Connecting…" if action != "listen" else "Opening a direct connection…")
         except (GLib.Error, OSError, RuntimeError, ValueError) as error:
             self.reported_error = True
-            self.status.set_text("Could not start connection: " + str(error))
+            self.say("Could not start connection: " + str(error))
             if self.relay_bridge is not None:
                 self.relay_bridge.stop()
             if self.process is not None and self.process.poll() is None:
                 self.stop_process()
 
     def relay_failed(self, process, message):
-        if not self.destroying and process is self.process:
+        if not self.closing and process is self.process:
             self.reported_error = True
-            self.status.set_text("Relay connection failed: " + message)
+            self.say("Relay connection failed: " + message)
             self.stop_process()
         return False
 
@@ -1398,9 +1185,7 @@ class RemusWindow(Gtk.Window):
         _prefix, _version, action, item_id, *ciphertext = frame.split(":")
         if action == "ack":
             sent.pop(item_id, None)
-            if self.store.acknowledge_social(peer, item_id):
-                GLib.idle_add(self.report, process, "Post delivered.")
-            else:
+            if not self.store.acknowledge_social(peer, item_id):
                 self.store.acknowledge_message(peer, item_id, "receipt")
             return
         opened = self.run_transport_action(
@@ -1411,7 +1196,7 @@ class RemusWindow(Gtk.Window):
             receipt = self.seal(peer, OFFLINE_RECEIPT_TYPE, item_id, int(time.time() * 1000))
             receipt.update(kind="receipt", reference=item_id)
             if self.store.accept_queued_message(peer, item_id, text, timestamp, receipt):
-                GLib.idle_add(self.history_changed, process, peer, "New message.")
+                GLib.idle_add(self.history_changed, process, peer, "", True)
             return  # The receipt confirms it.
         if kind == OFFLINE_SOCIAL_TYPE:
             self.receive_post(process, peer, content, timestamp)
@@ -1419,8 +1204,7 @@ class RemusWindow(Gtk.Window):
             sent.pop(content, None)
             read = kind == OFFLINE_READ_TYPE
             if self.store.acknowledge_message(peer, content, "read" if read else "message"):
-                GLib.idle_add(self.history_changed, process, peer,
-                              "Your contact has read a message." if read else "Message delivered.")
+                GLib.idle_add(self.history_changed, process, peer, "")
         self.write_command_to(process, {"action": "delivery_ack", "id": item_id})
 
     def receive_post(self, process, peer, text, timestamp):
@@ -1434,24 +1218,48 @@ class RemusWindow(Gtk.Window):
     # but what it saved is still shown.
 
     def report(self, process, message):
-        if not self.destroying and process is self.process:
-            self.status.set_text(message)
+        if not self.closing and process is self.process:
+            self.say(message)
 
     def show_message(self, process, peer, own, text):
-        if not self.destroying and peer == self.saved_contacts.get_active_id():
-            self.append_message("You" if own else "Contact", text)
+        if self.closing:
+            return
+        now = int(time.time())
+        self.latest = {**self.latest, peer: {"last": text[:200], "at": now, "sent": own}}
+        if peer == self.looks_at:
+            # Also if it could not be saved.
+            self.tell({"event": "message", "peer": peer, "item": {"sent": own, "text": text, "when": when(now, True), "delivery": ""}})
         if not own:
-            self.report(process, "New message.")
+            self.arrived(peer)
+            self.report(process, "")
 
-    def history_changed(self, process, peer, message):
-        if not self.destroying and peer == self.saved_contacts.get_active_id():
+    def arrived(self, peer):
+        if peer != self.looks_at:
+            self.unread[peer] += 1
+            self.notify("Remus", "New message from " + self.contact_names.get(peer, "a former contact"))
+        self.changed()
+
+    def history_changed(self, process, peer, message, new=False):
+        if self.closing:
+            return
+        try:
+            self.latest = self.store.latest()
+        except (GLib.Error, OSError, ValueError):
+            pass  # The conversation itself will say so.
+        if peer == self.looks_at:
             self.show_history(peer)
+        if new:
+            self.arrived(peer)
         self.report(process, message)
 
     def show_post(self, process):
-        if not self.destroying:
-            self.refresh_feed()
-        self.report(process, "New post from your contact.")
+        if self.closing:
+            return
+        if self.looks_at_feed:
+            self.show_feed()
+        else:
+            self.new_posts += 1
+            self.changed()
 
     def read_events(self, process, deliveries):
         try:
@@ -1473,69 +1281,62 @@ class RemusWindow(Gtk.Window):
             deliveries.put(None)
 
     def handle_event(self, process, event):
-        if self.destroying or process is not self.process:
+        if self.closing or process is not self.process:
             return False
         kind = event.get("event")
         if kind == "listening":
             self.listening_address = event["address"]
-            self.status.set_text("Listening on " + self.listening_address)
+            self.say("Listening on " + self.listening_address)
         elif kind == "refused":
-            self.status.set_text(f"Refused a connection from {event['address']} that is not from your "
-                                 f"contact. Still listening on {self.listening_address}")
+            self.say(f"Refused a connection from {event['address']} that is not from your "
+                     f"contact. Still listening on {self.listening_address}")
         elif kind == "connecting":
-            self.status.set_text("Connecting…")
+            self.say("Waiting for your contact…")
         elif kind == "connected":
             self.connected = True
             self.connection_info = event.get("connection")
-            self.send_button.set_sensitive(True)
-            self.set_session_controls(True)
-            self.status.set_text("Connected. Recent messages are stored in the system keyring.")
+            self.say("")
         elif kind == "call_signal":
             self.handle_call_signal(event)
         elif kind == "delivery_ready":
             self.contact_version = event["version"]
-        elif kind == "sent" and self.message.get_text() == event["text"]:
-            self.message.set_text("")
         elif kind in ("error", "send_error", "disconnected"):
             self.reported_error = True
             if self.relay_bridge is not None and self.relay_bridge.error:
-                self.status.set_text("Relay connection failed: " + self.relay_bridge.error)
+                self.say("Relay connection failed: " + self.relay_bridge.error)
             else:
-                self.status.set_text(event.get("message", "Connection failed."))
+                self.say(event.get("message", "Connection failed."))
         elif kind == "unsupported":
-            self.status.set_text("The contact requested an unsupported feature: " + event["feature"])
+            self.say("The contact requested an unsupported feature: " + event["feature"])
         return False
 
-    def append_message(self, author, text):
-        self._add_entry(self.messages, author + ": ", text)
-
-    def show_history(self, peer):
-        self.messages.get_buffer().set_text("")
+    def send_message(self, peer, text):
+        """Sends a message, or keeps it until the next connection with this contact."""
         try:
-            items = self.store.history(peer)
-        except (GLib.Error, OSError, ValueError) as error:
-            self.status.set_text("Could not load message history: " + str(error))
+            if peer not in self.contact_names:
+                raise ValueError("Select a saved contact.")
+            if self.connected and peer == self.peer and not self.contact_version:
+                # The oldest versions only know live messages, which are not confirmed.
+                check_text(text)
+                self.write_command({"action": "send", "text": text})
+                self.tell({"event": "sent", "peer": peer})
+                return
+            text = printable(text)
+            outgoing = self.seal(peer, OFFLINE_MESSAGE_TYPE, text, int(time.time() * 1000))
+            outgoing.update(kind="message", reference="")
+            expired = self.store.queue_message(peer, text, outgoing)
+        except (GLib.Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            self.say("Could not send message: " + str(error))
             return
-        for item in items:
-            author = "You" if item["sent"] else "Contact"
-            if item.get("delivery"):
-                author += " (" + item["delivery"] + ")"
-            self.append_message(author, item["text"])
+        self.tell({"event": "sent", "peer": peer})
+        online = self.connected and peer == self.peer
+        status = "" if online else "The message waits for up to 24 hours. Connect to deliver it."
+        if expired:
+            status = f"{status} {expired} older waiting message(s) expired.".strip()
+        self.history_changed(self.process, peer, status)
+        self.wake_worker()
 
-    def send_message(self, button):
-        if self.contact_version or not self.connected:
-            if self.queue_button.get_sensitive():
-                self.queue_message(button)
-            return
-        # The oldest versions only know live messages, which are not confirmed.
-        text = self.message.get_text()
-        try:
-            check_text(text)
-            self.write_command({"action": "send", "text": text})
-        except (OSError, ValueError) as error:
-            self.status.set_text("Could not send message: " + str(error))
-
-    def start_call(self, _button):
+    def start_call(self):
         if not self.connected or self.active_call_id is not None:
             return
         try:
@@ -1543,15 +1344,15 @@ class RemusWindow(Gtk.Window):
             self.voice_call = self.create_voice_call(call_id)
             self.begin_call(call_id)
             self.voice_call.offer()
-            self.status.set_text("Calling…")
+            self.say("")
         except (CallFailure, GLib.Error, OSError, ValueError) as error:
-            self.status.set_text("Could not start call: " + str(error))
+            self.say("Could not start call: " + str(error))
 
     def begin_call(self, call_id):
         self.active_call_id = call_id
         self.extend_call()
         GLib.timeout_add_seconds(OFFER_INTERVAL_SECONDS, self.watch_call, call_id)
-        self.set_call_controls()
+        self.changed()
 
     def extend_call(self):
         """Give the call time to be answered and then, once more, to connect."""
@@ -1562,10 +1363,11 @@ class RemusWindow(Gtk.Window):
         if call_id != self.active_call_id or self.call_deadline is None:
             return False
         if time.monotonic() >= self.call_deadline:
-            missed = self.call_question is not None
+            missed = self.ringing is not None
             self.call_failed(call_id, "It was not connected in time.")
             if missed:
-                self.status.set_text("You missed a call from your contact.")
+                self.say("You missed a call from your contact.")
+                self.notify("Remus", "Missed call from " + self.contact_names.get(self.peer, "a contact"))
             return False
         if self.call_offer is not None:
             self.send_call_signal(call_id, "offer", self.call_offer)
@@ -1614,14 +1416,10 @@ class RemusWindow(Gtk.Window):
             if self.active_call_id is not None:
                 self.send_call_signal(call_id, "decline", "")
                 return
-            self.call_question = Gtk.MessageDialog(
-                transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
-                buttons=Gtk.ButtonsType.YES_NO,
-                text="Incoming voice call from " + self.contact_names[self.saved_contacts.get_active_id()],
-                secondary_text="Answer the encrypted call?")
-            self.call_question.connect("response", self.answer_call, call_id, payload)
-            self.call_question.show_all()
+            self.ringing = payload
             self.begin_call(call_id)
+            ask_screen("wake")
+            self.play_ring()
         elif call_id != self.active_call_id:
             return
         elif kind == "answer":
@@ -1629,31 +1427,54 @@ class RemusWindow(Gtk.Window):
                 self.call_offer = None
                 self.extend_call()
                 self.voice_call.receive_answer(payload)
-                self.status.set_text("Connecting call audio…")
         else:
             self.end_call()
-            self.status.set_text("Call ended." if kind == "hangup" else "Call declined.")
+            self.say("Call ended." if kind == "hangup" else "Call declined.")
 
-    def answer_call(self, _dialog, response, call_id, payload):
-        if response != Gtk.ResponseType.YES:
+    def answer_call(self, yes):
+        call_id, payload = self.active_call_id, self.ringing
+        if payload is None:
+            return
+        if not yes:
             self.send_call_signal(call_id, "decline", "")
             self.end_call()
-            self.status.set_text("Call declined.")
+            self.say("Call declined.")
             return
-        self.close_call_question()
+        self.stop_ringing()
         self.extend_call()
         try:
             self.voice_call = self.create_voice_call(call_id)
-            self.set_call_controls()
             self.voice_call.answer(payload)
-            self.status.set_text("Connecting call audio…")
+            self.say("")
         except (CallFailure, GLib.Error, OSError, ValueError) as error:
             self.call_failed(call_id, str(error))
 
-    def close_call_question(self):
-        if self.call_question is not None:
-            self.call_question.destroy()
-            self.call_question = None
+    def play_ring(self):
+        """Rings until the call is answered, like Courier."""
+        if self.ringing is None or os.environ.get("REMUS_TEST_AUDIO") == "1":
+            return
+        try:
+            self.ring = subprocess.Popen(["paplay", RING_SOUND], stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            print(f"mobile-os-shell: Remus: cannot ring: {error}", file=sys.stderr)
+            return
+
+        def ended(_pid, status, process):
+            process.returncode = status
+            if self.ring is process:
+                self.ring = None
+                if status == 0:
+                    self.play_ring()
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, self.ring.pid, ended, self.ring)
+
+    def stop_ringing(self):
+        if self.ringing is not None:
+            ask_screen("rest")
+        self.ringing = None
+        ring, self.ring = self.ring, None
+        if ring is not None:
+            ring.terminate()
 
     def send_call_signal(self, call_id, kind, sdp):
         # Android needs the repetitions, an earlier Linux version asks its user again for each one.
@@ -1663,68 +1484,44 @@ class RemusWindow(Gtk.Window):
             self.write_command({"action": "call_signal", "id": call_id,
                                 "kind": kind, "payload": sdp})
         except OSError as error:
-            self.status.set_text("Could not reach your contact: " + str(error))
+            self.say("Could not reach your contact: " + str(error))
 
     def call_connected(self, call_id):
         if call_id == self.active_call_id:
             self.call_deadline = None
-            self.status.set_text("Call connected.")
+            self.call_running = True
+            self.say("")
 
     def call_failed(self, call_id, message):
         if call_id == self.active_call_id:
             self.send_call_signal(call_id, "hangup", "")
             self.end_call()
-            self.status.set_text("Call failed: " + message)
+            self.say("Call failed: " + message)
 
-    def hangup(self, _button):
+    def hangup(self):
         if self.active_call_id is not None:
             self.send_call_signal(self.active_call_id, "hangup", "")
         self.end_call()
-        self.status.set_text("Call ended.")
+        self.say("Call ended.")
 
     def end_call(self):
-        self.close_call_question()
+        self.stop_ringing()
         if self.voice_call is not None:
             self.voice_call.close()
         self.voice_call = None
         self.active_call_id = None
         self.call_offer = None
-        self.mute_button.set_active(False)
-        self.set_call_controls()
+        self.call_running = False
+        self.muted = False
+        self.changed()
 
-    def toggle_mute(self, _button):
+    def mute(self, muted):
         if self.voice_call is not None:
-            self.voice_call.set_muted(self.mute_button.get_active())
+            self.muted = muted
+            self.voice_call.set_muted(muted)
+            self.changed()
 
-    def set_call_controls(self):
-        self.call_button.set_sensitive(self.connected and self.active_call_id is None)
-        self.hangup_button.set_sensitive(self.voice_call is not None)
-        self.mute_button.set_sensitive(self.voice_call is not None)
-
-    def queue_message(self, _button):
-        peer = self.saved_contacts.get_active_id()
-        text = printable(self.message.get_text())
-        try:
-            if peer not in self.contact_names:
-                raise ValueError("Select a saved contact.")
-            outgoing = self.seal(peer, OFFLINE_MESSAGE_TYPE, text, int(time.time() * 1000))
-            outgoing.update(kind="message", reference="")
-            expired = self.store.queue_message(peer, text, outgoing)
-        except (GLib.Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            self.status.set_text("Could not queue message: " + str(error))
-            return
-        self.message.set_text("")
-        self.show_history(peer)
-        if self.contact_version:
-            status = "Message sent. It is marked as delivered when your contact has it."
-        else:
-            status = "Message queued for up to 24 hours; connect to deliver it."
-        if expired:
-            status += f" {expired} older queued message(s) expired."
-        self.status.set_text(status)
-        self.wake_worker()
-
-    def disconnect(self, _button):
+    def disconnect(self):
         if self.process is not None:
             self.stop_process()
 
@@ -1739,57 +1536,27 @@ class RemusWindow(Gtk.Window):
         except ProcessLookupError:
             pass
 
-    def set_session_controls(self, active):
-        available = not active and bool(self.identity.get_text())
-        self.listen_button.set_sensitive(available)
-        self.connect_button.set_sensitive(available)
-        self.relay_button.set_sensitive(available)
-        self.create_button.set_sensitive(not active and self.can_create)
-        self.disconnect_button.set_sensitive(active)
-        self.saved_contacts.set_sensitive(available and bool(self.contact_names))
-        self.contact_name.set_sensitive(not active)
-        self.save_button.set_sensitive(available)
-        self.remove_button.set_sensitive(available and bool(self.saved_contacts.get_active_id()))
-        self.peer.set_sensitive(not active)
-        self.address.set_sensitive(not active)
-        self.relay_address.set_sensitive(not active)
-        self.turn_address.set_sensitive(not active)
-        self.set_call_controls()
-        can_queue = bool(self.identity.get_text()
-                         and self.saved_contacts.get_active_id() in self.contact_names)
-        self.message.set_sensitive(can_queue)
-        self.queue_button.set_sensitive(can_queue)
-        can_post = bool(self.identity.get_text() and self.contact_names)
-        self.post_entry.set_sensitive(can_post)
-        self.post_button.set_sensitive(can_post)
-        self.copy_identity_button.set_sensitive(bool(self.identity.get_text()))
-        self.share_identity_button.set_sensitive(bool(self.identity.get_text()))
-
     def session_ended(self, process, code):
-        if self.destroying or process is not self.process:
+        if self.closing or process is not self.process:
             return False
         if self.relay_bridge is not None:
             self.relay_bridge.stop()
             self.relay_bridge = None
         self.process = None
+        self.peer = None
         self.connected = False
         self.connection_info = None
         self.contact_version = 0
         self.deliveries = None
+        self.listening_address = None
         self.end_call()
-        self.send_button.set_sensitive(False)
-        self.set_session_controls(False)
-        if code == 0 and not self.reported_error:
-            self.status.set_text("Disconnected.")
-        elif code < 0 and not self.reported_error:
-            self.status.set_text("Connection stopped.")
-        elif not self.reported_error:
-            self.status.set_text("Native transport stopped unexpectedly (exit " + str(code) + ").")
+        if not self.reported_error:
+            self.say("The connection has ended." if code <= 0 else f"Native transport stopped unexpectedly (exit {code}).")
         return False
 
-    def on_destroy(self, _window):
-        self.destroying = True
-        self.close_call_question()
+    def close(self):
+        self.closing = True
+        self.stop_ringing()
         if self.voice_call is not None:
             self.voice_call.close()
         if self.relay_bridge is not None:
@@ -1799,19 +1566,83 @@ class RemusWindow(Gtk.Window):
         if self.worker is not None:
             # Live messages that have arrived are not repeated, so they must be saved.
             self.worker.join(timeout=5)
-        if Gtk.main_level():
-            Gtk.main_quit()
+
+    def take(self, request):
+        """A wish of the shell."""
+        do, peer = request.get("do"), request.get("peer")
+        if do == "load":
+            self.refresh_identity()
+        elif do == "create":
+            self.refresh_identity(create=True)
+        elif do == "look":
+            self.look_at(peer, bool(request.get("feed")))
+        elif do == "save":
+            self.save_contact(request.get("name", ""), request.get("code", ""))
+        elif do == "remove":
+            self.remove_contact(peer)
+        elif do == "send":
+            self.send_message(peer, request.get("text", ""))
+        elif do == "post":
+            self.post_social(request.get("text", ""))
+        elif do in ("relay", "listen", "connect"):
+            self.start_session(peer, do, request.get("address", ""), request.get("turn", ""))
+        elif do == "end":
+            self.disconnect()
+        elif do == "call":
+            self.start_call()
+        elif do == "answer":
+            self.answer_call(bool(request.get("yes")))
+        elif do == "hangup":
+            self.hangup()
+        elif do == "mute":
+            self.mute(bool(request.get("on")))
+        elif do == "picture":
+            self.tell({"event": "picture"}, qr_png(shared_key_payload(self.identity))) if self.identity else None
+        return False
+
+
+def ask_screen(what):
+    """Asks native-init.c to wake the screen or let it rest: it owns the backlight."""
+    try:
+        (Path(os.environ.get("XDG_RUNTIME_DIR") or "/nonexistent") / f"tabula-{what}-call").touch(mode=0o600)
+    except OSError as error:
+        print(f"mobile-os-shell: Remus: cannot ask for the screen: {error}", file=sys.stderr)
+
+
+def notify(title, text):
+    """Without a desktop to show it, nobody misses it."""
+    try:
+        Gio.bus_get_sync(Gio.BusType.SESSION, None).call(
+            "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
+            GLib.Variant("(susssasa{sv}i)", ("Remus", 0, "", title, text, [], {}, -1)), None, Gio.DBusCallFlags.NONE, 5000, None, None)
+    except GLib.Error as error:
+        print(f"mobile-os-shell: Remus: no notification: {error.message}", file=sys.stderr)
 
 
 def main():
-    if sys.argv[1:] == ["--version"]:
-        return subprocess.call(["tabula-remus-transport", "--version"])
-    if len(sys.argv) != 1:
-        print("usage: tabula-remus [--version]", file=sys.stderr)
-        return 2
-    window = RemusWindow()
-    window.show_all()
-    Gtk.main()
+    lock = threading.Lock()
+
+    def tell(event, data=None):
+        with lock:
+            if data is not None:
+                event = {**event, "bytes": len(data)}
+            sys.stdout.buffer.write(json.dumps(event).encode() + b"\n" + (data or b""))
+            sys.stdout.buffer.flush()
+
+    remus = Remus(tell=tell, notify=notify)
+    loop = GLib.MainLoop()
+
+    def listen():
+        for line in sys.stdin:
+            try:
+                GLib.idle_add(remus.take, json.loads(line))
+            except ValueError:
+                continue
+        GLib.idle_add(loop.quit)
+
+    threading.Thread(target=listen, daemon=True).start()
+    loop.run()
+    remus.close()
     return 0
 
 

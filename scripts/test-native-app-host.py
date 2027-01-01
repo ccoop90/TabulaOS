@@ -360,7 +360,7 @@ class NativeAppHostTests(unittest.TestCase):
         installer = Path(__file__).parents[1] / "os/oneplus12/install-runtime.sh"
         packages = subprocess.run(["sh", str(installer), "", "--packages"],
                                   capture_output=True, text=True, check=True).stdout.split()
-        for kind in ("office", "pdf", "text", "media", "archive"):
+        for kind in ("office", "pdf", "text", "media"):
             program = host.command_for(kind, Path("/tmp/file"), Path("/tmp/profile"))[0]
             self.assertIn(program, packages)
 
@@ -380,20 +380,12 @@ class NativeAppHostTests(unittest.TestCase):
         self.assertEqual(host.windowless_action(100.0, 110.0), "kill")
 
     def test_client_apps_use_no_shell(self):
-        self.assertEqual(host.client_command_for("files"), ["thunar", str(Path.home())])
-        self.assertEqual(host.client_command_for("remus"), ["tabula-remus"])
         for kind in host.CLIENT_APPS:
             command = host.client_command_for(kind)
             self.assertIsInstance(command, list)
             self.assertIn(command[0], host.required_executables(command))
         self.assertTrue(set(host.CLIENT_APPS).isdisjoint(host.APP_NAMES))
         self.assertRaises(ValueError, host.client_command_for, "unknown")
-
-    def test_replacement_apps_are_launched_directly(self):
-        for kind, executable in (("weather", "gnome-weather"),
-                                 ("settings", "gnome-control-center")):
-            with self.subTest(kind=kind):
-                self.assertEqual(host.client_command_for(kind), [executable])
 
     def test_process_ownership_limits_captured_windows(self):
         self.assertTrue(host.belongs_to(os.getpid(), os.getpid()))

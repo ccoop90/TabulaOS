@@ -23,6 +23,15 @@ export GTK_THEME=Adwaita:dark
 export BROWSER='/usr/bin/python3 /usr/local/lib/mobile-os-shell/runtime/native-app-open.py'
 unset WAYLAND_DISPLAY
 
+# The time zone that was chosen in Settings, if there is one.
+kept="${MOBILE_OS_DATA_DIR:-${XDG_DATA_HOME:-${HOME:-}/.local/share}/mobile-os-shell}/time-zone"
+zone=
+[ ! -f "$kept" ] || read -r zone < "$kept" || :
+case $zone in
+    '' | /* | *..* | *[!A-Za-z0-9_+/-]*) ;;
+    *) [ ! -f "/usr/share/zoneinfo/$zone" ] || export TZ="$zone" ;;
+esac
+
 # The log may lie on a full storage, and that must not end anything here.
 complain() { echo "error: $*" >&2 || :; }
 

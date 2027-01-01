@@ -570,7 +570,7 @@ class MobileDataTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(settings_page, "MOBILE_DATA", self.data.door):
             async def ask(action, apn=""):
                 try:
-                    return await asyncio.to_thread(settings_page.execute, action, apn)
+                    return await asyncio.to_thread(settings_page.mobile_data, action == "data-on", apn)
                 except RuntimeError as error:
                     return str(error)
             self.assertEqual(await ask("data-on"), "Mobile data is on.")

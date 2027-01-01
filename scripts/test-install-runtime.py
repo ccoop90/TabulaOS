@@ -280,6 +280,11 @@ mount() {
             (f"{library}/runtime/compass-service.py", b"Tabula Compass"),
             (f"{library}/runtime/chronos-service.py", b"Tabula Chronos"),
             (f"{library}/runtime/abacus-service.py", b"Tabula Abacus"),
+            (f"{library}/runtime/citadel-service.py", b"Citadel"),
+            (f"{library}/runtime/cumulo-service.py", b"Cumulo"),
+            (f"{library}/runtime/settings-service.py", b"Settings"),
+            (f"{library}/runtime/remus-service.py", b"Remus"),
+            (f"{library}/runtime/remus_call.py", b"Remus"),
             (f"{library}/runtime/beacon/Readability.js", b"Apache License"),
             (f"{library}/runtime/beacon/Readability-readerable.js", b"isProbablyReaderable"),
         ):

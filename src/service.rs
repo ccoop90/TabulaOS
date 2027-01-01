@@ -157,6 +157,18 @@ impl Service {
             .map_err(|error| format!("The service does not answer: {error}"))
     }
 
+    /// Ends the service in the middle of what it does. It can be started again right away.
+    pub fn cut_off(&mut self) {
+        if let Some(running) = &mut self.running {
+            let _ = running.process.kill();
+        }
+        self.stop();
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Lets the service finish what it is doing and end. It can be started again right away.
     pub fn stop(&mut self) {
         self.last_start = None;

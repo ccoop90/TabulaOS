@@ -134,6 +134,21 @@ pub fn shorten(text: &str, limit: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
+pub fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    let (mut size, mut unit) = (bytes as f64, 0);
+    while size >= 999.5 && unit + 1 < UNITS.len() {
+        size /= 1000.0;
+        unit += 1;
+    }
+    match unit {
+        0 if bytes == 1 => "1 byte".to_string(),
+        0 => format!("{bytes} bytes"),
+        _ if size < 9.95 => format!("{size:.1} {}", UNITS[unit]),
+        _ => format!("{size:.0} {}", UNITS[unit]),
+    }
+}
+
 /// Cuts a long text into rows: between two lines, or else two sentences or two words. A list then
 /// need not draw all of it, which can be more than the shell has room for.
 pub fn pieces(text: &str) -> Vec<&str> {
@@ -185,6 +200,8 @@ pub enum Place {
     Keep,
     Top,
     End,
+    /// With this row first.
+    At(usize),
 }
 
 /// A scrolling list whose rows can be tapped, shared by Tabula's own apps.
@@ -210,6 +227,7 @@ impl SlateList {
         match place {
             Place::Top => list.set_first_id_and_scroll(0, 0.0),
             Place::End => list.set_first_id_and_scroll(rows.len().saturating_sub(1), 0.0),
+            Place::At(row) => list.set_first_id_and_scroll(row.min(rows.len().saturating_sub(1)), 0.0),
             Place::Keep if self.rows == rows => return,
             Place::Keep => {}
         }
@@ -219,6 +237,11 @@ impl SlateList {
         }
         self.rows = rows;
         self.view.redraw(cx);
+    }
+
+    /// The row that is shown first.
+    pub fn first(&self, cx: &mut Cx) -> usize {
+        self.view.portal_list(cx, ids!(rows)).first_id()
     }
 
     pub fn take_tap(&mut self) -> Option<usize> {

@@ -1,5 +1,4 @@
 import importlib.util
-import io
 import json
 import os
 import select
@@ -27,82 +26,13 @@ class HardwareTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hardware.percent(value)
 
-    def test_network_and_bluetooth_actions_use_literal_arguments(self):
-        with patch.object(hardware, "run", return_value="accepted") as run:
-            self.assertEqual(hardware.execute("wifi-on"), "accepted")
-            run.assert_called_once_with("nmcli", "radio", "wifi", "on")
-        with patch.object(hardware, "run", return_value="accepted") as run:
-            hardware.execute("bluetooth-connect", "AA:BB:CC:DD:EE:FF")
-            run.assert_called_once_with("bluetoothctl", "connect", "AA:BB:CC:DD:EE:FF")
-        with self.assertRaises(ValueError):
-            hardware.execute("bluetooth-connect", "AA; reboot")
-
-    def test_wifi_scan_without_hardware_is_explicit(self):
-        with patch.object(hardware, "run", return_value="eth0:ethernet"):
-            with self.assertRaisesRegex(RuntimeError, "No Wi-Fi adapter"):
-                hardware.execute("wifi-scan")
-
-    def test_secure_wifi_password_never_enters_command_arguments(self):
-        calls = []
-        password = "test-secret-only"
-
-        def run(*args, **kwargs):
-            calls.append(args)
-            if args == ("nmcli", "-g", "UUID", "connection", "show"):
-                return ""
-            if "SECURITY" in ",".join(args):
-                return "Home:WPA2"
-            if "passwd-file" in args:
-                content = Path(args[-1]).read_text()
-                self.assertEqual(content, "802-11-wireless-security.psk:" + password + "\n")
-            return "accepted"
-
-        with patch.object(hardware, "run", side_effect=run):
-            hardware.execute("wifi-connect", "Home", password)
-        self.assertNotIn(password, str(calls))
-        self.assertFalse(Path(calls[-1][-1]).exists())
-        self.assertIn("wifi-sec.psk-flags", calls[-2])
-
-    def test_wifi_reuses_saved_profile(self):
-        responses = iter(["uuid-1", "802-11-wireless", "Home", "connected"])
-        with patch.object(hardware, "run", side_effect=lambda *args: next(responses)) as run:
-            self.assertEqual(hardware.execute("wifi-connect", "Home"), "connected")
-            self.assertEqual(run.call_args.args, ("nmcli", "--wait", "30", "connection", "up", "uuid", "uuid-1"))
-
-    def test_enterprise_does_not_downgrade_security(self):
-        with patch.object(hardware, "run", side_effect=["", "Work:WPA2 802.1X"]):
-            with self.assertRaisesRegex(RuntimeError, "enterprise"):
-                hardware.execute("wifi-connect", "Work", "test-password")
-
-    def test_invalid_inputs_cannot_change_hardware(self):
-        with patch.object(hardware, "run") as run:
-            for action, value, secret in [
-                ("wifi-connect", "bad\nssid", ""),
-                ("wifi-connect", "Home", "bad\npassword"),
-                ("data-on", "apn; reboot", ""),
-                ("volume", "200", ""),
-            ]:
-                with self.assertRaises(ValueError):
-                    hardware.execute(action, value, secret)
-            run.assert_not_called()
-
-    def test_backend_surfaces_service_and_timeout_failures(self):
+    def test_a_refusal_of_a_program_is_told(self):
         with patch.object(hardware.shutil, "which", return_value="/usr/bin/nmcli"), \
                 patch.object(hardware.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "Not authorized")):
             with self.assertRaisesRegex(RuntimeError, "Not authorized"):
-                hardware.execute("wifi-on")
-
-    def test_services_that_do_not_answer_do_not_add_up(self):
-        everybody = threading.Barrier(7)
-
-        def silent(*command, timeout):
-            everybody.wait(5)  # Only gets past this when all of them are asked at once.
-            raise hardware.subprocess.TimeoutExpired(command[0], timeout)
-
-        with patch.object(hardware, "run", silent):
-            report = hardware.status()
-        self.assertEqual(report.count("Unavailable: "), 7)
-        self.assertLess(report.index("Wi-Fi radio"), report.index("Microphone mute"))
+                hardware.run("nmcli")
+        with self.assertRaisesRegex(RuntimeError, "not installed"):
+            hardware.run("no-such-program")
 
     def test_brightness_is_written_where_that_is_allowed_and_asked_for_elsewhere(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -110,29 +40,21 @@ class HardwareTests(unittest.TestCase):
         run = self.enterContext(patch.object(hardware, "run", side_effect=lambda *words, **_:
                                              'o "/session/one"' if "GetSession" in words else "1"))
         with self.assertRaisesRegex(RuntimeError, "No backlight driver"):
-            hardware.execute("brightness", "50")
+            hardware.brightness("50")
         panel = folder / "panel0"
         panel.mkdir()
         (panel / "max_brightness").write_text("4000\n")
         level = panel / "brightness"
         level.write_text("7\n")
         for percent, expected in ("50", "2000"), ("0", "40"), ("100", "4000"):
-            self.assertIn("Brightness set to", hardware.execute("brightness", percent))
+            self.assertIn("Brightness set to", hardware.brightness(percent))
             self.assertEqual(level.read_text(), expected)
         run.assert_not_called()
         with patch.object(hardware.os, "access", return_value=False):
-            hardware.execute("brightness", "25")
+            hardware.brightness("25")
         self.assertEqual(level.read_text(), "4000")
         self.assertEqual(run.call_args.args[4:], ("/session/one", "org.freedesktop.login1.Session",
                                                   "SetBrightness", "ssu", "backlight", "panel0", "1000"))
-
-    def test_unknown_and_invalid_requests_are_rejected(self):
-        with patch.object(hardware.sys, "stdin", io.StringIO(json.dumps({"action": 2}))), \
-                patch.object(hardware.sys, "stderr", io.StringIO()) as errors:
-            self.assertEqual(hardware.main(), 1)
-            self.assertIn("Invalid", errors.getvalue())
-        with self.assertRaises(ValueError):
-            hardware.execute("unsupported")
 
 
 def data(state, **others):
@@ -172,7 +94,7 @@ class MobileDataTests(unittest.TestCase):
             os.unlink(hardware.MOBILE_DATA)
 
     def switch(self, action, value, *news):
-        return self.play(lambda: hardware.execute(action, value), *news)
+        return self.play(lambda: hardware.mobile_data(action == "data-on", value), *news)
 
     def test_switches_it_on_and_waits_for_the_connection(self):
         # What it says about the time before the wish does not count.
@@ -210,9 +132,13 @@ class MobileDataTests(unittest.TestCase):
             lambda: hardware.mobile_data(True, patience=0.1), data("off"), data("connecting")))
         self.assertLess(time.monotonic() - begun, 5)
 
+    def test_an_apn_has_no_other_signs(self):
+        with self.assertRaises(ValueError):
+            hardware.mobile_data(True, "apn; reboot")
+
     def test_there_may_be_no_modem(self):
         with self.assertRaisesRegex(RuntimeError, "modem is not running"):
-            hardware.execute("data-on")
+            hardware.mobile_data(True)
 
 
 NM, MM, BLUEZ = hardware.NM, hardware.MM, hardware.BLUEZ

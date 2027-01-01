@@ -7,8 +7,10 @@ edition = "2021"
 makepad-widgets = { path = "makepad/widgets", version = "2.0.0", default-features = false, features = ["rich_text"] }
 makepad-audio-decode = { path = "makepad/libs/audio_decode" }
 jpeg-encoder = { path = "makepad/libs/jpeg-encoder" }
+pulldown-cmark = { path = "makepad/libs/pulldown-cmark", default-features = false }
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 lzma-rs = "0.3"
+libc = "0.2"
 miniz_oxide = { version = "0.8", features = ["with-alloc"] }
 memmap2 = "0.9"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }

@@ -11,11 +11,11 @@ pub mod grid;
 mod library;
 pub mod stage;
 pub mod stills;
-mod trash;
 
 use crate::list::{choose_tab, count, pointer, scrub, show_note, Place, Pointer, Scrub};
 use crate::keyboard::Bounds;
 use crate::service::Service;
+use crate::trash;
 use decoder::Decoded;
 use grid::{lines, Tile, VisionGrid};
 use library::{album_name, Item, Library};

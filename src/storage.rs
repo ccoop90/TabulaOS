@@ -72,6 +72,23 @@ impl DataStore {
     }
 }
 
+/// Writes a file of an app whole or not at all, and for its owner only.
+pub fn keep(folder: &Path, name: &str, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let temporary = folder.join(format!("{name}-{}.tmp", unique_id()));
+    let write = || {
+        fs::create_dir_all(folder)?;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        fs::rename(&temporary, folder.join(name))
+    };
+    write().map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        format!("{}: {error}", folder.join(name).display())
+    })
+}
+
 fn unique_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -131,18 +148,18 @@ mod tests {
     fn persists_shell_state() {
         let temp = TestDirectory::new();
         let store = DataStore::new(temp.0.join("data")).unwrap();
-        store.save_state("weather-zip", "97216").unwrap();
+        store.save_state("first-run", "complete").unwrap();
 
         assert_eq!(
-            store.read_state("weather-zip").unwrap().as_deref(),
-            Some("97216")
+            store.read_state("first-run").unwrap().as_deref(),
+            Some("complete")
         );
-        store.save_state("weather-zip", "90210").unwrap();
+        store.save_state("first-run", "again").unwrap();
         assert_eq!(
-            store.read_state("weather-zip").unwrap().as_deref(),
-            Some("90210")
+            store.read_state("first-run").unwrap().as_deref(),
+            Some("again")
         );
-        assert_eq!(store.read_state("../weather-zip").unwrap(), None);
+        assert_eq!(store.read_state("../first-run").unwrap(), None);
     }
 
     #[test]

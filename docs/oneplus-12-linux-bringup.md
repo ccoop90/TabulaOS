@@ -2174,20 +2174,16 @@ also runs without the port; its first parts are in `os/oneplus12/`:
 Home tiles launch open-source Linux clients in a contained X11 window.
 The legacy Email, CEF Browser, Music, Files, Camera/Photos, Phone/Messages,
 shared preview implementations, and built-in key-grid keyboard have been removed.
-The primary Weather entry point launches a GNOME
-client, Calendar and Clock have become Tabula Chronos, and Settings opens Tabula's own page, with a button for GNOME Settings.
-The old Tabula Weather
-remains explicitly accessible on Home during the transition; it is not an
-automatic fallback. Home, navigation and the power controls
-remain shell features. There is no built-in keyboard fallback.
+Since 2027-01-01 every tile on Home opens an app of the shell's own. Linux clients in a contained window remain
+for PDF files, CSV and other text files, sound files and office documents, and for the sign-in of Google and Microsoft.
 
 ```sh
 cargo test
 cargo run --bin mobile-os-shell
 ```
 
-Home's calendar zone and its time open Tabula Chronos; tapping the weather widget opens GNOME
-Weather. `chronos-service.py` runs with the shell. It reads and changes the calendars of Evolution
+Home's calendar zone and its time open Tabula Chronos; tapping the weather opens Tabula
+Cumulo. `chronos-service.py` runs with the shell. It reads and changes the calendars of Evolution
 Data Server on a thread of its own, works out the reminders of the next eight days, and passes them
 on, with alarms and timers, to `clock-service.py`, which keeps all of them in `clock-service.json`.
 `clock-service.py run` watches them: as a system service
@@ -2205,12 +2201,8 @@ needs the time zone on its `RECURRENCE-ID`, or it is added beside the day that i
 times of an event only name their zone, which has to be fetched from the calendar.
 "Updating the Linux userspace" below tells how an existing installation gets a
 newer shell with its helpers, services and settings.
-The Home/old Weather implementation defaults to US ZIP 97216, uses zippopotam.us and the US National Weather
-Service, and refreshes every 30 minutes. "Use my location" uses IP geolocation
-(ipwho.is) until a device location service is wired up. GNOME Weather's location
-and data are separate, and its
-handset integration remains unverified. GNOME Settings does not replace Tabula's own power and
-hardware controls. See `docs/ui-prototype.html` for a non-production interface
+Cumulo takes over the US ZIP code that the older weather on Home had. HERE uses IP geolocation (ipwho.is),
+not the satellite receiver. See `docs/ui-prototype.html` for a non-production interface
 mockup. The shell implements the reorganized Home, bottom navigation and a
 persisted light/dark palette. Home app tiles are ordered by confirmed launches
 from Home, counted locally in `state/app-usage.txt`; tied or unused apps retain
@@ -2360,13 +2352,14 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 | ZEPHYR | `music` | Tabula Zephyr (built into the shell) |
 | ALMANAC | `almanac` | Tabula Almanac (built into the shell) |
 | COMPASS, also a slate on Home | `maps` | Tabula Compass (built into the shell); eSpeak NG (`espeak-ng`) speaks its directions |
-| FILES | `files` | Thunar (`thunar`) |
-| NOTES | `notes` | Gnote (`gnote`) |
+| CITADEL, also a slate on Home | `files` | Tabula Citadel (built into the shell): files and archives |
+| FOLIO, also a slate on Home | `notes` | Tabula Folio (built into the shell): notes, checklists, drafts and text files |
 | ABACUS | `calculator` | Tabula Abacus (built into the shell); SymPy (`python3-sympy`) does its algebra |
 | BEACON | `browser` | Tabula Beacon (built into the shell); WebKitGTK (`gir1.2-webkit2-4.1`) draws its pages |
-| SETTINGS, also a slate on Home | `settings` | Tabula's settings (built into the shell), with a button for GNOME Settings (`gnome-control-center`) |
+| SETTINGS, also a slate on Home | `settings` | Tabula's settings (built into the shell); Google's and Microsoft's sign-in need `gnome-control-center` |
 | CHRONOS, also the calendar zone on Home | `chronos` | Tabula Chronos (built into the shell): calendar, world clocks, alarms and timers |
-| WEATHER | `weather` | GNOME Weather (`gnome-weather`) |
+| CUMULO, also the weather on Home | `weather` | Tabula Cumulo (built into the shell) |
+| REMUS, also a slate on Home | `remus` | Tabula Remus (built into the shell), with `tabula-remus-transport` from `crates/remus-native` |
 
 The tile Tabula Hardware / Power opens the same settings.
 
@@ -2380,7 +2373,7 @@ full even by the local book, which made every change take 10 seconds.
 
 Links are routed by `mobileos-mimeapps.list`. GNOME Web is no longer installed, and neither is
 `60_mobile-os-apps.gschema.override` with its settings; a phone that still has them can lose both.
-GNOME Maps is no longer installed either; Compass opens `geo:` links. It needs
+Gnote is not either; Folio copies its notes once and opens `.md`, `.markdown` and `.txt` files. GNOME Maps is no longer installed either; Compass opens `geo:` links. It needs
 `org.freedesktop.ModemManager1.Location` in `mobile-os-hardware.rules` where ModemManager has the receiver.
 
 On this phone ModemManager offers only cell ids (`3gpp-lac-ci`): it looks for the modem's location
@@ -2401,6 +2394,12 @@ open a second connection to the X server while they are shown and listen to XInp
 GNOME Calendar and GNOME Clocks are no longer installed either. Chronos uses the same calendars,
 and takes the alarms and cities of GNOME Clocks over while its settings are still there.
 Neither is GNOME Calculator; Abacus has taken its place. Its history is not taken over.
+Thunar, Xarchiver, GNOME Weather and Blueman are no longer installed: Citadel, Cumulo and Settings do their work. Citadel
+lists drives that are mounted, but nothing mounts one on the phone yet. `gir1.2-gweather-4.0` stays for the cities of Chronos.
+
+Remus has lost its GTK window: `scripts/remus-service.py` keeps the code that talked to the keyring and
+the transport, and `src/remus/` draws. Its entries in the keyring are the same, so identity, contacts and messages stay. The installers
+no longer put `tabula-remus`, `voice_call.py` and `remus-logo.png` into `/usr/local/bin`; a phone that still has them can lose them.
 GNOME Contacts is no longer installed. A phone that still has it also keeps
 `/usr/local/share/dbus-1/services/org.gnome.Contacts.service`, whose request is
 now refused, so nothing can open it outside the shell.

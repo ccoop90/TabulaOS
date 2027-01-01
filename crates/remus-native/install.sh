@@ -1,4 +1,5 @@
 #!/bin/sh
+# Installs the program that connects Remus. Its service and its screens belong to the shell.
 set -eu
 
 if [ "$#" -ne 2 ]; then
@@ -18,8 +19,5 @@ if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
     echo "error: native transport version does not match REMUS_VERSION" >&2
     exit 1
 fi
-install -D -m 0755 "$SCRIPT_DIR/tabula-remus.py" "$1/bin/tabula-remus"
-install -D -m 0644 "$SCRIPT_DIR/voice_call.py" "$1/bin/voice_call.py"
-install -D -m 0644 "$SCRIPT_DIR/remus-logo.png" "$1/bin/remus-logo.png"
 install -D -m 0755 "$2" "$1/bin/tabula-remus-transport"
-echo "Installed experimental Remus $actual in $1/bin."
+echo "Installed the transport of Remus $actual in $1/bin."

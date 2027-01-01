@@ -1,14 +1,11 @@
-"""Unprivileged hardware settings: system services enforce authorization."""
+"""Follows the radios for Home: `hardware-settings.py watch`. Settings' helper borrows the rest."""
 import json
-import getpass
 import os
 import re
 import shutil
 import socket
 import subprocess
 import sys
-import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 NM, MM, BLUEZ = "org.freedesktop.NetworkManager", "org.freedesktop.ModemManager1", "org.bluez"
@@ -54,56 +51,6 @@ def percent(value):
     return int(value)
 
 
-def text(value, label, limit=128):
-    if not value or len(value.encode()) > limit or any(c in value for c in "\r\n\0"):
-        raise ValueError(f"Invalid {label}.")
-    return value
-
-
-def wifi_connect(ssid, password):
-    text(ssid, "network name", 32)
-    if password:
-        text(password, "Wi-Fi password", 64)
-        if not (8 <= len(password) <= 63 or re.fullmatch(r"[0-9a-fA-F]{64}", password)):
-            raise ValueError("WPA password needs 8-63 characters or 64 hexadecimal digits.")
-    # An existing profile preserves WPA3/enterprise settings and saved credentials.
-    profiles = run("nmcli", "-g", "UUID", "connection", "show").splitlines()
-    for uuid in profiles:
-        if run("nmcli", "-g", "connection.type", "connection", "show", uuid) != "802-11-wireless":
-            continue
-        if run("nmcli", "-g", "802-11-wireless.ssid", "connection", "show", uuid) == ssid:
-            break
-    else:
-        if not password:
-            return run("nmcli", "--wait", "30", "device", "wifi", "connect", ssid)
-        security = run("nmcli", "-g", "SSID,SECURITY", "-e", "no",
-                       "device", "wifi", "list", "--rescan", "yes")
-        rows = [row[len(ssid) + 1:] for row in security.splitlines()
-                if row.startswith(ssid + ":")]
-        if not rows:
-            raise RuntimeError("Network not found. Scan again or use a saved profile.")
-        if not all(row in ("WPA2", "WPA1 WPA2", "WPA2 WPA3") for row in rows):
-            raise RuntimeError("This network requires WPA3-only or enterprise setup; "
-                               "use a provisioned NetworkManager profile.")
-        import uuid as uuid_module
-        uuid = str(uuid_module.uuid4())
-        run("nmcli", "connection", "add", "type", "wifi", "ifname", "*",
-            "con-name", "Mobile OS " + ssid, "connection.uuid", uuid,
-            "ssid", ssid, "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk-flags", "2",
-            "connection.permissions", "user:" + getpass.getuser(),
-            "connection.autoconnect", "no")
-    if not password:
-        return run("nmcli", "--wait", "30", "connection", "up", "uuid", uuid)
-    # The secret is neither a command-line argument nor saved in the shell's state.
-    with tempfile.TemporaryDirectory(prefix="mobile-os-wifi-") as directory:
-        path = Path(directory) / "secrets"
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as secrets:
-            secrets.write("802-11-wireless-security.psk:" + password + "\n")
-        return run("nmcli", "--wait", "30", "connection", "up", "uuid", uuid,
-                   "passwd-file", str(path))
-
-
 def mobile_data(on, apn="", patience=20):
     """Switches the internet over the SIM card, and says how that went.
 
@@ -131,7 +78,7 @@ def mobile_data(on, apn="", patience=20):
     summary = DATA_STATES[news["state"]][1]
     if news["state"] == "failed":
         raise RuntimeError(summary + news["problem"])
-    return summary + (f" Its APN is {apn}. Enter auto to leave that to the modem." if on and apn else "")
+    return summary + (f" Its APN is {apn}." if on and apn else "")
 
 
 def display_session():
@@ -168,47 +115,6 @@ def brightness(value):
                 "org.freedesktop.login1.Session", "SetBrightness", "ssu",
                 "backlight", device.name, level)
     return f"Brightness set to {amount}%."
-
-
-def status():
-    def ask(command):
-        try:
-            return run(*command, timeout=8)
-        except (RuntimeError, subprocess.TimeoutExpired) as error:
-            return f"Unavailable: {error}"
-
-    queries = [
-        ("Wi-Fi / network", ("nmcli", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device")),
-        ("Wi-Fi radio", ("nmcli", "radio", "wifi")),
-        ("Bluetooth", ("bluetoothctl", "show")),
-        ("Cellular / SIM", ("mmcli", "-L")),
-        ("Audio", ("pactl", "get-sink-volume", "@DEFAULT_SINK@")),
-        ("Speaker mute", ("pactl", "get-sink-mute", "@DEFAULT_SINK@")),
-        ("Microphone mute", ("pactl", "get-source-mute", "@DEFAULT_SOURCE@")),
-    ]
-    # At the same time, because a service that does not answer takes the whole 8 seconds.
-    with ThreadPoolExecutor(len(queries)) as pool:
-        details = pool.map(ask, [command for _, command in queries])
-    sections = [f"{title}\n{detail}" for (title, _), detail in zip(queries, details)]
-    for directory, title in [
-        ("/sys/class/power_supply", "Battery / charger"),
-        ("/sys/class/backlight", "Display backlight"),
-        ("/sys/class/video4linux", "Camera devices"),
-        ("/sys/bus/iio/devices", "Sensors"),
-        ("/sys/bus/nfc/devices", "NFC"),
-    ]:
-        devices = sorted(Path(directory).glob("*"))
-        details = []
-        for device in devices:
-            parts = [device.name]
-            for field in ("type", "status", "capacity", "brightness", "max_brightness", "name"):
-                if (device / field).is_file():
-                    parts.append(f"{field}={(device / field).read_text().strip()}")
-            details.append(" - ".join(parts))
-        sections.append(title + "\n" + ("\n".join(details) or "No device exposed by the kernel."))
-    sections.append("Hardware presence does not prove OnePlus driver support.\n"
-                    "NFC, camera and sensors require device bring-up; no fake toggles are provided.")
-    return "\n\n".join(sections)
 
 
 def signal_text(modem):
@@ -389,61 +295,5 @@ def watch_radios():
     loop.run()
 
 
-def execute(action, value="", secret=""):
-    if action == "refresh":
-        return status()
-    if action == "wifi-scan":
-        devices = run("nmcli", "-t", "-f", "DEVICE,TYPE", "device").splitlines()
-        if not any(row.endswith(":wifi") for row in devices):
-            raise RuntimeError("No Wi-Fi adapter is exposed by this kernel.")
-        return run("nmcli", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
-                   "device", "wifi", "list", "--rescan", "yes") or "No networks found."
-    if action in ("wifi-on", "wifi-off"):
-        return run("nmcli", "radio", "wifi", action.removeprefix("wifi-")) or "Wi-Fi request accepted."
-    if action == "wifi-connect":
-        return wifi_connect(value, secret)
-    if action == "wifi-disconnect":
-        devices = run("nmcli", "-t", "-f", "DEVICE,TYPE", "device").splitlines()
-        wireless = [line.rsplit(":", 1)[0] for line in devices if line.endswith(":wifi")]
-        if not wireless:
-            raise RuntimeError("No Wi-Fi interface is available.")
-        return "\n".join(run("nmcli", "device", "disconnect", device) for device in wireless)
-    if action in ("bluetooth-on", "bluetooth-off"):
-        return run("bluetoothctl", "power", action.removeprefix("bluetooth-"))
-    if action == "bluetooth-scan":
-        run("bluetoothctl", "--timeout", "10", "scan", "on", timeout=15)
-        return run("bluetoothctl", "devices")
-    if action in ("bluetooth-connect", "bluetooth-disconnect"):
-        if not re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", value):
-            raise ValueError("Enter a Bluetooth device address from Scan.")
-        return run("bluetoothctl", action.removeprefix("bluetooth-"), value)
-    if action in ("cellular-on", "cellular-off"):
-        return run("nmcli", "radio", "wwan", action.removeprefix("cellular-")) or "Cellular radio request accepted."
-    if action in ("data-on", "data-off"):
-        return mobile_data(action == "data-on", value)
-    if action == "brightness":
-        return brightness(value)
-    if action == "volume":
-        return run("pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{percent(value)}%") or "Volume updated."
-    if action in ("speaker-mute", "mic-mute"):
-        target = "sink" if action == "speaker-mute" else "source"
-        return run("pactl", f"set-{target}-mute", f"@DEFAULT_{target.upper()}@", "toggle") or "Mute toggled."
-    raise ValueError("Unknown hardware setting.")
-
-
-def main():
-    try:
-        request = json.load(sys.stdin)
-        if not isinstance(request, dict) or not all(
-                isinstance(request.get(key, ""), str) for key in ("action", "value", "secret")):
-            raise ValueError("Invalid hardware request.")
-        print(json.dumps({"summary": execute(request.get("action", ""),
-                                            request.get("value", ""), request.get("secret", ""))}))
-    except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-        print(error, file=sys.stderr)  # The shell shows this below the button.
-        return 1
-    return 0
-
-
 if __name__ == "__main__":
-    sys.exit(watch_radios() if sys.argv[1:] == ["watch"] else main())
+    sys.exit(watch_radios() if sys.argv[1:] == ["watch"] else "usage: hardware-settings.py watch")

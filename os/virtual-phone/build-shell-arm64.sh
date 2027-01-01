@@ -3,7 +3,7 @@
 # provisioned ARM64 build root (see provision-build-root.sh) as the sysroot.
 # The binary embeds the packaged asset path expected by build-image.sh.
 # Also builds the program that the Remus client talks through, which
-# apps/remus-native/install.sh takes: crates/remus-native/target/.
+# crates/remus-native/install.sh takes: crates/remus-native/target/.
 set -euo pipefail
 
 sysroot=${MOBILE_OS_SYSROOT:-$HOME/mobile-os-build/rootfs}

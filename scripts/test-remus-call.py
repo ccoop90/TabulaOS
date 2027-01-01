@@ -14,7 +14,7 @@ import unittest
 from gi.repository import GLib
 
 HERE = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("voice_call", HERE / "voice_call.py")
+spec = importlib.util.spec_from_file_location("remus_call", HERE / "remus_call.py")
 voice = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(voice)
 Gst = voice.Gst

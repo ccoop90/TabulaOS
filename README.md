@@ -59,6 +59,9 @@ included in this source repository.
   shows the pages with WebKitGTK, and `scripts/beacon-filters.py` turns filter lists into
   WebKit's rules. `scripts/beacon/` holds Mozilla's Readability 0.6.0 (Apache License 2.0),
   unchanged.
+- `src/folio/`: Tabula Folio, for notes, checklists and drafts. Each is a Markdown or
+  plain-text file in `Documents/Folio`. `markup.rs` turns Markdown into the page that
+  Almanac's reader draws, with Makepad's copy of pulldown-cmark.
 - `src/compass/`: Tabula Compass, for maps and directions. It opens on a live map of the
   world; search, opening hours, ways and public transport come live too. Regions can be
   put on the phone to do the same without a connection. It paints both kinds of map itself. Its
@@ -72,6 +75,16 @@ included in this source repository.
 - `src/abacus/`: Tabula Abacus, a pocket calculator that can be switched to a graphing calculator
   with algebra. It works out curves, tables and statistics itself. Its service,
   `scripts/abacus-service.py`, does the algebra with SymPy.
+- `src/cumulo/`: Tabula Cumulo, for the weather. Its service, `scripts/cumulo-service.py`, asks
+  Open-Meteo for forecasts, the air and places, and the US National Weather Service for warnings.
+- `src/citadel/`: Tabula Citadel, for the files of the phone and of drives that are mounted. Its
+  service, `scripts/citadel-service.py`, unpacks and makes archives.
+- `src/remus/`: Tabula Remus on TabulaOS, for messages, posts and calls with saved contacts. Its
+  service, `scripts/remus-service.py`, keeps the identity and the contacts in the keyring, and
+  `scripts/remus_call.py` carries the sound of calls with GStreamer.
+- `src/settings/`: the settings. `scripts/settings-service.py` talks to NetworkManager, BlueZ,
+  ModemManager, PulseAudio, logind and GNOME Online Accounts for them.
+- `src/trash.rs`: the trash that Vision, Folio and Citadel share.
 - `src/keyboard/`: the on-screen keyboard, with corrections, next words, glide typing and
   emoji. `english.zst` is made by `os/keyboard/make-words.py` from the English word list of
   Android's LatinIME (Apache License 2.0), counts of neighbouring words in the sentences of
@@ -80,7 +93,6 @@ included in this source repository.
   building block.
 - `crates/remus-native/`: Linux transport and backend for authenticated sessions,
   directly over TCP or through the relay.
-- `apps/remus-native/`: experimental native Linux Remus interface.
 - `crates/remus-android/`: native Android bridge to the Remus core.
 - `apps/remus-android/`: experimental Android local-Wi-Fi messaging and calling app.
 - `scripts/`: native-app host, handoff, hardware helpers and the virtual-phone launcher.
@@ -124,15 +136,16 @@ It is not a standalone OS installation and does not replace Android.
 
 The Slate home screen shows the local clock, next local event and weather,
 with shortcuts to communications, music, photos and the expandable app list.
-The Remus tile requests the native Linux `tabula-remus` client. It must be
-installed separately as described below; the shell does not invoke an Android
-app.
+The Remus tile opens Tabula Remus. Its cryptography is in a program of its own, which must be
+installed separately as described below.
 The Zephyr tile shows the current track. The Courier tile opens Tabula Courier for calls,
 texts, email and contacts, and shows a call in progress, missed calls, and new texts and
 email. The Settings tile opens Settings, and shows the state of Wi-Fi, the mobile signal,
 mobile data, roaming, Bluetooth, NFC and airplane mode. The Vision tile opens photos and
 videos, and the Camera tile Vision's camera.
 The Almanac tile opens the offline library; its slate shows the page read last.
+The Folio slate opens the notes, and its NEW NOTE button a new one with the keyboard. Once a
+note is pinned, the slate shows its title and how much of its checklist is done.
 The Beacon tile opens the web browser, and so do links in other apps.
 The Compass tile opens the map, and so do links to places in other apps; its slate shows
 the next turn while a way is being followed.
@@ -140,6 +153,8 @@ The calendar zone on Home is a part of Tabula Chronos: a tap on a day opens that
 the next event opens the event, and one on the alarm or timer at its top right opens these.
 The large clock opens the world clocks. Calendar files and `webcal:` links in other apps open
 Chronos too.
+The weather on Home comes from Tabula Cumulo and opens it. The Citadel tile opens the files, and so do
+folders and archives in other apps.
 The Abacus tile opens the calculator as it was left, as the pocket or the graphing one. Chronos and
 Abacus have slates on Home as well.
 
@@ -168,13 +183,13 @@ need its Wi-Fi):
 
 ```sh
 cargo test --manifest-path crates/remus-native/Cargo.toml --test relay_interop -- --ignored
-/usr/bin/python3 -m unittest -v apps/remus-native/test_voice_call.py
-/usr/bin/python3 -m unittest -v apps/remus-native/test_client.py
+/usr/bin/python3 scripts/test-remus-call.py -v
+/usr/bin/python3 scripts/test-remus-service.py -v
 ```
 
-### Experimental native Remus client
+### Tabula Remus on TabulaOS (experimental)
 
-The Linux client supports text messages, voice calls and a contact-only
+Remus in the shell supports text messages, voice calls and a contact-only
 seven-day feed. Both people must manually verify each other's identity codes,
 save each other as contacts, and connect over IPv4 or use the same automatic
 relay. Up to 500 recent messages and 500 feed posts (each within a 256 KiB cap)
@@ -189,11 +204,12 @@ their queued feed posts to the native client. Text messages are queued for up to
 expired status, and a message that got lost with the connection is sent again.
 Only contacts whose version knows no queued messages get live ones, which are
 not confirmed.
-When disconnected, press Enter or select QUEUE to queue a saved contact's
-message. A later authenticated receipt can update an expired message's status.
+Without a connection a message waits, and its bubble says so. A message that was not delivered in
+time can be sent again with a tap. A later authenticated receipt can still update its status.
 Delivery and retries require both clients to be connected, directly or through
-the relay; native background and offline mailbox delivery are not supported.
-Native clients do not send read receipts.
+the relay; offline mailbox delivery is not supported. The service goes on while it is connected,
+also when another app is on the screen, and an incoming call opens Remus.
+Remus on TabulaOS does not send read receipts.
 Queued items lack recipient forward secrecy: later compromise of a recipient's
 identity key may expose previously recorded queued items.
 Relay mode verifies the relay's TLS certificate and hostname and exposes the
@@ -218,31 +234,28 @@ select the contact on Android, open Settings and Advanced settings, reset the
 automatic connection, and choose Listen or Connect with the matching address
 and port. Android direct mode requires both devices on the same Wi-Fi subnet.
 
-The client needs Python 3, GTK 3, the Python GI bindings, the Secret 1 and
+Its service needs Python 3, the Python GI bindings, the Secret 1 and
 GStreamer 1.0 GI typelibs, the GStreamer base/good/bad and libnice plugins,
 PulseAudio, the `python3-qrcode` package, system TLS CA certificates, a private
 `XDG_RUNTIME_DIR`, and a Secret Service keyring. On native OnePlus builds,
-use the keyboard inside the keyring prompt to create or unlock it. While
-the prompt has exclusive input, tap **Cancel** to return to Remus, then
-**Retry identity lookup** under **contacts** to try again. The native client
-can copy its Android-compatible public-key payload or display it as a QR code.
-It accepts raw key codes and Android Remus v1/v2/contact/invitation payloads in
-the contact field. Save verified contact codes with a name in the client and
-select them from the saved contacts list; only saved contacts can be connected,
-and there can be 500 at most. The identity, contacts, and bounded message
+use the keyboard inside the keyring prompt to create or unlock it. If the prompt was
+cancelled, Remus offers to try again. **ME** shows the code of the phone as text and as a
+picture that Remus on Android can scan. New contacts are added with such a code:
+raw key codes and Android Remus v1/v2/contact/invitation payloads are accepted.
+Only saved contacts can be connected, and there can be 500 at most. The identity, contacts, and bounded message
 history are stored in the keyring; losing it can permanently lose them. Existing
 key-only identities are preserved when contacts are saved.
-Build and install on the target Linux architecture, choosing a prefix on the
+Build and install the transport on the target Linux architecture, choosing a prefix on the
 shell's `PATH`:
 
 ```sh
 cargo build --manifest-path crates/remus-native/Cargo.toml --release --locked
-sh apps/remus-native/install.sh "$HOME/.local" \
+sh crates/remus-native/install.sh "$HOME/.local" \
   crates/remus-native/target/release/tabula-remus-transport
 ```
 
 Add `$HOME/.local/bin` to `PATH` when using this prefix. Existing OS images do
-not yet package the client automatically. The installer checks that its
+not yet package the transport automatically. The installer checks that its
 backend version matches `REMUS_VERSION`; it does not install dependencies.
 For the phone, `os/virtual-phone/build-shell-arm64.sh` cross-compiles the backend
 together with the shell. Both change together: raise the version when they do.
@@ -608,13 +621,13 @@ must be installed on the host; missing clients report an error when opened.
 On Ubuntu/Mint, install the Home clients with:
 
 ```sh
-sudo apt-get install thunar gnote python3-sympy espeak-ng \
+sudo apt-get install python3-sympy espeak-ng python3-qrcode \
   gir1.2-webkit2-4.1 evolution-data-server gnome-online-accounts \
   gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
   gir1.2-ecal-2.0 gir1.2-gweather-4.0 \
   gir1.2-gst-plugins-base-1.0 gstreamer1.0-x gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
   gstreamer1.0-plugins-ugly gstreamer1.0-libav python3-xapian \
-  gnome-control-center gnome-weather blueman
+  gnome-control-center
 ```
 
 `TABULA_CAMERA_SOURCE` pretends a camera, or several separated by `|`, on a machine
@@ -625,6 +638,9 @@ without one. Each is a GStreamer pipeline description, for example
 packs, and `TABULA_BEACON_LISTS` the one from which Beacon fetches `easylist.txt` and
 `easyprivacy.txt`. `ALMANAC_PACK=file.zim cargo test --release --bin mobile-os-shell -- --ignored real_pack`
 reads the pages of a real pack.
+
+`TABULA_CUMULO_FORECAST`, `TABULA_CUMULO_AIR`, `TABULA_CUMULO_PLACES`, `TABULA_CUMULO_WARNINGS` and
+`TABULA_CUMULO_HERE` replace the addresses of Cumulo's servers.
 
 `TABULA_COMPASS_LIBRARY` replaces the address of Geofabrik's list of regions, and
 `TABULA_COMPASS_TRAFFIC` and `TABULA_COMPASS_TRANSIT` those of TomTom's and Transitous' servers.

@@ -289,7 +289,7 @@ class VoiceCall:
         self._fail(str(error))
 
     def _on_main_thread(self, action, *args):
-        """GStreamer calls back on its own threads, which can neither close the pipeline nor use GTK."""
+        """GStreamer calls back on its own threads, which can neither close the pipeline nor touch Remus' state."""
         def run():
             if not self.closed:
                 action(*args)

@@ -1,7 +1,7 @@
 //! Shows a page as a scrolling list of blocks.
 
 use super::page::{Block, Kind};
-use crate::list::{Pointer, TAP_DISTANCE};
+use crate::list::{Pointer, Press, TAP_DISTANCE};
 use makepad_widgets::html::Html;
 use makepad_widgets::makepad_html::HtmlDoc;
 use makepad_widgets::text_flow::TextFlow;
@@ -94,6 +94,13 @@ pub struct AlmanacPage {
     size: f32,
     #[rust]
     pressed: Option<(String, Vec2d)>,
+    /// The blocks on screen, which Folio lets the user tap.
+    #[rust]
+    drawn: Vec<(usize, WidgetRef)>,
+    #[rust]
+    block: Press<usize>,
+    #[rust]
+    tapped: Option<usize>,
 }
 
 impl AlmanacPage {
@@ -128,8 +135,25 @@ impl AlmanacPage {
         }
     }
 
+    /// The block that was tapped beside its links.
+    pub fn take_block(&mut self) -> Option<usize> {
+        self.tapped.take()
+    }
+
     /// Returns the address of a link that was tapped.
     pub fn follow(&mut self, cx: &mut Cx, pointer: Pointer) -> Option<String> {
+        let link = self.follow_link(cx, pointer);
+        let list = self.view.portal_list(cx, ids!(blocks));
+        let free = self.pressed.is_none() && !list.was_scrolling();
+        let drawn = &self.drawn;
+        self.tapped = self.block.follow(pointer, |at| {
+            let ready = free && list.area().rect(cx).contains(at);
+            drawn.iter().find(|(_, row)| ready && row.area().rect(cx).contains(at)).map(|(index, _)| *index)
+        });
+        link
+    }
+
+    fn follow_link(&mut self, cx: &mut Cx, pointer: Pointer) -> Option<String> {
         match pointer {
             Pointer::Down(at) => {
                 let list = self.view.portal_list(cx, ids!(blocks));
@@ -183,6 +207,7 @@ impl Widget for AlmanacPage {
             let Some(mut list) = item.borrow_mut::<PortalList>() else {
                 continue;
             };
+            self.drawn.clear();
             list.set_item_range(cx, 0, self.blocks.len());
             while let Some(index) = list.next_visible_item(cx) {
                 let Some(block) = self.blocks.get(index) else {
@@ -196,10 +221,14 @@ impl Widget for AlmanacPage {
                     Kind::Item(0) => (id!(Item), 1.0),
                     Kind::Item(1) => (id!(InnerItem), 1.0),
                     Kind::Item(_) => (id!(InmostItem), 1.0),
+                    Kind::Task(0, _) => (id!(Task), 1.0),
+                    Kind::Task(1, _) => (id!(InnerTask), 1.0),
+                    Kind::Task(..) => (id!(InmostTask), 1.0),
                     Kind::Quote => (id!(Quote), 1.0),
                     Kind::Code => (id!(CodeBlock), 0.9),
                     Kind::Pair => (id!(Pair), 0.9),
                     Kind::Record => (id!(Record), 0.95),
+                    Kind::Rule => (id!(Rule), 1.0),
                 };
                 let row = list.item(cx, index, template);
                 for (id, text) in [(ids!(marker), &block.marker), (ids!(body), &block.html)] {
@@ -209,7 +238,11 @@ impl Widget for AlmanacPage {
                     }
                     part.set_text(cx, text);
                 }
+                if let Kind::Task(_, done) = block.kind {
+                    row.view(cx, ids!(tick)).set_uniform(cx, live_id!(done), &[if done { 1.0 } else { 0.0 }]);
+                }
                 row.draw_all(cx, &mut Scope::empty());
+                self.drawn.push((index, row));
             }
         }
         DrawStep::done()

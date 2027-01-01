@@ -24,12 +24,12 @@ spec.loader.exec_module(host)
 
 class AppHandoffTests(unittest.TestCase):
     def test_windowless_handoff_reports_at_the_exact_deadline_once(self):
-        pending = {20: (float(host.APP_WINDOW_TIMEOUT), "GNOME Weather", frozenset())}
+        pending = {20: (float(host.APP_WINDOW_TIMEOUT), "Online accounts", frozenset())}
         notify = Mock()
         host.expire_handoffs(pending, host.APP_WINDOW_TIMEOUT - 0.001, notify)
         notify.assert_not_called()
         host.expire_handoffs(pending, host.APP_WINDOW_TIMEOUT, notify)
-        notify.assert_called_once_with("GNOME Weather did not create a window within 180 seconds.")
+        notify.assert_called_once_with("Online accounts did not create a window within 180 seconds.")
         self.assertFalse(pending)
         host.expire_handoffs(pending, host.APP_WINDOW_TIMEOUT + 1, notify)
         self.assertEqual(notify.call_count, 1)
@@ -41,10 +41,10 @@ class AppHandoffTests(unittest.TestCase):
         notify = Mock()
         with tempfile.TemporaryFile("w+b", buffering=0) as output:
             output.write(b"WebKit helper is missing")
-            host.report_handoff_exit(process, "GNOME Weather", output, checked, notify)
+            host.report_handoff_exit(process, "Online accounts", output, checked, notify)
             notify.assert_called_once_with(
-                "GNOME Weather handoff failed (-5): WebKit helper is missing")
-            host.report_handoff_exit(process, "GNOME Weather", output, checked, notify)
+                "Online accounts handoff failed (-5): WebKit helper is missing")
+            host.report_handoff_exit(process, "Online accounts", output, checked, notify)
         self.assertEqual(notify.call_count, 1)
 
     def test_running_and_successful_handoffs_do_not_report_errors(self):
@@ -52,34 +52,33 @@ class AppHandoffTests(unittest.TestCase):
             process = Mock(pid=20)
             process.poll.return_value = status
             notify = Mock()
-            host.report_handoff_exit(process, "GNOME Weather", None, set(), notify)
+            host.report_handoff_exit(process, "Online accounts", None, set(), notify)
             notify.assert_not_called()
 
     def test_reused_single_window_client_is_brought_to_the_front(self):
-        navigation = ["weather", "files"]
-        owners = {"weather": 10, "files": 20}
-        names = {10: "GNOME Weather", 20: "Thunar"}
-        self.assertTrue(host.resume_client(navigation, owners, names, "GNOME Weather"))
-        self.assertEqual(navigation, ["files", "weather"])
-        self.assertFalse(host.resume_client(navigation, owners, names, "Gnote"))
-        self.assertEqual(navigation, ["files", "weather"])
+        navigation = ["online-accounts", "pdf"]
+        owners = {"online-accounts": 10, "pdf": 20}
+        names = {10: "Online accounts", 20: "Document Reader"}
+        self.assertTrue(host.resume_client(navigation, owners, names, "Online accounts"))
+        self.assertEqual(navigation, ["pdf", "online-accounts"])
+        self.assertFalse(host.resume_client(navigation, owners, names, "GNOME Calculator"))
+        self.assertEqual(navigation, ["pdf", "online-accounts"])
 
-    def test_a_folder_is_an_argument_of_its_app(self):
-        folder = "/tmp/a folder; $(touch bad)"
-        self.assertEqual(
-            host.handoff_command_for({"kind": "files", "file": folder}, Path("/tmp/profile")),
-            ["thunar", folder],
-        )
+    def test_a_file_is_an_argument_of_its_app(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = "/tmp/a file; $(touch bad).pdf"
+            self.assertEqual(
+                host.handoff_command_for({"kind": "pdf", "file": file}, Path(directory)), ["evince", file])
 
     def test_nested_handoffs_keep_the_callers_window_in_the_stack(self):
-        names = {10: "Gnote", 20: "Thunar"}
-        owners = {"notes": 10, "files": 20, "event": 10}
-        self.assertEqual(host.navigation_activity(["notes"], owners, names),
-                         "Gnote\nBack to Home")
-        self.assertEqual(host.navigation_activity(["notes", "files"], owners, names),
-                         "Thunar\nBack to Gnote")
-        self.assertEqual(host.navigation_activity(["notes", "files", "event"], owners, names),
-                         "Gnote\nBack to Thunar")
+        names = {10: "Text Editor", 20: "Document Reader"}
+        owners = {"text": 10, "pdf": 20, "event": 10}
+        self.assertEqual(host.navigation_activity(["text"], owners, names),
+                         "Text Editor\nBack to Home")
+        self.assertEqual(host.navigation_activity(["text", "pdf"], owners, names),
+                         "Document Reader\nBack to Text Editor")
+        self.assertEqual(host.navigation_activity(["text", "pdf", "event"], owners, names),
+                         "Text Editor\nBack to Document Reader")
 
     def test_web_and_mail_uris_keep_query_and_callback_bytes(self):
         for uri, kind in (
@@ -112,15 +111,34 @@ class AppHandoffTests(unittest.TestCase):
             path.unlink()
             self.assertRaises(FileNotFoundError, host.app_open.request_for, path.as_uri())
 
+    def test_notes_go_to_folio_and_tables_to_the_text_editor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, kind in (("a.md", "folio"), ("b.TXT", "folio"), ("c.markdown", "folio"), ("d.csv", "text")):
+                path = Path(directory) / name
+                path.touch()
+                self.assertEqual(host.app_open.request_for(str(path)), {"kind": kind, "file": str(path)})
+        self.assertEqual(host.app_open.SHELL_APPS["folio"], "folio")
+
+    def test_folders_and_archives_go_to_citadel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("a.zip", "b.tar.gz", "c.TXZ", "d.bz2"):
+                path = Path(directory) / name
+                path.touch()
+                self.assertEqual(host.app_open.request_for(str(path)), {"kind": "archive", "file": str(path)})
+        self.assertEqual((host.app_open.SHELL_APPS["files"], host.app_open.SHELL_APPS["archive"]), ("citadel", "citadel"))
+
     def test_socket_accepts_request_and_reports_launch_errors(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory}):
+            document = Path(directory) / "a.pdf"
+            document.touch()
             server = host.AppHandoff()
             try:
                 self.assertEqual(server.path.stat().st_mode & 0o777, 0o600)
                 for request, failure in (
-                    ({"kind": "files", "file": directory}, False),
-                    # Compass and Beacon open these themselves.
+                    ({"kind": "pdf", "file": str(document)}, False),
+                    # Citadel, Compass and Beacon open these themselves.
+                    ({"kind": "files", "file": directory}, True),
                     ({"kind": "maps", "uri": "geo:51.5,-0.12"}, True),
                     ({"kind": "browser", "uri": "https://example.com"}, True),
                     ({"kind": "email", "uri": "https://example.com"}, True),
@@ -136,9 +154,9 @@ class AppHandoffTests(unittest.TestCase):
                         self.assertEqual(bool(accepted), not failure)
                 with socket.socket(socket.AF_UNIX) as client:
                     client.connect(str(server.path))
-                    client.sendall(json.dumps({"kind": "files", "file": directory}).encode() + b"\n")
+                    client.sendall(json.dumps({"kind": "pdf", "file": str(document)}).encode() + b"\n")
                     def fail(request):
-                        raise RuntimeError("Files is not installed.")
+                        raise RuntimeError("Document Reader is not installed.")
                     server.poll(fail)
                     self.assertIn("not installed", json.loads(client.recv(4096))["error"])
             finally:
@@ -273,15 +291,15 @@ class AppHandoffTests(unittest.TestCase):
                               lambda _: False, lambda: next(times), lambda _: None)
 
     def test_the_shell_can_ask_for_an_app_without_anything_to_open(self):
-        self.assertEqual(host.handoff_command_for({"kind": "notes"}, Path("/tmp/profile")),
-                         ["gnote"])
+        self.assertEqual(host.handoff_command_for({"kind": "online-accounts"}, Path("/tmp/profile")),
+                         ["gnome-control-center", "online-accounts"])
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory}):
             server = host.AppHandoff()
             try:
-                for request, accepted in (({"kind": "notes"}, True), ({"kind": "pdf"}, False),
-                                          ({"kind": "email"}, False), ({"kind": "maps"}, False), ({"kind": []}, False),
-                                          ({"kind": "notes", "also": 1}, False), ({}, False)):
+                for request, accepted in (({"kind": "online-accounts"}, True), ({"kind": "pdf"}, False),
+                                          ({"kind": "email"}, False), ({"kind": "weather"}, False), ({"kind": []}, False),
+                                          ({"kind": "online-accounts", "also": 1}, False), ({}, False)):
                     with socket.socket(socket.AF_UNIX) as client:
                         client.connect(str(server.path))
                         client.sendall(json.dumps(request).encode() + b"\n")
@@ -291,10 +309,10 @@ class AppHandoffTests(unittest.TestCase):
                         self.assertEqual(launched, [request] if accepted else [])
             finally:
                 server.close()
-        with patch.object(host.app_open.sys, "argv", ["open", "--client", "notes"]), \
+        with patch.object(host.app_open.sys, "argv", ["open", "--client", "online-accounts"]), \
                 patch.object(host.app_open, "send_request") as send:
             self.assertEqual(host.app_open.main(), 0)
-        send.assert_called_once_with({"kind": "notes"})
+        send.assert_called_once_with({"kind": "online-accounts"})
 
     def test_existing_host_socket_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -349,11 +367,13 @@ class AppHandoffTests(unittest.TestCase):
     def test_nobody_waiting_for_the_answer_is_not_an_error(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory}):
+            document = Path(directory) / "a.pdf"
+            document.touch()
             server = host.AppHandoff()
             try:
                 with socket.socket(socket.AF_UNIX) as client:
                     client.connect(str(server.path))
-                    client.sendall(json.dumps({"kind": "files", "file": directory}).encode() + b"\n")
+                    client.sendall(json.dumps({"kind": "pdf", "file": str(document)}).encode() + b"\n")
                 launched = []
                 server.poll(launched.append)
                 self.assertEqual(len(launched), 1)
@@ -439,9 +459,11 @@ class RunningHostTests(unittest.TestCase):
         self.pipe = os.open(pipe, os.O_RDWR | os.O_CLOEXEC)
         self.app = ["cat", str(pipe)]
         self.screen = FakeScreen(pipe)
-        self.text = self.folder / "list.txt"
+        self.text = self.folder / "list.csv"
         self.text.touch()
-        self.commands = {"notes": self.app, "files": ["true"]}
+        self.document = self.folder / "book.pdf"
+        self.document.touch()
+        self.commands = {"online-accounts": self.app, "pdf": ["true"]}
 
         def contain(x, window, _container, _bounds):
             x.call("XMapWindow", int(window, 16))
@@ -468,7 +490,7 @@ class RunningHostTests(unittest.TestCase):
     def file(self, suffix):
         return self.stem.with_suffix(suffix)
 
-    def start(self, kind="notes"):
+    def start(self, kind="online-accounts"):
         self.replace(patch.object(host.sys, "argv", [
             "host", "--kind", kind, "--profile", str(self.folder / "profile"),
             "--geometry", str(self.file(".bounds"))]))
@@ -501,7 +523,7 @@ class RunningHostTests(unittest.TestCase):
             unittest.mock.call("XFlush")) >= before + count, "progress")
 
     def link(self, uri=None):
-        self.ask(host.app_open.request_for(uri or str(self.folder)))
+        self.ask(host.app_open.request_for(uri or str(self.document)))
 
     def ask(self, request):
         with socket.socket(socket.AF_UNIX) as client:
@@ -514,8 +536,8 @@ class RunningHostTests(unittest.TestCase):
         self.start()
         self.link()
         self.until(self.file(".show").exists, "request to the shell")
-        self.assertEqual(self.file(".show").read_text(), "files")
-        # The shell takes it once, and shows the folder instead of this app.
+        self.assertEqual(self.file(".show").read_text(), "pdf")
+        # The shell takes it once, and shows the document instead of this app.
         self.file(".show").unlink()
         with patch.object(host, "expire_handoffs") as expire:
             self.file(".hidden").touch()
@@ -527,11 +549,11 @@ class RunningHostTests(unittest.TestCase):
 
     def test_a_link_that_opens_or_fails_here_is_not_for_the_shell(self):
         self.start()
-        self.commands["files"] = self.app
+        self.commands["pdf"] = self.app
         self.link()
-        self.until(lambda: "Thunar" in self.title(), "folder")
+        self.until(lambda: "Document Reader" in self.title(), "document")
         # This app now passes the next link to itself.
-        self.commands["files"] = ["true"]
+        self.commands["pdf"] = ["true"]
         self.link()
         self.turns()
         self.assertFalse(self.file(".show").exists())
@@ -545,16 +567,16 @@ class RunningHostTests(unittest.TestCase):
         holds = self.file(".holds")
         self.until(holds.exists, "list of the apps")
         self.assertEqual(holds.read_text(), "")
-        for kind, uri, name in (("files", str(self.folder), "Thunar"),
+        for kind, uri, name in (("pdf", str(self.document), "Document Reader"),
                                 ("text", str(self.text), "Text Editor")):
             self.commands[kind] = self.app
             self.link(uri)
             self.until(lambda: name in self.title(), kind)
-        self.assertEqual(holds.read_text(), "files\ntext")
-        # The shell asks for the folder, which is behind the text now. It is not started again.
-        self.commands["files"] = ["false"]
-        self.ask({"kind": "files"})
-        self.until(lambda: self.title() == "Thunar\nBack to Text Editor", "folder in front")
+        self.assertEqual(holds.read_text(), "pdf\ntext")
+        # The shell asks for the accounts, which are behind the text now. They are not started again.
+        self.commands["online-accounts"] = ["false"]
+        self.ask({"kind": "online-accounts"})
+        self.until(lambda: self.title() == "Online accounts\nBack to Text Editor", "accounts in front")
         self.turns()
         self.dialogs.MessageDialog.assert_not_called()
 
@@ -566,7 +588,7 @@ class RunningHostTests(unittest.TestCase):
         self.file(".hidden").unlink()
         self.until(lambda: 2 in self.screen.mapped_windows, "app in front")
         self.assertTrue(self.shared.is_symlink())
-        self.until(lambda: "Gnote" in self.title(), "title")
+        self.until(lambda: "Online accounts" in self.title(), "title")
 
     def test_a_full_storage_does_not_end_the_host(self):
         obstacles = [self.file(".activity.tmp"), self.file(".input.tmp")]

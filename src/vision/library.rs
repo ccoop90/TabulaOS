@@ -1,7 +1,7 @@
 //! Finds the photos and videos on the device.
 
-use super::trash;
 use crate::folders::user_folder;
+use crate::trash;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};

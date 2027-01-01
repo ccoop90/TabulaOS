@@ -19,6 +19,8 @@ mod courier;
 use courier::{Courier, Tab, Wish};
 mod door;
 mod folders;
+mod folio;
+use folio::Folio;
 mod keyboard;
 use keyboard::{InputState, Keyboard, Target};
 mod list;
@@ -30,20 +32,24 @@ use native_apps::NativeApps;
 mod battery;
 mod chronos;
 use chronos::{Chronos, Entry};
+mod citadel;
+use citadel::Citadel;
+mod cumulo;
+use cumulo::Cumulo;
+mod remus;
+use remus::Remus;
 mod service;
 mod settings;
-use settings::{HardwareSettings, REFRESH};
+use settings::{Page, Settings};
 mod storage;
+mod trash;
 mod vision;
 use vision::Vision;
 mod zephyr;
 use zephyr::Zephyr;
 use makepad_widgets::makepad_draw::text::{fonts::Fonts, rasterizer::OutlineRasterizationMode};
-use makepad_widgets::makepad_platform::{
-    event::TouchState, HttpMethod, HttpRequest, NetworkResponse,
-};
+use makepad_widgets::makepad_platform::event::TouchState;
 use navigation::{NavigationGesture, NavigationGestureTracker, Origin, Origins, Press};
-use serde_json::Value;
 use storage::DataStore;
 
 /// Makepad's way to start the shell. It also makes a `main` of its own, which goes unused.
@@ -82,13 +88,16 @@ const HOME_APPS: [(&str, &str, &str); 13] = [
     ("maps", "Compass", "COMPASS"),
     ("music", "Zephyr", "ZEPHYR"),
     ("chronos", "Chronos", "CHRONOS"),
-    ("weather", "Weather", "WEATHER"),
-    ("files", "Files", "FILES"),
-    ("notes", "Notes", "NOTES"),
+    ("weather", "Cumulo", "CUMULO"),
+    ("files", "Citadel", "CITADEL"),
+    ("notes", "Folio", "FOLIO"),
     ("calculator", "Abacus", "ABACUS"),
     ("settings", "Settings", "SETTINGS"),
     ("almanac", "Almanac", "ALMANAC"),
 ];
+
+/// What Home asks for to begin a note at once.
+const NEW_NOTE: &str = "new-note";
 
 fn home_app_slots() -> [&'static [LiveId]; 13] {
     [
@@ -109,14 +118,17 @@ fn home_app_slots() -> [&'static [LiveId]; 13] {
 }
 
 /// The pictures on the slates: how much of the line's colour each point has.
-fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 9] {
+fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 12] {
     [
         (ids!(abacus_icon), include_bytes!("icons/abacus.png")),
         (ids!(almanac_icon), include_bytes!("icons/almanac.png")),
         (ids!(beacon_icon), include_bytes!("icons/beacon.png")),
         (ids!(chronos_icon), include_bytes!("icons/chronos.png")),
+        (ids!(citadel_icon), include_bytes!("icons/citadel.png")),
         (ids!(compass_icon), include_bytes!("icons/compass.png")),
         (ids!(courier_icon), include_bytes!("icons/courier.png")),
+        (ids!(cumulo_icon), include_bytes!("icons/cumulo.png")),
+        (ids!(folio_icon), include_bytes!("icons/folio.png")),
         (ids!(remus_icon), include_bytes!("icons/remus.png")),
         (ids!(vision_icon), include_bytes!("icons/vision.png")),
         (ids!(zephyr_icon), include_bytes!("icons/zephyr.png")),
@@ -346,9 +358,6 @@ script_mod! {
         align: Align{x: 1.0 y: 0.5}
         padding: Inset{right: 14}
     }
-
-    // Settings answers right below the buttons that were pressed.
-    let SettingsAnswer = Label{visible: false width: Fill height: Fit max_lines: 80 text: ""}
 
     // One of the states in the Settings slate.
     let RadioState = View{
@@ -847,6 +856,161 @@ script_mod! {
         draw_name +: {text_style: theme.font_bold{font_size: 9}}
     }
 
+    // Drawn on a field of 64 by 64, whatever its size on the screen.
+    set_type_default() do #(cumulo::view::DrawSky::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        kind: 0.0
+        night: 0.0
+        sun: uniform(SlateAmber)
+        cloud: uniform(ShellText)
+        water: uniform(#x6e9eca)
+        ground: uniform(ShellBg)
+        pixel: fn() {
+            let sdf = Sdf2d.viewport(self.pos * 64.0)
+            if self.kind < 1.5 {
+                // The sun or the moon; in the corner if there is a cloud in front of it.
+                let mut x = 32.0
+                let mut y = 32.0
+                let mut r = 12.0
+                if self.kind > 0.5 {
+                    x = 43.0
+                    y = 22.0
+                    r = 9.0
+                }
+                if self.night > 0.5 {
+                    sdf.circle(x, y, r + 3.0)
+                    sdf.circle(x + 8.0, y - 5.0, r + 1.0)
+                    sdf.subtract()
+                    sdf.fill(self.sun)
+                } else {
+                    sdf.circle(x, y, r)
+                    sdf.fill(self.sun)
+                    let near = r + 4.0
+                    let far = r + 9.0
+                    let n = near * 0.707
+                    let f = far * 0.707
+                    sdf.move_to(x, y - near)
+                    sdf.line_to(x, y - far)
+                    sdf.move_to(x, y + near)
+                    sdf.line_to(x, y + far)
+                    sdf.move_to(x - near, y)
+                    sdf.line_to(x - far, y)
+                    sdf.move_to(x + near, y)
+                    sdf.line_to(x + far, y)
+                    sdf.move_to(x - n, y - n)
+                    sdf.line_to(x - f, y - f)
+                    sdf.move_to(x + n, y - n)
+                    sdf.line_to(x + f, y - f)
+                    sdf.move_to(x - n, y + n)
+                    sdf.line_to(x - f, y + f)
+                    sdf.move_to(x + n, y + n)
+                    sdf.line_to(x + f, y + f)
+                    sdf.stroke(self.sun, 1.5)
+                }
+                if self.kind < 0.5 {
+                    return sdf.result
+                }
+                sdf.circle(17.0, 43.0, 12.0)
+                sdf.circle(29.0, 35.0, 15.0)
+                sdf.circle(41.0, 43.0, 12.0)
+                sdf.rect(17.0, 41.0, 24.0, 14.0)
+                sdf.fill(self.ground)
+                sdf.circle(17.0, 43.0, 9.0)
+                sdf.circle(29.0, 35.0, 12.0)
+                sdf.circle(41.0, 43.0, 9.0)
+                sdf.rect(17.0, 41.0, 24.0, 11.0)
+                sdf.fill(self.cloud)
+                return sdf.result
+            }
+            if self.kind > 2.5 && self.kind < 3.5 {
+                sdf.rect(14.0, 18.0, 36.0, 4.0)
+                sdf.rect(8.0, 27.0, 40.0, 4.0)
+                sdf.rect(16.0, 36.0, 40.0, 4.0)
+                sdf.rect(12.0, 45.0, 32.0, 4.0)
+                sdf.fill(self.cloud)
+                return sdf.result
+            }
+            // A cloud, higher if something falls from it.
+            let mut y = 0.0
+            if self.kind > 3.5 {
+                y = -9.0
+            }
+            sdf.circle(18.0, 39.0 + y, 10.0)
+            sdf.circle(32.0, 30.0 + y, 14.0)
+            sdf.circle(46.0, 39.0 + y, 10.0)
+            sdf.rect(18.0, 37.0 + y, 28.0, 12.0)
+            sdf.fill(self.cloud)
+            if self.kind < 2.5 {
+                return sdf.result
+            }
+            if self.kind < 4.5 {
+                sdf.move_to(23.0, 46.0)
+                sdf.line_to(21.0, 52.0)
+                sdf.move_to(41.0, 46.0)
+                sdf.line_to(39.0, 52.0)
+                sdf.stroke(self.water, 1.75)
+            } else if self.kind < 6.5 {
+                sdf.move_to(21.0, 45.0)
+                sdf.line_to(17.0, 57.0)
+                sdf.move_to(33.0, 45.0)
+                sdf.line_to(29.0, 57.0)
+                sdf.stroke(self.water, 1.75)
+                if self.kind < 5.5 {
+                    sdf.move_to(45.0, 45.0)
+                    sdf.line_to(41.0, 57.0)
+                    sdf.stroke(self.water, 1.75)
+                } else {
+                    sdf.circle(44.0, 51.0, 3.5)
+                    sdf.fill(self.cloud)
+                }
+            } else if self.kind < 7.5 {
+                sdf.circle(20.0, 48.0, 3.0)
+                sdf.circle(33.0, 48.0, 3.0)
+                sdf.circle(46.0, 48.0, 3.0)
+                sdf.circle(26.0, 57.0, 3.0)
+                sdf.circle(39.0, 57.0, 3.0)
+                sdf.fill(self.cloud)
+            } else {
+                // In two halves: only a shape without a notch is filled.
+                sdf.move_to(36.0, 42.0)
+                sdf.line_to(25.0, 53.0)
+                sdf.line_to(36.0, 53.0)
+                sdf.close_path()
+                sdf.fill(self.sun)
+                sdf.move_to(30.0, 50.0)
+                sdf.line_to(41.0, 50.0)
+                sdf.line_to(28.0, 63.0)
+                sdf.close_path()
+                sdf.fill(self.sun)
+            }
+            return sdf.result
+        }
+    }
+
+    set_type_default() do #(cumulo::view::DrawSlope::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        left: 0.0
+        right: 0.0
+        ink: uniform(SlateAmber)
+        pixel: fn() {
+            let rise = (self.right - self.left) * self.rect_size.y / self.rect_size.x
+            let middle = mix(self.left, self.right, self.pos.x) * self.rect_size.y
+            let far = abs(self.pos.y * self.rect_size.y - middle) / sqrt(1.0 + rise * rise)
+            let smooth = Sdf2d.viewport(self.pos * self.rect_size).aa
+            return Pal.premul(vec4(self.ink.xyz, clamp((1.25 - far) * smooth + 0.5, 0.0, 1.0)))
+        }
+    }
+
+    mod.widgets.CumuloSheetBase = #(cumulo::view::CumuloSheet::register_widget(vm))
+    mod.widgets.CumuloSheet = set_type_default() do mod.widgets.CumuloSheetBase{
+        width: Fill
+        height: Fit
+        draw_big +: {text_style: theme.font_regular{font_size: 56}}
+        draw_text +: {text_style: theme.font_regular{font_size: 13}}
+        draw_bold +: {text_style: theme.font_bold{font_size: 13}}
+        draw_small +: {text_style: theme.font_regular{font_size: 10}}
+    }
+
     mod.widgets.VisionTilesBase = #(vision::grid::VisionTiles::register_widget(vm))
     let VisionTiles = mod.widgets.VisionTilesBase{
         width: Fill
@@ -972,6 +1136,38 @@ script_mod! {
         body := AlmanacText{}
     }
 
+    // A line of a checklist. A tap anywhere on it ticks the box.
+    let FolioTask = View{
+        width: Fill height: Fit flow: Right
+        padding: Inset{top: 9 bottom: 9}
+        tick := View{
+            width: 20 height: 20
+            margin: Inset{right: 12 top: 1}
+            show_bg: true
+            draw_bg +: {
+                done: uniform(0.0)
+                line: uniform(RemusSecondary)
+                face: uniform(SlateAmber)
+                ink: uniform(ShellBg)
+                pixel: fn() {
+                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                    sdf.rect(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0)
+                    if self.done > 0.5 {
+                        sdf.fill(self.face)
+                        sdf.move_to(5.0, 10.5)
+                        sdf.line_to(8.5, 14.0)
+                        sdf.line_to(15.0, 6.0)
+                        sdf.stroke(self.ink, 2.0)
+                    } else {
+                        sdf.stroke(self.line, 1.5)
+                    }
+                    return sdf.result
+                }
+            }
+        }
+        body := AlmanacText{}
+    }
+
     mod.widgets.AlmanacPageBase = #(almanac::view::AlmanacPage::register_widget(vm))
     mod.widgets.AlmanacPage = set_type_default() do mod.widgets.AlmanacPageBase{
         width: Fill
@@ -998,6 +1194,13 @@ script_mod! {
             Item := AlmanacItem{}
             InnerItem := AlmanacItem{padding: Inset{left: 24 top: 2 bottom: 4}}
             InmostItem := AlmanacItem{padding: Inset{left: 48 top: 2 bottom: 4}}
+            Task := FolioTask{}
+            InnerTask := FolioTask{padding: Inset{left: 32 top: 9 bottom: 9}}
+            InmostTask := FolioTask{padding: Inset{left: 64 top: 9 bottom: 9}}
+            Rule := View{
+                width: Fill height: 25 align: Align{y: 0.5}
+                RoundedView{width: Fill height: 1 draw_bg +: {color: ShellLine border_radius: 0}}
+            }
             Quote := View{
                 width: Fill height: Fit
                 padding: Inset{left: 14 top: 4 bottom: 8}
@@ -1053,6 +1256,10 @@ script_mod! {
     let CourierInput = AppTextInput{
         draw_text +: {text_style: theme.font_regular{font_size: 13}}
     }
+
+    mod.widgets.FolioEditorBase = #(folio::FolioEditor::register_widget(vm))
+    let FolioEditor = mod.widgets.FolioEditorBase{width: Fill height: Fill}
+    let FolioSign = SlateControl{height: Fill draw_text +: {text_style: theme.font_bold{font_size: 10}}}
 
     let CourierKey = SlateControl{
         height: Fill
@@ -1164,51 +1371,6 @@ script_mod! {
                                     draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 15}}
                                 }
                             }
-                        }
-
-                        app_workspace := View{
-                            width: Fill
-                            height: Fill
-                            flow: Down
-                            spacing: 8
-                            padding: 16
-                            visible: false
-
-                            weather_app_panel := View{
-                                width: Fill
-                                height: Fill
-                                flow: Down
-                                spacing: 12
-                                visible: false
-                                Label{
-                                    height: 38
-                                    text: "WEATHER"
-                                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 22}}
-                                }
-                                Label{
-                                    width: Fill
-                                    height: Fit
-                                    text: "Conditions are the latest observation from the nearest National Weather Service station (US ZIP codes). Enter a US ZIP code, or use your approximate location."
-                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
-                                }
-                                weather_input := AppTextInput{
-                                    width: Fill
-                                    height: 50
-                                    empty_text: "ZIP code, e.g. 97216"
-                                    autocorrect: Disabled
-                                    return_key_type: Done
-                                }
-                                weather_save_button := PhoneActionButton{text: "Save ZIP and refresh"}
-                                weather_locate_button := PhoneActionButton{text: "Use my location"}
-                                weather_app_status := Label{
-                                    width: Fill
-                                    height: Fill
-                                    max_lines: 8
-                                    text: "Loading weather..."
-                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 14}}
-                                }
-                            }
-
                         }
 
                         courier_panel := View{
@@ -1631,6 +1793,366 @@ script_mod! {
                             }
                         }
 
+                        citadel_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 6
+                            View{
+                                width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                Label{
+                                    width: Fill height: Fit
+                                    text: "TABULA CITADEL"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                }
+                                citadel_room := Label{
+                                    width: Fit height: Fit text: ""
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+                                }
+                            }
+                            citadel_back := SlateBack{visible: false draw_text +: {text_overflow: Ellipsis}}
+                            citadel_note := SlateNote{max_lines: 6 text_overflow: Ellipsis}
+                            citadel_going := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 8 align: Align{y: 0.5}
+                                citadel_going_text := Label{
+                                    width: Fill height: Fit padding: Inset{left: 12}
+                                    draw_text +: {color: SlateAmber text_style: theme.font_regular{font_size: 12}}
+                                }
+                                citadel_stop := SlateControl{width: 96 height: Fill text: "STOP"}
+                            }
+                            citadel_finder := View{
+                                visible: false
+                                width: Fill height: Fit
+                                citadel_words := CourierInput{
+                                    width: Fill empty_text: "Name, or a part of it"
+                                    autocorrect: Disabled
+                                    return_key_type: Search
+                                }
+                            }
+                            citadel_naming := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down spacing: 8
+                                citadel_name := CourierInput{
+                                    width: Fill empty_text: "Name"
+                                    autocorrect: Disabled
+                                    return_key_type: Done
+                                }
+                                citadel_enter := SlatePrimary{}
+                            }
+                            citadel_list := mod.widgets.SlateList{visible: false}
+                            citadel_empty := View{
+                                visible: false
+                                width: Fill height: Fill padding: 12
+                                citadel_empty_text := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            citadel_about := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 12 padding: 12
+                                citadel_about_name := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 17}}
+                                }
+                                citadel_about_text := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13 line_spacing: 1.35}}
+                                }
+                                citadel_text := SlateControl{visible: false height: 48 text: "OPEN AS TEXT"}
+                            }
+                            citadel_unpack := SlatePrimary{visible: false text: "UNPACK"}
+                            citadel_undo := SlateControl{visible: false height: 48 text: "BRING IT BACK"}
+                            citadel_carry := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                citadel_drop := SlateControl{height: Fill}
+                                citadel_paste := SlatePrimary{height: Fill}
+                            }
+                            citadel_folder_actions := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                    citadel_search := SlateControl{height: Fill text: "SEARCH"}
+                                    citadel_new := SlateControl{height: Fill text: "NEW FOLDER"}
+                                    citadel_order := SlateControl{height: Fill text: ""}
+                                    citadel_hidden := SlateControl{height: Fill text: ""}
+                            }
+                            citadel_chosen := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down spacing: 4
+                                View{width: Fill height: 48 flow: Right spacing: 4
+                                    citadel_copy := SlateControl{height: Fill text: "COPY"}
+                                    citadel_move := SlateControl{height: Fill text: "MOVE"}
+                                    citadel_share := SlateControl{height: Fill text: "SHARE"}
+                                    citadel_delete := SlateControl{height: Fill text: "DELETE"}
+                                }
+                                View{width: Fill height: 48 flow: Right spacing: 4
+                                    citadel_rename := SlateControl{height: Fill text: "RENAME"}
+                                    citadel_pack := SlateControl{height: Fill text: "COMPRESS"}
+                                    citadel_details := SlateControl{height: Fill text: "DETAILS"}
+                                    citadel_all := SlateControl{height: Fill text: "ALL"}
+                                }
+                                citadel_destroy := SlateControl{height: 48}
+                            }
+                            citadel_chosen_trash := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                citadel_restore := SlatePrimary{height: Fill text: "BRING BACK"}
+                                citadel_destroy_trash := SlateControl{height: Fill}
+                            }
+                            citadel_empty_trash := SlateControl{visible: false height: 48}
+                        }
+
+                        remus_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 8
+                            View{
+                                width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                Label{
+                                    width: Fill height: Fit
+                                    text: "TABULA REMUS"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                }
+                                remus_summary := Label{
+                                    width: Fit height: Fit text: ""
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+                                }
+                            }
+                            remus_tabs := View{
+                                width: Fill height: 48 flow: Right
+                                remus_tab_messages := SlateTab{text: "MESSAGES"}
+                                remus_tab_social := SlateTab{text: "SOCIAL"}
+                                remus_tab_me := SlateTab{text: "ME"}
+                            }
+                            remus_back := SlateBack{visible: false draw_text +: {text_overflow: Ellipsis}}
+                            remus_call_bar := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down spacing: 8
+                                remus_call_text := Label{
+                                    width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
+                                    padding: Inset{left: 12 right: 12}
+                                    draw_text +: {color: SlateAmber text_style: theme.font_bold{font_size: 14}}
+                                }
+                                View{
+                                    width: Fill height: 56 flow: Right spacing: 8
+                                    remus_hang_up := SlateControl{height: Fill text: "HANG UP" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                                    remus_mute := SlateControl{height: Fill text: "MUTE: OFF" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                                    remus_answer := SlatePrimary{height: Fill text: "ANSWER"}
+                                }
+                            }
+                            remus_note := SlateNote{max_lines: 6 text_overflow: Ellipsis}
+                            remus_name_place := View{visible: false width: Fill height: Fit remus_name := CourierInput{width: Fill autocorrect: Disabled return_key_type: Done}}
+                            remus_code_place := View{visible: false width: Fill height: Fit remus_code := CourierInput{width: Fill autocorrect: Disabled return_key_type: Done}}
+                            remus_other_place := View{visible: false width: Fill height: Fit remus_other := CourierInput{width: Fill autocorrect: Disabled return_key_type: Done}}
+                            remus_list := mod.widgets.SlateList{visible: false}
+                            remus_empty := View{
+                                visible: false
+                                width: Fill height: Fill padding: 12
+                                remus_empty_text := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 13 line_spacing: 1.35}}
+                                }
+                            }
+                            remus_me := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 12 padding: 12
+                                Label{
+                                    width: Fill height: Fit text: "Your code"
+                                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 15}}
+                                }
+                                View{
+                                    width: Fill height: Fit align: Align{x: 0.5}
+                                    remus_picture := Image{visible: false width: 240 height: 240}
+                                }
+                                remus_own_code := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 12}}
+                                }
+                                remus_copy := SlatePrimary{text: "COPY MY CODE"}
+                                remus_servers := SlateControl{height: 48 text: "SERVERS"}
+                                remus_about := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 12 line_spacing: 1.35}}
+                                }
+                            }
+                            remus_thread_actions := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                remus_connect := SlateControl{height: Fill text: "CONNECT"}
+                                remus_call := SlateControl{height: Fill text: "CALL"}
+                                remus_contact := SlateControl{height: Fill text: "CONTACT"}
+                            }
+                            remus_write := View{
+                                visible: false
+                                width: Fill height: 64 flow: Right spacing: 8
+                                remus_text := CourierInput{
+                                    width: Fill height: Fill
+                                    is_multiline: true
+                                    empty_text: "Message"
+                                }
+                                remus_send := SlatePrimary{width: 88 height: Fill text: "SEND"}
+                            }
+                            remus_share_row := View{
+                                visible: false
+                                width: Fill height: 64 flow: Right spacing: 8
+                                remus_post := CourierInput{
+                                    width: Fill height: Fill
+                                    is_multiline: true
+                                    empty_text: "Share with all contacts"
+                                }
+                                remus_share := SlatePrimary{width: 88 height: Fill text: "SHARE"}
+                            }
+                            remus_wait := SlateControl{visible: false height: 48 text: "WAIT FOR MY CONTACT HERE" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                            remus_primary := SlatePrimary{visible: false}
+                        }
+
+                        settings_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 6
+                            View{
+                                width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                Label{
+                                    width: Fill height: Fit
+                                    text: "TABULA SETTINGS"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                }
+                            }
+                            settings_back := SlateBack{visible: false draw_text +: {text_overflow: Ellipsis}}
+                            settings_note := SlateNote{max_lines: 6 text_overflow: Ellipsis}
+                            settings_about := SlateNote{max_lines: 6 draw_text +: {color: RemusSecondary}}
+                            settings_address_place := View{visible: false width: Fill height: Fit settings_address := CourierInput{width: Fill autocorrect: Disabled return_key_type: Done}}
+                            settings_server_place := View{visible: false width: Fill height: Fit settings_server := CourierInput{width: Fill autocorrect: Disabled return_key_type: Done}}
+                            settings_other_place := View{visible: false width: Fill height: Fit settings_other := CourierInput{width: Fill autocorrect: Disabled return_key_type: Done}}
+                            settings_plain_place := View{visible: false width: Fill height: Fit settings_plain := CourierInput{width: Fill autocorrect: Disabled return_key_type: Done}}
+                            settings_secret_place := View{visible: false width: Fill height: Fit settings_secret := CourierInput{width: Fill autocorrect: Disabled return_key_type: Done is_password: true}}
+                            settings_name_place := View{visible: false width: Fill height: Fit settings_name := CourierInput{width: Fill autocorrect: Disabled return_key_type: Done}}
+                            settings_words_place := View{visible: false width: Fill height: Fit settings_words := CourierInput{width: Fill autocorrect: Disabled return_key_type: Search}}
+                            settings_slider := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down
+                                View{
+                                    width: Fill height: 32 flow: Right align: Align{y: 0.5} padding: Inset{left: 12 right: 12}
+                                    settings_slider_name := Label{
+                                        width: Fill height: Fit
+                                        draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 13}}
+                                    }
+                                    settings_slider_level := Label{
+                                        width: Fit height: Fit
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                    }
+                                }
+                                View{
+                                    width: Fill height: 48 padding: Inset{left: 12 right: 12}
+                                    settings_line := SlateProgress{height: Fill draw_bg +: {surface: uniform(ShellBg)}}
+                                }
+                            }
+                            settings_other_slider := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down
+                                View{
+                                    width: Fill height: 32 flow: Right align: Align{y: 0.5} padding: Inset{left: 12 right: 12}
+                                    settings_other_name := Label{
+                                        width: Fill height: Fit
+                                        draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 13}}
+                                    }
+                                    settings_other_level := Label{
+                                        width: Fit height: Fit
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                    }
+                                }
+                                View{
+                                    width: Fill height: 48 padding: Inset{left: 12 right: 12}
+                                    settings_other_line := SlateProgress{height: Fill draw_bg +: {surface: uniform(ShellBg)}}
+                                }
+                            }
+                            settings_list := mod.widgets.SlateList{}
+                            settings_primary := SlatePrimary{visible: false}
+                            settings_second := SlateControl{visible: false height: 48}
+                        }
+
+                        cumulo_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 6
+                            View{
+                                width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                Label{
+                                    width: Fill height: Fit
+                                    text: "TABULA CUMULO"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                }
+                            }
+                            cumulo_bar := View{
+                                width: Fill height: 62 flow: Right spacing: 8 align: Align{y: 0.5}
+                                View{
+                                    width: Fill height: Fit flow: Down padding: Inset{left: 12}
+                                    cumulo_name := Label{
+                                        width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                                        draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 17}}
+                                    }
+                                    cumulo_about := Label{
+                                        width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                    }
+                                }
+                                cumulo_places := SlateControl{width: 96 height: 48 text: "PLACES"}
+                            }
+                            cumulo_back := SlateBack{visible: false}
+                            cumulo_note := SlateNote{max_lines: 5 text_overflow: Ellipsis}
+                            cumulo_finder := View{
+                                visible: false
+                                width: Fill height: Fit
+                                cumulo_words := CourierInput{
+                                    width: Fill empty_text: "Town or postal code"
+                                    autocorrect: Disabled
+                                    return_key_type: Search
+                                }
+                            }
+                            cumulo_scroll := ScrollYView{
+                                width: Fill height: Fill flow: Down spacing: 4
+                                cumulo_sheet := mod.widgets.CumuloSheet{}
+                                cumulo_first := SlateControl{visible: false height: 48 text: "SHOW THIS PLACE ON HOME"}
+                                cumulo_remove := SlateControl{height: 48 text: "REMOVE THIS PLACE"}
+                            }
+                            cumulo_list := mod.widgets.SlateList{visible: false}
+                            cumulo_empty := View{
+                                visible: false
+                                width: Fill height: Fill padding: 12
+                                cumulo_empty_text := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            cumulo_warning := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 12 padding: 12
+                                cumulo_warning_title := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: SlateAmber text_style: theme.font_bold{font_size: 20}}
+                                }
+                                cumulo_warning_text := Label{
+                                    width: Fill height: Fit
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13 line_spacing: 1.35}}
+                                }
+                            }
+                            cumulo_places_actions := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down spacing: 4
+                                cumulo_units := SlateControl{height: 48}
+                                cumulo_here := SlateControl{height: 48 text: "FIND ROUGHLY WHERE I AM"}
+                            }
+                        }
+
                         abacus_panel := View{
                             visible: false
                             width: Fill
@@ -1927,6 +2449,112 @@ script_mod! {
                                 chronos_right := SlateControl{height: Fill}
                             }
                             chronos_main := SlatePrimary{visible: false}
+                        }
+
+                        folio_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            spacing: 8
+                            folio_header := View{
+                                width: Fill height: 32 flow: Right align: Align{y: 0.5}
+                                Label{
+                                    width: Fill height: Fit
+                                    text: "TABULA FOLIO"
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 16}}
+                                }
+                                folio_summary := Label{
+                                    width: Fit height: Fit text: ""
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+                                }
+                            }
+                            folio_tabs := View{
+                                width: Fill height: 48 flow: Right
+                                folio_tab_all := SlateTab{text: "ALL"}
+                                folio_tab_lists := SlateTab{text: "CHECKLISTS"}
+                                folio_tab_drafts := SlateTab{text: "DRAFTS"}
+                            }
+                            folio_search_box := View{
+                                visible: false
+                                width: Fill height: Fit flow: Right align: Align{y: 0.5}
+                                folio_words := CourierInput{
+                                    width: Fill empty_text: "Search"
+                                    autocorrect: Disabled
+                                    return_key_type: Search
+                                }
+                                folio_clear := SlateTab{visible: false width: 64 text: "CLEAR"}
+                            }
+                            folio_top := View{
+                                visible: false
+                                width: Fill height: 48 flow: Overlay
+                                folio_back := SlateBack{}
+                                View{
+                                    width: Fill height: Fill align: Align{x: 1.0 y: 0.5} padding: Inset{right: 12}
+                                    folio_state := Label{
+                                        width: Fit height: Fit text: ""
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 10}}
+                                    }
+                                }
+                            }
+                            folio_note := SlateNote{max_lines: 5 text_overflow: Ellipsis}
+                            folio_regret := SlateControl{visible: false height: 48 text: "BRING IT BACK"}
+                            folio_list := mod.widgets.SlateList{visible: false}
+                            folio_page := mod.widgets.AlmanacPage{visible: false}
+                            folio_editor := FolioEditor{
+                                visible: false
+                                folio_text := CourierInput{
+                                    width: Fill height: Fill
+                                    is_multiline: true
+                                    empty_text: "Write"
+                                    draw_text +: {text_style: theme.font_regular{font_size: 13 line_spacing: 1.35}}
+                                    draw_bg +: {pixel: fn() {return self.shell_bg}}
+                                }
+                            }
+                            folio_empty := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill padding: 12
+                                folio_empty_text := Label{
+                                    width: Fill height: Fit max_lines: 60
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            folio_new := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                folio_new_note := SlatePrimary{text: "+ NOTE"}
+                                folio_new_list := SlatePrimary{text: "+ CHECKLIST"}
+                                folio_new_draft := SlatePrimary{text: "+ DRAFT"}
+                            }
+                            folio_about := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                folio_pin := SlateControl{height: Fill text: "PIN"}
+                                folio_draft := SlateControl{height: Fill text: "MAKE A DRAFT"}
+                                folio_kind := SlateControl{height: Fill text: "PLAIN TEXT"}
+                            }
+                            folio_reading := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                folio_delete := SlateControl{height: Fill text: "DELETE"}
+                                folio_send := SlateControl{height: Fill text: "EMAIL"}
+                                folio_edit := SlatePrimary{height: Fill text: "EDIT"}
+                            }
+                            folio_writing := View{
+                                visible: false
+                                width: Fill height: 44 flow: Right spacing: 4
+                                folio_signs := View{
+                                    width: Fill height: Fill flow: Right spacing: 4
+                                    folio_task := FolioSign{text: "[  ]"}
+                                    folio_item := FolioSign{text: "LIST"}
+                                    folio_heading := FolioSign{text: "#"}
+                                    folio_bold := FolioSign{text: "B"}
+                                    folio_italic := FolioSign{text: "I" draw_text +: {text_style: theme.font_italic{font_size: 12}}}
+                                }
+                                folio_gap := View{visible: false width: Fill height: 1}
+                                folio_undo := FolioSign{width: 60 text: "UNDO"}
+                                folio_done := SlatePrimary{width: 72 height: Fill text: "DONE"}
+                            }
                         }
 
                         compass_panel := View{
@@ -2487,9 +3115,15 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
                                         IconPlace{courier_icon := SlateIcon{}}
                                     }
                                     slate_ambient := View{width: Fill height: 180 flow: Right spacing: 8
-                                        slate_weather := SlateTile{
-                                            text: "WEATHER\nLoading..."
-                                            draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
+                                        View{width: Fill height: Fill flow: Overlay
+                                            slate_weather := SlateTile{
+                                                text: "CUMULO"
+                                                draw_bg +: {color: uniform(SlateSteel) color_hover: uniform(SlateSteel) color_down: uniform(SlateSteel) color_focus: uniform(SlateSteel)}
+                                            }
+                                            IconPlace{
+                                                align: Align{x: 1.0 y: 1.0} padding: Inset{right: 10 bottom: 6}
+                                                cumulo_icon := SlateIcon{width: 104 height: 104}
+                                            }
                                         }
                                         View{width: Fill height: Fill flow: Overlay
                                             slate_audio := SlateTile{
@@ -2539,6 +3173,13 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
                                             IconPlace{align: Align{x: 1.0 y: 1.0} padding: Inset{right: 10 bottom: 6} almanac_icon := SlateIcon{width: 96 height: 96}}
                                         }
                                     }
+                                    View{width: Fill height: 132 flow: Right spacing: 8
+                                        View{width: Fill height: Fill flow: Overlay
+                                            slate_folio := PassiveSlate{width: Fill height: Fill text: "FOLIO\nNotes, lists\nand drafts"}
+                                            IconPlace{folio_icon := SlateIcon{width: 112 height: 112}}
+                                        }
+                                        slate_folio_new := PassiveSlate{width: 96 text: "+\nNEW\nNOTE"}
+                                    }
                                     View{width: Fill height: 132 flow: Overlay
                                         slate_compass := PassiveSlate{width: Fill height: Fill text: "COMPASS\nMaps and directions"}
                                         IconPlace{compass_icon := SlateIcon{width: 112 height: 112}}
@@ -2557,82 +3198,12 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
                                         slate_gallery := PassiveSlate{text: "VISION\nPhotos & videos"}
                                         IconPlace{vision_icon := SlateIcon{}}
                                     }
+                                    View{width: Fill height: 132 flow: Overlay
+                                        slate_citadel := PassiveSlate{width: Fill height: Fill text: "CITADEL\nFiles"}
+                                        IconPlace{citadel_icon := SlateIcon{width: 112 height: 112}}
+                                    }
                                     slate_all_apps := PassiveSlate{height: 56 text: "ALL APPS  →"}
                                 }
-                                    power_settings := View{
-                                        visible: false
-                                        width: Fill height: Fit flow: Down spacing: 8
-                                        Label{width: Fill height: Fit text: "SETTINGS"}
-                                        battery_percentage_toggle := PhoneActionButton{text: "Battery percentage: Off"}
-                                        system_settings := PhoneActionButton{text: "GNOME Settings"}
-                                        settings_refresh := PhoneActionButton{text: "Refresh hardware status"}
-                                        settings_result := Label{width: Fill height: Fit max_lines: 80 text: "Actions require supported drivers and authorized system services."}
-                                        Label{width: Fill height: Fit text: "WI-FI"}
-                                        View{width: Fill height: 48 flow: Right spacing: 8
-                                            wifi_on := PhoneActionButton{text: "On"}
-                                            wifi_off := PhoneActionButton{text: "Off"}
-                                            wifi_scan := PhoneActionButton{text: "Scan"}
-                                        }
-                                        settings_ssid := AppTextInput{width: Fill empty_text: "Network name (SSID) from Scan"}
-                                        settings_wifi_password := AppTextInput{width: Fill is_password: true empty_text: "WPA password (blank for saved / open network)"}
-                                        View{width: Fill height: 48 flow: Right spacing: 8
-                                            wifi_connect := PhoneActionButton{text: "Connect"}
-                                            wifi_disconnect := PhoneActionButton{text: "Disconnect"}
-                                        }
-                                        wifi_answer := SettingsAnswer{}
-                                        Label{width: Fill height: Fit text: "BLUETOOTH"}
-                                        View{width: Fill height: 48 flow: Right spacing: 8
-                                            bluetooth_on := PhoneActionButton{text: "On"}
-                                            bluetooth_off := PhoneActionButton{text: "Off"}
-                                            bluetooth_scan := PhoneActionButton{text: "Scan"}
-                                        }
-                                        settings_bluetooth_address := AppTextInput{width: Fill empty_text: "Paired device address (AA:BB:CC:DD:EE:FF)"}
-                                        View{width: Fill height: 48 flow: Right spacing: 8
-                                            bluetooth_connect := PhoneActionButton{text: "Connect"}
-                                            bluetooth_disconnect := PhoneActionButton{text: "Disconnect"}
-                                        }
-                                        bluetooth_pairing := PhoneActionButton{text: "Pair devices (PIN confirmation)"}
-                                        bluetooth_answer := SettingsAnswer{}
-                                        Label{width: Fill height: Fit text: "EMAIL ACCOUNTS"}
-                                        email_accounts := PhoneActionButton{text: "Online accounts (browser sign-in)"}
-                                        accounts_answer := SettingsAnswer{}
-                                        Label{width: Fill height: Fit text: "CELLULAR / SIM"}
-                                        View{width: Fill height: 48 flow: Right spacing: 8
-                                            cellular_on := PhoneActionButton{text: "Radio on"}
-                                            cellular_off := PhoneActionButton{text: "Radio off"}
-                                        }
-                                        cellular_answer := SettingsAnswer{}
-                                        Label{width: Fill height: Fit text: "MOBILE DATA"}
-                                        Label{width: Fill height: Fit max_lines: 4 text: "Used only without Wi-Fi, and never while roaming. Your carrier may charge for it."}
-                                        View{width: Fill height: 48 flow: Right spacing: 8
-                                            data_on := PhoneActionButton{text: "On"}
-                                            data_off := PhoneActionButton{text: "Off"}
-                                        }
-                                        data_answer := SettingsAnswer{}
-                                        settings_apn := AppTextInput{width: Fill empty_text: "Carrier APN (only if On does not work)"}
-                                        Label{width: Fill height: Fit text: "DISPLAY / AUDIO"}
-                                        settings_brightness := AppTextInput{width: Fill empty_text: "Brightness percent (1-100)"}
-                                        brightness_apply := PhoneActionButton{text: "Set brightness"}
-                                        settings_volume := AppTextInput{width: Fill empty_text: "Speaker volume percent (0-100)"}
-                                        volume_apply := PhoneActionButton{text: "Set volume"}
-                                        View{width: Fill height: 48 flow: Right spacing: 8
-                                            speaker_mute := PhoneActionButton{text: "Toggle speaker mute"}
-                                            mic_mute := PhoneActionButton{text: "Toggle mic mute"}
-                                        }
-                                        display_answer := SettingsAnswer{}
-                                        Label{width: Fill height: Fit text: "DEVICE POWER"}
-                                        View{width: Fill height: 84 flow: Right spacing: 8
-                                            restart_device := UtilityTile{text: "Restart"}
-                                            shutdown_device := UtilityTile{text: "Shut down"}
-                                        }
-                                        power_status := Label{width: Fill height: Fit text: "Choose an action. Unsaved work may be lost."}
-                                        View{width: Fill height: 84 flow: Right spacing: 8
-                                            confirm_power := UtilityTile{text: "Confirm"}
-                                            cancel_power := UtilityTile{text: "Cancel"}
-                                        }
-                                        Label{width: Fill height: Fit text: "HARDWARE STATUS"}
-                                        hardware_status := Label{width: Fill height: Fit max_lines: 100 text: "Hardware status has not been read."}
-                                    }
                                 app_tiles := View{visible: false width: Fill height: Fit flow: Down spacing: 8
                                 View{width: Fill height: 68 flow: Right spacing: 12
                                     courier_button := UtilityTile{text: "COURIER"}
@@ -2646,11 +3217,11 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
                                 }
                                 View{width: Fill height: 68 flow: Right spacing: 12
                                     chronos_button := UtilityTile{text: "CHRONOS"}
-                                    weather_button := UtilityTile{text: "WEATHER"}
-                                    files_button := UtilityTile{text: "FILES"}
+                                    weather_button := UtilityTile{text: "CUMULO"}
+                                    files_button := UtilityTile{text: "CITADEL"}
                                 }
                                 View{width: Fill height: 68 flow: Right spacing: 12
-                                    notes_button := UtilityTile{text: "NOTES"}
+                                    notes_button := UtilityTile{text: "FOLIO"}
                                     calculator_button := UtilityTile{text: "ABACUS"}
                                     settings_button := UtilityTile{text: "SETTINGS"}
                                 }
@@ -2659,14 +3230,6 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
                                     View{width: Fill height: Fill}
                                     View{width: Fill height: Fill}
                                 }
-                                Label{
-                                    width: Fill height: Fit max_lines: 8
-                                    text: "Home shows the weather of the old app, whose data is separate from GNOME Weather."
-                                }
-                                View{width: Fill height: 68 flow: Right spacing: 12
-                                    legacy_weather := UtilityTile{text: "OLD WEATHER"}
-                                }
-                                legacy_settings := UtilityTile{text: "TABULA HARDWARE / POWER"}
                                 }
                             }
                         }
@@ -2719,8 +3282,6 @@ pub struct App {
     #[live]
     ui: WidgetRef,
     #[rust]
-    pending_power: Option<power::PowerAction>,
-    #[rust]
     clock_tick: Option<Timer>,
     #[rust]
     keyboard: InputState,
@@ -2732,14 +3293,6 @@ pub struct App {
     press: Press,
     #[rust]
     keys: Keyboard,
-    #[rust]
-    weather_zip: String,
-    #[rust]
-    weather_place: String,
-    #[rust]
-    weather_ticks: u32,
-    #[rust]
-    weather_offline: bool,
     #[rust]
     clock_minute: Option<(u32, u32)>,
     #[rust]
@@ -2766,7 +3319,13 @@ pub struct App {
     #[rust]
     almanac: Almanac,
     #[rust]
+    folio: Folio,
+    #[rust]
+    citadel: Citadel,
+    #[rust]
     compass: Compass,
+    #[rust]
+    cumulo: Cumulo,
     #[rust]
     beacon: Beacon,
     #[rust]
@@ -2775,15 +3334,15 @@ pub struct App {
     #[rust]
     origins: Origins,
     #[rust]
-    hardware_settings: HardwareSettings,
+    settings: Settings,
+    #[rust]
+    remus: Remus,
     #[rust]
     battery_ticks: u32,
     #[rust]
     battery_last_error: Option<String>,
     #[rust]
     battery_display: Option<(f32, battery::Band)>,
-    #[rust]
-    show_battery_percentage: bool,
     #[rust]
     app_usage: Option<AppUsage>,
     /// The apps in the order that their tiles have on screen.
@@ -2799,21 +3358,43 @@ enum AppScreen {
     Home,
     Abacus,
     Chronos,
-    Weather,
+    Citadel,
+    Cumulo,
     Zephyr,
     Vision,
     Almanac,
+    Folio,
     Compass,
     Beacon,
     Courier,
+    Settings,
+    Remus,
     NativeReader,
 }
 
 impl AppScreen {
     /// These are part of the shell. They have lists that scroll by themselves.
     fn is_own_app(self) -> bool {
-        matches!(self, Self::Abacus | Self::Chronos | Self::Zephyr | Self::Vision | Self::Almanac | Self::Compass | Self::Beacon | Self::Courier)
+        matches!(self, Self::Abacus | Self::Chronos | Self::Citadel | Self::Cumulo | Self::Zephyr | Self::Vision | Self::Almanac | Self::Folio | Self::Compass | Self::Beacon | Self::Courier | Self::Settings | Self::Remus)
     }
+}
+
+fn own_panels() -> [(&'static [LiveId], AppScreen); 13] {
+    [
+        (ids!(abacus_panel), AppScreen::Abacus),
+        (ids!(almanac_panel), AppScreen::Almanac),
+        (ids!(beacon_panel), AppScreen::Beacon),
+        (ids!(chronos_panel), AppScreen::Chronos),
+        (ids!(citadel_panel), AppScreen::Citadel),
+        (ids!(compass_panel), AppScreen::Compass),
+        (ids!(courier_panel), AppScreen::Courier),
+        (ids!(cumulo_panel), AppScreen::Cumulo),
+        (ids!(folio_panel), AppScreen::Folio),
+        (ids!(remus_panel), AppScreen::Remus),
+        (ids!(settings_panel), AppScreen::Settings),
+        (ids!(vision_panel), AppScreen::Vision),
+        (ids!(zephyr_panel), AppScreen::Zephyr),
+    ]
 }
 
 /// How long a contained app may take to close until it seems to have refused.
@@ -2874,31 +3455,10 @@ fn pixels(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId]) -> keyboard::Bounds {
     )
 }
 
-/// Home says this until a service answers.
-const WEATHER_OFFLINE: &str = "Weather\nOffline";
-const WEATHER_REQUESTS: [LiveId; 5] = [
-    live_id!(weather_geocode),
-    live_id!(weather_points),
-    live_id!(weather_stations),
-    live_id!(weather_forecast),
-    live_id!(weather_locate),
-];
-
-/// Weather is checked every half hour, or often enough to notice a new network.
-fn weather_due(seconds: u32, offline: bool) -> bool {
-    seconds >= if offline { 30 } else { 1800 }
-}
-
-fn format_slate_weather(text: &str) -> String {
-    format!("WEATHER\n{}", text.strip_prefix("Weather\n").unwrap_or(text))
-}
-
 impl App {
     fn refresh_navigation_clock(&mut self, cx: &mut Cx) {
         let now = makepad_civil_time::local_now();
-        let text = if self.current_screen == AppScreen::Home
-            && !self.ui.widget(cx, ids!(power_settings)).visible()
-        {
+        let text = if self.current_screen == AppScreen::Home {
             "Home".to_string()
         } else {
             format_clock_time(now.hour, now.minute)
@@ -2907,9 +3467,7 @@ impl App {
     }
 
     fn refresh_battery_preference(&mut self, cx: &mut Cx) {
-        self.ui.widget(cx, ids!(system_status)).set_visible(cx, self.show_battery_percentage);
-        self.ui.button(cx, ids!(battery_percentage_toggle)).set_text(
-            cx, if self.show_battery_percentage { "Battery percentage: On" } else { "Battery percentage: Off" });
+        self.ui.widget(cx, ids!(system_status)).set_visible(cx, self.settings.percentage);
         self.update_battery_bar(cx);
     }
 
@@ -2959,10 +3517,6 @@ impl App {
         self.put_keyboard_away(cx);
         self.origins.clear();
         self.refresh_app_tiles(cx);
-        self.pending_power = None;
-        self.ui
-            .widget(cx, ids!(power_settings))
-            .set_visible(cx, false);
         self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, false);
         self.ui.widget(cx, ids!(home_slates)).set_visible(cx, true);
         self.ui.button(cx, ids!(slate_all_apps)).set_text(cx, "ALL APPS  →");
@@ -2980,23 +3534,16 @@ impl App {
             .set_visible(cx, true);
         self.ui.widget(cx, ids!(utility_title)).set_visible(cx, true);
         self.ui.widget(cx, ids!(apps_frame)).set_visible(cx, true);
-        self.ui
-            .widget(cx, ids!(app_workspace))
-            .set_visible(cx, false);
-        self.ui.widget(cx, ids!(zephyr_panel)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(vision_panel)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(almanac_panel)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(abacus_panel)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(chronos_panel)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(compass_panel)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(beacon_panel)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(courier_panel)).set_visible(cx, false);
+        self.show_panel(cx, AppScreen::Home);
         self.refresh_zephyr_slate(cx);
         self.courier.leave();
         self.refresh_vision_slate(cx);
         self.refresh_almanac_slate(cx);
         self.chronos.show_zone(cx, &self.ui);
+        self.refresh_folio_slate(cx);
+        self.refresh_citadel_slate(cx);
         self.refresh_compass_slate(cx);
+        self.refresh_cumulo_slate(cx);
         self.refresh_beacon_slate(cx);
         self.refresh_courier_slate(cx);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
@@ -3052,49 +3599,26 @@ impl App {
             .widget(cx, ids!(shell_content_scroll))
             .set_visible(cx, screen != AppScreen::NativeReader);
         self.current_screen = screen;
-        self.ui.widget(cx, ids!(power_settings)).set_visible(cx, false);
         self.ui.widget(cx, ids!(header)).set_visible(cx, false);
         self.ui
             .widget(cx, ids!(calendar_panel))
             .set_visible(cx, false);
         self.ui.widget(cx, ids!(utility_title)).set_visible(cx, false);
         self.ui.widget(cx, ids!(apps_frame)).set_visible(cx, false);
-        self.ui
-            .widget(cx, ids!(app_workspace))
-            .set_visible(cx, !screen.is_own_app());
-        self.ui
-            .widget(cx, ids!(zephyr_panel))
-            .set_visible(cx, screen == AppScreen::Zephyr);
-        self.ui
-            .widget(cx, ids!(vision_panel))
-            .set_visible(cx, screen == AppScreen::Vision);
-        self.ui
-            .widget(cx, ids!(almanac_panel))
-            .set_visible(cx, screen == AppScreen::Almanac);
-        self.ui
-            .widget(cx, ids!(abacus_panel))
-            .set_visible(cx, screen == AppScreen::Abacus);
-        self.ui
-            .widget(cx, ids!(chronos_panel))
-            .set_visible(cx, screen == AppScreen::Chronos);
-        self.ui
-            .widget(cx, ids!(compass_panel))
-            .set_visible(cx, screen == AppScreen::Compass);
-        self.ui
-            .widget(cx, ids!(beacon_panel))
-            .set_visible(cx, screen == AppScreen::Beacon);
-        self.ui
-            .widget(cx, ids!(courier_panel))
-            .set_visible(cx, screen == AppScreen::Courier);
+        self.show_panel(cx, screen);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
         let fixed = screen.is_own_app();
         script_apply_eval!(cx, scroll, {scroll_bars.ignore_scroll_input: #(fixed)});
         self.refresh_navigation_clock(cx);
-        for (id, visible) in [
-            (ids!(weather_app_panel), screen == AppScreen::Weather),
-            (ids!(native_reader_panel), screen == AppScreen::NativeReader),
-        ] {
-            self.ui.widget(cx, id).set_visible(cx, visible);
+        self.ui
+            .widget(cx, ids!(native_reader_panel))
+            .set_visible(cx, screen == AppScreen::NativeReader);
+    }
+
+    /// Of Tabula's own apps, only the one on screen has its page there.
+    fn show_panel(&mut self, cx: &mut Cx, screen: AppScreen) {
+        for (id, app) in own_panels() {
+            self.ui.widget(cx, id).set_visible(cx, app == screen);
         }
     }
 
@@ -3189,7 +3713,7 @@ impl App {
         self.grant_chronos_wishes(cx);
         if self.chronos.is_wanted() {
             if self.current_screen != AppScreen::Chronos {
-                let place = self.place(cx);
+                let place = self.place();
                 self.origins.opened_from(place);
             }
             self.open_chronos(cx, Entry::Stay);
@@ -3199,9 +3723,49 @@ impl App {
     fn grant_chronos_wishes(&mut self, cx: &mut Cx) {
         open_links(self.chronos.take_errands());
         if self.chronos.wants_accounts() {
-            if let Err(error) = self.open_client_app(cx, "online-accounts", Some(Origin::Chronos)) {
-                self.chronos.say(format!("Online accounts unavailable: {error}"));
-                self.open_chronos(cx, Entry::Stay);
+            self.enter_settings(cx, Some(Page::Accounts));
+        }
+    }
+
+    /// Puts Folio on screen. `open` chooses its page.
+    fn show_folio(&mut self, cx: &mut Cx, open: impl FnOnce(&mut Folio, &mut Cx, &WidgetRef)) {
+        self.show_workspace(cx, AppScreen::Folio);
+        open(&mut self.folio, cx, &self.ui);
+        self.ui.redraw(cx);
+    }
+
+    fn refresh_folio_slate(&mut self, cx: &mut Cx) {
+        let text = self.folio.slate();
+        // The title of a note needs the room of the picture.
+        let strength = if self.folio.shows_note() { 0.3 } else { 1.0 };
+        self.ui.image(cx, ids!(folio_icon)).set_uniform(cx, live_id!(strength), &[strength]);
+        self.ui.button(cx, ids!(slate_folio)).set_text(cx, &text);
+    }
+
+    fn poll_folio(&mut self, cx: &mut Cx) {
+        if self.folio.poll(cx, &self.ui, self.store.as_ref()) {
+            self.refresh_folio_slate(cx);
+        }
+        self.grant_folio_wishes(cx);
+    }
+
+    fn grant_folio_wishes(&mut self, cx: &mut Cx) {
+        for wish in self.folio.take_wishes() {
+            match wish {
+                folio::Wish::Link(link) => open_links(vec![link]),
+                folio::Wish::Email(path) => {
+                    self.open_courier(cx, Some(Tab::Email));
+                    self.courier.attach(cx, &self.ui, path);
+                }
+                folio::Wish::Show(path) => {
+                    let was_open = self.current_screen == AppScreen::Folio;
+                    let place = self.place();
+                    match self.open_file(cx, "folio", path) {
+                        Ok(()) if was_open => {}
+                        Ok(()) => self.origins.opened_from(place),
+                        Err(error) => log!("mobile-os-shell: Folio: {error}"),
+                    }
+                }
             }
         }
     }
@@ -3226,12 +3790,90 @@ impl App {
         open_links(self.compass.take_errands());
         if self.compass.is_wanted() {
             if self.current_screen != AppScreen::Compass {
-                let place = self.place(cx);
+                let place = self.place();
                 self.origins.opened_from(place);
             }
             if let Err(error) = self.open_compass(cx) {
                 log!("mobile-os-shell: Compass: {error}");
             }
+        }
+    }
+
+    fn open_citadel(&mut self, cx: &mut Cx) {
+        self.show_workspace(cx, AppScreen::Citadel);
+        self.citadel.open(cx, &self.ui);
+        self.ui.redraw(cx);
+    }
+
+    fn refresh_citadel_slate(&mut self, cx: &mut Cx) {
+        let text = self.citadel.slate();
+        self.ui.button(cx, ids!(slate_citadel)).set_text(cx, &text);
+    }
+
+    fn poll_citadel(&mut self, cx: &mut Cx) {
+        if self.citadel.poll(cx, &self.ui) {
+            self.refresh_citadel_slate(cx);
+        }
+        if self.citadel.is_wanted() {
+            if self.current_screen != AppScreen::Citadel {
+                let place = self.place();
+                self.origins.opened_from(place);
+            }
+            self.open_citadel(cx);
+        }
+        self.grant_citadel_wishes(cx);
+    }
+
+    fn grant_citadel_wishes(&mut self, cx: &mut Cx) {
+        for wish in self.citadel.take_wishes() {
+            match wish {
+                citadel::Wish::Open { path, kind } => match self.open_file(cx, kind, path) {
+                    Ok(()) => self.origins.opened_from(Some(Origin::Citadel)),
+                    Err(error) => {
+                        self.citadel.say(error);
+                        self.open_citadel(cx);
+                    }
+                },
+                citadel::Wish::Email(paths) => {
+                    self.open_courier(cx, Some(Tab::Email));
+                    for path in paths {
+                        self.courier.attach(cx, &self.ui, path);
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_cumulo(&mut self, cx: &mut Cx) {
+        self.show_workspace(cx, AppScreen::Cumulo);
+        self.cumulo.open(cx, &self.ui);
+        self.ui.redraw(cx);
+    }
+
+    fn refresh_cumulo_slate(&mut self, cx: &mut Cx) {
+        let text = self.cumulo.slate();
+        self.ui.button(cx, ids!(slate_weather)).set_text(cx, &text);
+    }
+
+    fn poll_cumulo(&mut self, cx: &mut Cx) {
+        if self.cumulo.poll(cx, &self.ui) {
+            self.refresh_cumulo_slate(cx);
+        }
+    }
+
+    fn open_remus(&mut self, cx: &mut Cx) {
+        self.show_workspace(cx, AppScreen::Remus);
+        self.remus.open(cx, &self.ui);
+        self.ui.redraw(cx);
+    }
+
+    fn poll_remus(&mut self, cx: &mut Cx) {
+        if self.remus.poll(cx, &self.ui) {
+            let text = self.remus.slate();
+            self.ui.button(cx, ids!(slate_remus)).set_text(cx, &text);
+        }
+        if self.remus.take_wants_screen() {
+            self.open_remus(cx);
         }
     }
 
@@ -3258,7 +3900,7 @@ impl App {
             match wish {
                 beacon::Wish::Show => {
                     if self.current_screen != AppScreen::Beacon {
-                        let place = self.place(cx);
+                        let place = self.place();
                         self.origins.opened_from(place);
                     }
                     self.open_beacon(cx);
@@ -3301,7 +3943,7 @@ impl App {
                 }
                 vision::Wish::Show(path) => {
                     let was_open = self.current_screen == AppScreen::Vision;
-                    let place = self.place(cx);
+                    let place = self.place();
                     match self.open_file(cx, "vision", path) {
                         Ok(()) if was_open => {}
                         Ok(()) => self.origins.opened_from(place),
@@ -3341,12 +3983,7 @@ impl App {
         for wish in self.courier.take_wishes() {
             match wish {
                 Wish::Show => self.open_courier(cx, None),
-                Wish::OnlineAccounts => {
-                    if let Err(error) = self.open_client_app(cx, "online-accounts", Some(Origin::Courier)) {
-                        self.courier.say(format!("Online accounts unavailable: {error}"));
-                        self.open_courier(cx, None);
-                    }
-                }
+                Wish::OnlineAccounts => self.enter_settings(cx, Some(Page::Accounts)),
                 Wish::OpenFile { path, kind } => match self.open_file(cx, &kind, path) {
                     Ok(()) => self.origins.opened_from(Some(Origin::Courier)),
                     Err(error) => {
@@ -3371,8 +4008,32 @@ impl App {
         if self.current_screen == AppScreen::Abacus && self.abacus.back(cx, &self.ui) {
             return;
         }
+        if self.current_screen == AppScreen::Cumulo && self.cumulo.back(cx, &self.ui) {
+            return;
+        }
+        if self.current_screen == AppScreen::Remus && self.remus.back(cx, &self.ui) {
+            return;
+        }
+        if self.current_screen == AppScreen::Citadel {
+            if !self.citadel.back(cx, &self.ui) {
+                self.go_back(cx);
+            }
+            return;
+        }
+        if self.current_screen == AppScreen::Settings {
+            if !self.settings.back(cx, &self.ui) {
+                self.go_back(cx);
+            }
+            return;
+        }
         if self.current_screen == AppScreen::Chronos {
             if !self.chronos.back(cx, &self.ui) {
+                self.go_back(cx);
+            }
+            return;
+        }
+        if self.current_screen == AppScreen::Folio {
+            if !self.folio.back(cx, &self.ui) {
                 self.go_back(cx);
             }
             return;
@@ -3397,22 +4058,22 @@ impl App {
         }
         if self.current_screen == AppScreen::NativeReader {
             self.close_native_app(cx);
-        } else if self.current_screen != AppScreen::Home
-            || self.ui.widget(cx, ids!(power_settings)).visible()
-        {
+        } else if self.current_screen != AppScreen::Home {
             self.show_home(cx);
         }
     }
 
     /// What is on screen, as the place that Back leads to from something that it opens.
-    fn place(&mut self, cx: &mut Cx) -> Option<Origin> {
+    fn place(&self) -> Option<Origin> {
         match self.current_screen {
             AppScreen::Courier => Some(Origin::Courier),
             AppScreen::Beacon => Some(Origin::Beacon),
             AppScreen::Compass => Some(Origin::Compass),
             AppScreen::Chronos => Some(Origin::Chronos),
+            AppScreen::Citadel => Some(Origin::Citadel),
+            AppScreen::Folio => Some(Origin::Folio),
             AppScreen::NativeReader => self.native_apps.foreground().map(Origin::App),
-            _ if self.ui.widget(cx, ids!(power_settings)).visible() => Some(Origin::Settings),
+            AppScreen::Settings => Some(Origin::Settings),
             _ => None,
         }
     }
@@ -3424,11 +4085,13 @@ impl App {
                 Origin::Courier => return self.open_courier(cx, None),
                 Origin::Beacon => return self.open_beacon(cx),
                 Origin::Chronos => return self.open_chronos(cx, Entry::Stay),
+                Origin::Citadel => return self.open_citadel(cx),
                 Origin::Compass => match self.open_compass(cx) {
                     Ok(()) => return,
                     Err(error) => log!("mobile-os-shell: {error}"),
                 },
-                Origin::Settings => return self.open_power_settings(cx),
+                Origin::Folio => return self.show_folio(cx, |folio, cx, ui| folio.open(cx, ui)),
+                Origin::Settings => return self.open_settings(cx),
                 Origin::App(kind) => match self.native_apps.show(kind) {
                     Ok(()) => return self.show_native_app(cx),
                     Err(error) => log!("mobile-os-shell: {error}"),
@@ -3452,9 +4115,7 @@ impl App {
             }
             self.ui.label(cx, ids!(utility_status)).set_text(cx, "");
         }
-        if self.current_screen != AppScreen::Home
-            || self.ui.widget(cx, ids!(power_settings)).visible()
-        {
+        if self.current_screen != AppScreen::Home {
             self.show_home(cx);
         } else {
             self.put_keyboard_away(cx);
@@ -3529,7 +4190,7 @@ impl App {
         }
     }
 
-    /// Opens a file in Vision or in the contained app for its kind. The caller tells `origins`
+    /// Opens a file in Vision, in Folio or in the contained app for its kind. The caller tells `origins`
     /// where it came from.
     fn open_file(&mut self, cx: &mut Cx, kind: &str, path: PathBuf) -> Result<(), String> {
         if kind == "vision" {
@@ -3538,6 +4199,17 @@ impl App {
         if kind == "calendar" {
             self.chronos.open_file(&path);
             self.open_chronos(cx, Entry::Stay);
+            return Ok(());
+        }
+        if kind == "files" || kind == "archive" {
+            self.show_workspace(cx, AppScreen::Citadel);
+            self.citadel.open(cx, &self.ui);
+            self.citadel.open_file(cx, &self.ui, &path);
+            return Ok(());
+        }
+        if kind == "folio" {
+            self.folio.open_file(cx, &self.ui, &path)?;
+            self.show_folio(cx, |_, _, _| {});
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -3590,7 +4262,7 @@ impl App {
         }
         #[cfg(target_os = "linux")]
         if let Some(kind) = self.native_apps.take_wanted() {
-            let place = self.place(cx);
+            let place = self.place();
             match self.native_apps.show(kind) {
                 Ok(()) => {
                     self.origins.opened_from(place);
@@ -3626,159 +4298,6 @@ impl App {
         }
     }
 
-    fn set_weather_status(&mut self, cx: &mut Cx, slate_text: Option<&str>, status: &str) {
-        if let Some(text) = slate_text {
-            self.weather_offline = text == WEATHER_OFFLINE;
-            self.ui.button(cx, ids!(slate_weather)).set_text(cx, &format_slate_weather(text));
-        }
-        self.ui
-            .label(cx, ids!(weather_app_status))
-            .set_text(cx, status);
-    }
-
-    fn refresh_weather(&mut self, cx: &mut Cx) {
-        self.weather_ticks = 0;
-        let zip = self.weather_zip.clone();
-        // While offline the tile keeps saying so until something answers.
-        let tile = (!self.weather_offline).then(|| format!("Weather\n{zip}..."));
-        self.set_weather_status(cx, tile.as_deref(), &format!("Looking up ZIP {zip}..."));
-        let request = HttpRequest::new(
-            format!("https://api.zippopotam.us/us/{zip}"),
-            HttpMethod::GET,
-        );
-        cx.http_request(live_id!(weather_geocode), request);
-    }
-
-    fn locate_weather(&mut self, cx: &mut Cx) {
-        self.set_weather_status(cx, None, "Finding your approximate location...");
-        let request = HttpRequest::new("https://ipwho.is/".to_string(), HttpMethod::GET);
-        cx.http_request(live_id!(weather_locate), request);
-    }
-
-    fn save_weather_zip(&mut self, cx: &mut Cx, zip: &str) {
-        let saved = self.store().and_then(|store| {
-            store.save_state("weather-zip", zip).map_err(|error| format!("Could not save ZIP: {error}"))
-        });
-        if let Err(error) = saved {
-            log!("mobile-os-shell: {error}");
-            self.set_weather_status(cx, None, &error);
-            return;
-        }
-        self.weather_zip = zip.to_string();
-        self.ui
-            .text_input(cx, ids!(weather_input))
-            .set_text(cx, zip);
-        self.refresh_weather(cx);
-    }
-
-    fn save_weather(&mut self, cx: &mut Cx) {
-        let input = self.ui.text_input(cx, ids!(weather_input)).text();
-        let zip = input.trim();
-        if !valid_zip(zip) {
-            self.set_weather_status(cx, None, "Enter a 5-digit US ZIP code such as 97216.");
-            return;
-        }
-        self.save_weather_zip(cx, zip);
-    }
-
-    fn handle_weather_response(&mut self, cx: &mut Cx, responses: &[NetworkResponse]) {
-        for response in responses {
-            let (request, answer) = match response {
-                NetworkResponse::HttpResponse { request_id, response } => {
-                    let body = response.body_string().unwrap_or_default();
-                    let mut answer = weather_answer(response.status_code, &body);
-                    if *request_id == live_id!(weather_locate) {
-                        // Nothing asks for the location again.
-                        answer = Ok(answer.unwrap_or_default());
-                    }
-                    (*request_id, answer)
-                }
-                NetworkResponse::HttpError { request_id, error } => {
-                    (*request_id, Err(format!("{error:?}")))
-                }
-                _ => continue,
-            };
-            if !WEATHER_REQUESTS.contains(&request) {
-                continue;
-            }
-            let answer = match answer {
-                Ok(answer) => answer,
-                Err(error) => {
-                    if !self.weather_offline {
-                        log!("mobile-os-shell: weather request failed: {error}");
-                    }
-                    self.set_weather_status(
-                        cx,
-                        Some(WEATHER_OFFLINE),
-                        "Could not reach the weather service. Check the network connection.",
-                    );
-                    continue;
-                }
-            };
-            if request == live_id!(weather_geocode) {
-                let Some((latitude, longitude, place)) = zip_place(&answer) else {
-                    let zip = self.weather_zip.clone();
-                    self.set_weather_status(
-                        cx,
-                        Some("Weather\nBad ZIP"),
-                        &format!("ZIP {zip} was not found. Enter another ZIP code."),
-                    );
-                    continue;
-                };
-                self.weather_place = place;
-                nws_request(
-                    cx,
-                    live_id!(weather_points),
-                    format!("https://api.weather.gov/points/{latitude:.4},{longitude:.4}"),
-                );
-            } else if request == live_id!(weather_points) {
-                match answer["properties"]["observationStations"].as_str() {
-                    Some(url) => nws_request(cx, live_id!(weather_stations), url.to_string()),
-                    None => self.set_weather_status(
-                        cx,
-                        Some("Weather\nUnavailable"),
-                        "The National Weather Service has no data for this location (US only).",
-                    ),
-                }
-            } else if request == live_id!(weather_stations) {
-                match answer["observationStations"][0].as_str() {
-                    Some(url) => nws_request(
-                        cx,
-                        live_id!(weather_forecast),
-                        format!("{url}/observations/latest"),
-                    ),
-                    None => self.set_weather_status(
-                        cx,
-                        Some("Weather\nUnavailable"),
-                        "No nearby weather station was found.",
-                    ),
-                }
-            } else if request == live_id!(weather_forecast) {
-                match observation(&answer) {
-                    Some((slate, details)) => {
-                        let status = format!("{} (ZIP {})\n{details}", self.weather_place, self.weather_zip);
-                        self.set_weather_status(cx, Some(&slate), &status);
-                    }
-                    None => self.set_weather_status(
-                        cx,
-                        Some("Weather\nUnavailable"),
-                        "The nearest station reported no current temperature. Try again shortly.",
-                    ),
-                }
-            } else {
-                let zip = answer["postal"].as_str().and_then(|code| code.split('-').next());
-                match zip.filter(|zip| valid_zip(zip)) {
-                    Some(zip) => self.save_weather_zip(cx, zip),
-                    None => self.set_weather_status(
-                        cx,
-                        None,
-                        "Location lookup did not return a US ZIP code. Enter one manually.",
-                    ),
-                }
-            }
-        }
-    }
-
     fn update_font_sizes(&mut self, cx: &mut Cx) {
         let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
         if size.x <= 0.0 || size.y <= 0.0 {
@@ -3800,19 +4319,6 @@ impl App {
         let mut utility_status = self.ui.widget(cx, ids!(utility_status));
         script_apply_eval!(cx, utility_status, {draw_text.text_style.font_size: #(10.0 * scale)});
 
-        let font_targets: &[(&[LiveId], f64)] = &[
-            (ids!(weather_save_button), 14.0),
-            (ids!(weather_locate_button), 14.0),
-        ];
-        for (id, base_size) in font_targets {
-            let mut widget = self.ui.widget(cx, id);
-            let font_size = base_size * scale;
-            let inner = widget.widget(cx, ids!(text));
-            if !inner.is_empty() {
-                widget = inner;
-            }
-            script_apply_eval!(cx, widget, {draw_text.text_style.font_size: #(font_size)});
-        }
         let grid_font = ((size.x - 72.0) / 3.0 / 14.0).clamp(8.0, 14.0);
         for id in home_app_slots() {
             let mut widget = self.ui.widget(cx, id);
@@ -3844,7 +4350,10 @@ impl App {
 
     fn activate_utility(&mut self, cx: &mut Cx, name: &str, app_id: &str) {
         if app_id == "settings" {
-            self.open_power_settings(cx);
+            if let Err(error) = self.record_app_usage(app_id) {
+                log!("mobile-os-shell: {error}");
+            }
+            self.enter_settings(cx, None);
             return;
         }
         if app_id == "music" {
@@ -3863,6 +4372,30 @@ impl App {
             self.enter_chronos(cx, Entry::Stay);
             return;
         }
+        if app_id == "files" {
+            if let Err(error) = self.record_app_usage(app_id) {
+                log!("mobile-os-shell: {error}");
+            }
+            self.origins.clear();
+            self.citadel.start();
+            self.open_citadel(cx);
+            return;
+        }
+        if app_id == "weather" {
+            if let Err(error) = self.record_app_usage(app_id) {
+                log!("mobile-os-shell: {error}");
+            }
+            self.open_cumulo(cx);
+            return;
+        }
+        if app_id == "remus" {
+            if let Err(error) = self.record_app_usage(app_id) {
+                log!("mobile-os-shell: {error}");
+            }
+            self.origins.clear();
+            self.open_remus(cx);
+            return;
+        }
         if app_id == "calculator" {
             if let Err(error) = self.record_app_usage(app_id) {
                 log!("mobile-os-shell: {error}");
@@ -3879,6 +4412,20 @@ impl App {
             if let Err(error) = self.open_almanac(cx) {
                 self.ui.label(cx, ids!(utility_status)).set_text(cx, &format!("{name} unavailable: {error}"));
             }
+            return;
+        }
+        if app_id == "notes" || app_id == NEW_NOTE {
+            if let Err(error) = self.record_app_usage("notes") {
+                log!("mobile-os-shell: {error}");
+            }
+            self.origins.clear();
+            self.show_folio(cx, |folio, cx, ui| {
+                if app_id == NEW_NOTE {
+                    folio.open_new(cx, ui, folio::New::Note);
+                } else {
+                    folio.open(cx, ui);
+                }
+            });
             return;
         }
         if app_id == "maps" {
@@ -3927,76 +4474,61 @@ impl App {
             .set_text(cx, &status);
     }
 
-    fn open_power_settings(&mut self, cx: &mut Cx) {
-        self.show_home(cx);
-        self.ui.widget(cx, ids!(header)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(home_slates)).set_visible(cx, false);
-        self.ui.widget(cx, ids!(utility_title)).set_visible(cx, false);
-        self.ui
-            .widget(cx, ids!(calendar_panel))
-            .set_visible(cx, false);
-        self.ui
-            .widget(cx, ids!(apps_scroll))
-            .set_scroll_pos(cx, Vec2d::default());
-        self.pending_power = None;
-        self.ui
-            .widget(cx, ids!(power_settings))
-            .set_visible(cx, true);
-        self.refresh_navigation_clock(cx);
-        self.ui.label(cx, ids!(power_status)).set_text(
-            cx,
-            "Choose Restart or Shut down, then Confirm. Unsaved work may be lost.",
-        );
-        for (_, _, _, answer) in settings_buttons() {
-            self.ui.widget(cx, answer).set_visible(cx, answer == ids!(settings_result));
+    fn open_settings(&mut self, cx: &mut Cx) {
+        self.show_workspace(cx, AppScreen::Settings);
+        self.settings.open(cx, &self.ui);
+        self.ui.redraw(cx);
+    }
+
+    /// Opens Settings from wherever this is, at its beginning or on one of its pages.
+    fn enter_settings(&mut self, cx: &mut Cx, page: Option<Page>) {
+        if self.current_screen != AppScreen::Settings {
+            let place = self.place();
+            self.origins.opened_from(place);
         }
-        self.ui.redraw(cx);
-        self.request_hardware_setting(cx, REFRESH, "", "");
+        self.settings.start(page);
+        self.open_settings(cx);
     }
 
-    fn show_settings_answer(&mut self, cx: &mut Cx, action: &str, answer: &str) {
-        let id = settings_buttons()
-            .into_iter()
-            .find(|(_, asked, _, _)| *asked == action)
-            .map_or(&ids!(settings_result)[..], |(_, _, _, place)| place);
-        self.ui.label(cx, id).set_text(cx, answer);
-        self.ui.widget(cx, id).set_visible(cx, true);
-        self.ui.redraw(cx);
-    }
-
-    fn request_hardware_setting(&mut self, cx: &mut Cx, action: &str, value: &str, secret: &str) {
-        let message = match self.hardware_settings.request(action, value, secret) {
-            Ok(()) if action == REFRESH => "Reading hardware...".to_string(),
-            Ok(()) => "One moment...".to_string(),
-            Err(error) => {
-                log!("mobile-os-shell: {error}");
-                error
-            }
-        };
-        self.show_settings_answer(cx, action, &message);
-    }
-
-    fn poll_hardware_settings(&mut self, cx: &mut Cx) {
-        while let Some((action, result)) = self.hardware_settings.poll() {
-            let answer = match result {
-                Ok(status) if action == REFRESH => {
-                    self.ui.label(cx, ids!(hardware_status)).set_text(cx, &status);
-                    "Hardware status refreshed. Details are below.".to_string()
+    fn grant_settings_wishes(&mut self, cx: &mut Cx) {
+        for wish in self.settings.take_wishes() {
+            let problem = match wish {
+                settings::Wish::Percentage(show) => {
+                    let saved = self.store().and_then(|store| {
+                        store.save_state("battery-percentage", if show { "true" } else { "false" }).map_err(|error| format!("This could not be saved: {error}"))
+                    });
+                    if saved.is_ok() {
+                        self.settings.percentage = show;
+                        self.refresh_battery_preference(cx);
+                    }
+                    saved
                 }
-                Ok(answer) => answer,
-                Err(error) => {
-                    log!("mobile-os-shell: {error}");
-                    error
+                settings::Wish::Power(action) => power::execute(action).map(|ends_shell| {
+                    if ends_shell {
+                        cx.quit();
+                    }
+                }),
+                settings::Wish::OnlineAccounts => self.open_client_app(cx, "online-accounts", Some(Origin::Settings)).map(drop),
+                settings::Wish::Files => {
+                    self.origins.opened_from(Some(Origin::Settings));
+                    self.citadel.start();
+                    self.open_citadel(cx);
+                    Ok(())
                 }
             };
-            self.show_settings_answer(cx, &action, &answer);
+            if let Err(error) = problem {
+                log!("mobile-os-shell: {error}");
+                self.settings.say(error);
+            }
+            if self.current_screen == AppScreen::Settings {
+                self.settings.open(cx, &self.ui);
+            }
         }
     }
 
     /// Home's Settings slate: what is on is bright, the rest is dim.
     fn refresh_settings_slate(&mut self, cx: &mut Cx) {
-        let Some(radios) = self.hardware_settings.radios() else {
+        let Some(radios) = self.settings.radios() else {
             return;
         };
         for (name, id) in [
@@ -4077,7 +4609,7 @@ impl MatchEvent for App {
                     .map_err(|error| format!("Cannot read battery percentage setting: {error}"))
                     .and_then(|state| battery_percentage_setting(state.as_deref()).map_err(str::to_string))
                 {
-                    Ok(show) => self.show_battery_percentage = show,
+                    Ok(show) => self.settings.percentage = show,
                     Err(error) => {
                         log!("mobile-os-shell: {error}");
                         self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
@@ -4126,10 +4658,22 @@ impl MatchEvent for App {
                 if let Err(error) = self.chronos.listen() {
                     log!("mobile-os-shell: {error}");
                 }
+                self.folio.load(&store);
+                if let Err(error) = self.folio.listen() {
+                    log!("mobile-os-shell: {error}");
+                }
+                self.citadel.load(&store);
+                if let Err(error) = self.citadel.listen() {
+                    log!("mobile-os-shell: {error}");
+                }
+                self.settings.load(store.root());
                 self.compass.load(store.root());
                 if let Err(error) = self.compass.listen() {
                     log!("mobile-os-shell: Compass hears no other apps: {error}");
                 }
+                let old_zip = store.read_state("weather-zip").ok().flatten();
+                self.cumulo.load(store.root(), old_zip.as_deref());
+                self.remus.load(store.root());
                 self.beacon.load(store.root());
                 if let Err(error) = self.beacon.listen() {
                     log!("mobile-os-shell: {error}");
@@ -4138,13 +4682,6 @@ impl MatchEvent for App {
                     log!("mobile-os-shell: {error}");
                 }
                 self.store = Some(store);
-                self.weather_zip = match self.store.as_ref().map(|s| s.read_state("weather-zip")) {
-                    Some(Ok(Some(value))) if valid_zip(value.trim()) => value.trim().to_string(),
-                    _ => "97216".to_string(),
-                };
-                self.ui
-                    .text_input(cx, ids!(weather_input))
-                    .set_text(cx, &self.weather_zip.clone());
             }
             Err(error) => {
                 log!("mobile-os-shell: could not initialize app storage: {error}");
@@ -4164,7 +4701,8 @@ impl MatchEvent for App {
         self.update_font_sizes(cx);
         self.update_clock(cx);
         self.update_battery_bar(cx);
-        self.refresh_weather(cx);
+        self.refresh_cumulo_slate(cx);
+        self.refresh_citadel_slate(cx);
         self.clock_tick = Some(cx.start_interval(1.0));
     }
 
@@ -4182,9 +4720,27 @@ impl MatchEvent for App {
         if self.current_screen == AppScreen::Abacus {
             self.abacus.handle_actions(cx, &self.ui, actions);
         }
+        if self.current_screen == AppScreen::Citadel {
+            self.citadel.handle_actions(cx, &self.ui, actions, self.store.as_ref());
+            self.grant_citadel_wishes(cx);
+        }
+        if self.current_screen == AppScreen::Settings {
+            self.settings.handle_actions(cx, &self.ui, actions);
+            self.grant_settings_wishes(cx);
+        }
+        if self.current_screen == AppScreen::Remus {
+            self.remus.handle_actions(cx, &self.ui, actions);
+        }
+        if self.current_screen == AppScreen::Cumulo {
+            self.cumulo.handle_actions(cx, &self.ui, actions);
+        }
         if self.current_screen == AppScreen::Chronos {
             self.chronos.handle_actions(cx, &self.ui, actions);
             self.grant_chronos_wishes(cx);
+        }
+        if self.current_screen == AppScreen::Folio {
+            self.folio.handle_actions(cx, &self.ui, actions);
+            self.grant_folio_wishes(cx);
         }
         if self.current_screen == AppScreen::Compass {
             self.compass.handle_actions(cx, &self.ui, actions);
@@ -4202,33 +4758,12 @@ impl MatchEvent for App {
             self.courier.handle_actions(cx, &self.ui, actions);
             self.grant_courier_wishes(cx);
         }
-        if self.ui.button(cx, ids!(battery_percentage_toggle)).clicked(actions) {
-            let show = !self.show_battery_percentage;
-            let result = self.store()
-                .and_then(|store| store.save_state("battery-percentage", if show { "true" } else { "false" })
-                    .map_err(|error| format!("Cannot save battery percentage setting: {error}")));
-            match result {
-                Ok(()) => {
-                    self.show_battery_percentage = show;
-                    self.refresh_battery_preference(cx);
-                }
-                Err(error) => {
-                    log!("mobile-os-shell: {error}");
-                    self.ui.label(cx, ids!(settings_result)).set_text(cx, &error);
-                }
-            }
-        }
         if self
             .ui
             .button(cx, ids!(first_run_settings))
             .clicked(actions)
         {
-            let status = self
-                .open_client_app(cx, "settings", None)
-                .unwrap_or_else(|error| format!("Settings unavailable: {error}"));
-            self.ui
-                .label(cx, ids!(first_run_status))
-                .set_text(cx, &status);
+            self.enter_settings(cx, None);
         }
         if self
             .ui
@@ -4252,67 +4787,6 @@ impl MatchEvent for App {
                 }
             }
         }
-        for (id, action, input, _) in settings_buttons() {
-            if self.ui.button(cx, id).clicked(actions) {
-                if SETTINGS_APPS.contains(&action) {
-                    if let Err(error) = self.open_client_app(cx, action, Some(Origin::Settings)) {
-                        log!("mobile-os-shell: {error}");
-                        self.show_settings_answer(cx, action, &error);
-                    }
-                    break;
-                }
-                let value = input
-                    .map(|id| self.ui.text_input(cx, id).text())
-                    .unwrap_or_default();
-                let secret = if action == "wifi-connect" {
-                    let field = self.ui.text_input(cx, ids!(settings_wifi_password));
-                    let value = field.text();
-                    field.set_text(cx, "");
-                    value
-                } else {
-                    String::new()
-                };
-                self.request_hardware_setting(cx, action, &value, &secret);
-                break;
-            }
-        }
-        for (id, action, message) in [
-            (
-                ids!(restart_device),
-                power::PowerAction::Restart,
-                "Restart the device? Press Confirm to proceed.",
-            ),
-            (
-                ids!(shutdown_device),
-                power::PowerAction::Shutdown,
-                "Shut down the device? Press Confirm to proceed.",
-            ),
-        ] {
-            if self.ui.button(cx, id).clicked(actions) {
-                self.pending_power = Some(action);
-                self.ui.label(cx, ids!(power_status)).set_text(cx, message);
-            }
-        }
-        if self.ui.button(cx, ids!(cancel_power)).clicked(actions) {
-            self.show_home(cx);
-        }
-        if self.ui.button(cx, ids!(confirm_power)).clicked(actions) {
-            if let Some(action) = self.pending_power.take() {
-                let message = match power::execute(action) {
-                    Ok(ends_shell) => {
-                        if ends_shell {
-                            cx.quit();
-                        }
-                        "Device power request accepted.".to_string()
-                    }
-                    Err(error) => {
-                        log!("mobile-os-shell: {error}");
-                        error
-                    }
-                };
-                self.ui.label(cx, ids!(power_status)).set_text(cx, &message);
-            }
-        }
         self.handle_keyboard_actions(cx, actions);
         if self.ui.button(cx, ids!(slate_all_apps)).clicked(actions) {
             let expanded = !self.ui.widget(cx, ids!(app_tiles)).visible();
@@ -4326,38 +4800,28 @@ impl MatchEvent for App {
         }
         for (button, name, app_id) in [
             (ids!(slate_courier), "Courier", "courier"),
-            (ids!(slate_weather), "Weather", "weather"),
+            (ids!(slate_weather), "Cumulo", "weather"),
             (ids!(slate_audio), "Zephyr", "music"),
             (ids!(slate_settings), "Settings", "settings"),
             (ids!(slate_abacus), "Abacus", "calculator"),
             (ids!(slate_almanac), "Almanac", "almanac"),
             (ids!(slate_beacon), "Beacon", "browser"),
             (ids!(slate_chronos), "Chronos", "chronos"),
+            (ids!(slate_citadel), "Citadel", "files"),
             (ids!(slate_compass), "Compass", "maps"),
+            (ids!(slate_folio_new), "Folio", NEW_NOTE),
             (ids!(slate_gallery), "Vision", "photos"),
         ] {
             if self.ui.button(cx, button).clicked(actions) {
                 self.activate_utility(cx, name, app_id);
             }
         }
+        if self.ui.button(cx, ids!(slate_folio)).clicked(actions) {
+            self.activate_utility(cx, "Folio", "notes");
+            self.folio.open_pinned(cx, &self.ui);
+        }
         if self.ui.button(cx, ids!(time_label)).clicked(actions) {
             self.enter_chronos(cx, Entry::Clocks);
-        } else if self.ui.button(cx, ids!(legacy_weather)).clicked(actions) {
-            self.show_workspace(cx, AppScreen::Weather);
-        } else if self.ui.button(cx, ids!(legacy_settings)).clicked(actions) {
-            self.open_power_settings(cx);
-        } else if self
-            .ui
-            .button(cx, ids!(weather_save_button))
-            .clicked(actions)
-        {
-            self.save_weather(cx);
-        } else if self
-            .ui
-            .button(cx, ids!(weather_locate_button))
-            .clicked(actions)
-        {
-            self.locate_weather(cx);
         }
 
         for (slot, (app_id, name, _)) in home_app_slots().into_iter().zip(self.tiles.clone()) {
@@ -4382,7 +4846,7 @@ impl AppMain for App {
                 && key.modifiers.alt
                 && !key.is_repeat
             {
-                self.open_power_settings(cx);
+                self.enter_settings(cx, Some(Page::Power));
                 return;
             }
         }
@@ -4414,6 +4878,7 @@ impl AppMain for App {
         // Dragging along Zephyr's progress line can end up looking like a swipe.
         let swiped_back = gesture == Some(NavigationGesture::Back)
             && !self.zephyr.scrubbing()
+            && !self.settings.sliding()
             && !(self.current_screen == AppScreen::Vision && self.vision.holding(cx, &self.ui));
         let mut lifted = None;
         if swiped_back {
@@ -4433,10 +4898,11 @@ impl AppMain for App {
                 self.update_battery_bar(cx);
             }
             self.poll_native_apps(cx);
-            self.poll_hardware_settings(cx);
-            if let Err(error) = self.hardware_settings.watch_radios() {
+            self.settings.poll(cx, &self.ui);
+            if let Err(error) = self.settings.watch_radios() {
                 log!("mobile-os-shell: {error}");
             }
+            self.settings.tick(cx, &self.ui);
             self.refresh_settings_slate(cx);
             self.poll_zephyr(cx);
             self.poll_vision(cx);
@@ -4447,32 +4913,37 @@ impl AppMain for App {
             self.abacus.tick(cx, &self.ui);
             self.poll_chronos(cx);
             self.chronos.tick(cx, &self.ui);
+            self.folio.tick(cx, &self.ui);
+            self.poll_folio(cx);
             self.poll_compass(cx);
             self.compass.tick(cx, &self.ui);
+            self.poll_citadel(cx);
+            self.citadel.tick(cx, &self.ui);
+            self.poll_cumulo(cx);
+            self.cumulo.tick(cx, &self.ui);
+            self.poll_remus(cx);
+            self.remus.tick(cx, &self.ui);
             self.poll_beacon(cx);
             self.beacon.tick(cx, &self.ui);
             self.poll_courier(cx);
             self.courier.tick(cx, &self.ui, self.current_screen == AppScreen::Courier);
             self.zephyr.tick(cx, &self.ui, self.current_screen == AppScreen::Zephyr);
-            self.weather_ticks += 1;
-            if weather_due(self.weather_ticks, self.weather_offline) {
-                self.refresh_weather(cx);
-            }
-        }
-        if let Event::NetworkResponses(responses) = event {
-            self.handle_weather_response(cx, responses);
         }
         self.match_event(cx, event);
         if matches!(event, Event::Signal) {
             self.poll_native_apps(cx);
-            self.poll_hardware_settings(cx);
+            self.settings.poll(cx, &self.ui);
             self.refresh_settings_slate(cx);
             self.poll_zephyr(cx);
             self.poll_vision(cx);
             self.poll_almanac(cx);
             self.abacus.poll(cx, &self.ui);
             self.poll_chronos(cx);
+            self.poll_folio(cx);
             self.poll_compass(cx);
+            self.poll_citadel(cx);
+            self.poll_cumulo(cx);
+            self.poll_remus(cx);
             self.poll_beacon(cx);
             self.poll_courier(cx);
         }
@@ -4495,16 +4966,50 @@ impl AppMain for App {
         } else if self.abacus.is_open() {
             self.abacus.leave(cx, &self.ui);
         }
+        if self.current_screen == AppScreen::Citadel {
+            self.citadel.handle_event(cx, &self.ui, event);
+            self.grant_citadel_wishes(cx);
+            if let Some(field) = self.citadel.take_wants_keyboard() {
+                self.bring_keyboard(cx, field);
+            }
+        } else if self.citadel.is_open() {
+            self.citadel.leave();
+        }
+        if self.current_screen == AppScreen::Settings {
+            self.settings.handle_event(cx, &self.ui, event);
+            self.grant_settings_wishes(cx);
+        } else if self.settings.is_open() {
+            self.settings.leave(cx, &self.ui);
+        }
+        if self.current_screen == AppScreen::Remus {
+            self.remus.handle_event(cx, &self.ui, event);
+        } else if self.remus.is_open() {
+            self.remus.leave(cx, &self.ui);
+        }
+        if self.current_screen == AppScreen::Cumulo {
+            self.cumulo.handle_event(cx, &self.ui, event);
+        } else if self.cumulo.is_open() {
+            self.cumulo.leave();
+        }
         if self.current_screen == AppScreen::Chronos {
             self.chronos.handle_event(cx, &self.ui, event);
         } else if self.chronos.is_open() {
             self.chronos.leave(cx);
         }
-        if self.current_screen == AppScreen::Home && !self.ui.widget(cx, ids!(power_settings)).visible() {
+        if self.current_screen == AppScreen::Home {
             let entry = list::pointer(event).and_then(|pointer| self.chronos.follow_zone(cx, &self.ui, pointer));
             if let Some(entry) = entry {
                 self.enter_chronos(cx, entry);
             }
+        }
+        if self.current_screen == AppScreen::Folio {
+            self.folio.handle_event(cx, &self.ui, event);
+            self.grant_folio_wishes(cx);
+            if self.folio.take_wants_keyboard() {
+                self.bring_keyboard(cx, ids!(folio_text));
+            }
+        } else if self.folio.is_open() {
+            self.folio.leave(cx);
         }
         if self.current_screen == AppScreen::Compass {
             self.compass.handle_event(cx, &self.ui, event);
@@ -4543,7 +5048,8 @@ impl AppMain for App {
                 _ => None,
             };
             if self.current_screen != AppScreen::NativeReader && point.is_some() {
-                for (id, _) in shell_text_inputs() {
+                // Folio's text can be scrolled, and only a tap calls the keyboard.
+                for (id, _) in shell_text_inputs().into_iter().filter(|(id, _)| *id != ids!(folio_text)) {
                     let widget = self.ui.widget(cx, id);
                     if point.is_some_and(|point| widget.point_hits_area(cx, point)) {
                         self.ui.text_input(cx, id).take_key_focus(cx);
@@ -4606,62 +5112,6 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
-fn valid_zip(value: &str) -> bool {
-    value.len() == 5 && value.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-/// What a service for the weather has answered. An error means that it has to be asked again:
-/// it is busy or has a problem, or something else has answered in its place.
-fn weather_answer(status: u16, body: &str) -> Result<Value, String> {
-    match status {
-        200 => serde_json::from_str(body).map_err(|error| error.to_string()),
-        429 | 500.. => Err(format!("HTTP status {status}")),
-        _ => Ok(Value::Null),
-    }
-}
-
-/// Latitude, longitude and name of a ZIP code's place, from zippopotam.us.
-fn zip_place(answer: &Value) -> Option<(f64, f64, String)> {
-    let place = &answer["places"][0];
-    let text = |name: &str| place[name].as_str().unwrap_or_default();
-    let name = format!("{}, {}", text("place name"), text("state abbreviation"));
-    Some((text("latitude").parse().ok()?, text("longitude").parse().ok()?, name))
-}
-
-/// What a station of the National Weather Service has measured, for Home and for Old Weather.
-fn observation(answer: &Value) -> Option<(String, String)> {
-    let measured = &answer["properties"];
-    let value = |name: &str| measured[name]["value"].as_f64();
-    let temperature = value("temperature")? * 9.0 / 5.0 + 32.0;
-    let precipitation = value("precipitationLastHour").unwrap_or(0.0) / 25.4;
-    let humidity = value("relativeHumidity").unwrap_or(0.0);
-    let wind = value("windSpeed").unwrap_or(0.0) * 0.621_371;
-    let sky = measured["textDescription"].as_str().filter(|text| !text.is_empty()).unwrap_or("Conditions");
-    let short: String = if sky.chars().count() > 9 {
-        sky.chars().take(8).chain(['…']).collect()
-    } else {
-        sky.to_string()
-    };
-    let station = measured["station"].as_str().and_then(|url| url.rsplit('/').next()).unwrap_or_default();
-    Some((
-        format!("{temperature:.0}°F\n{short}"),
-        format!(
-            "{temperature:.0}°F · {sky}\nPrecipitation (last hour) {precipitation:.2} in\nHumidity {humidity:.0}%\nWind {wind:.0} mph\nSource: National Weather Service station {station}."
-        ),
-    ))
-}
-
-fn nws_request(cx: &mut Cx, id: LiveId, url: String) {
-    let mut request = HttpRequest::new(url, HttpMethod::GET);
-    request.set_header("Accept".to_string(), "application/geo+json".to_string());
-    // api.weather.gov answers 403 to requests without a User-Agent, and the Linux HTTP client sends none.
-    request.set_header(
-        "User-Agent".to_string(),
-        "mobile-os-shell (weather widget)".to_string(),
-    );
-    cx.http_request(id, request);
-}
-
 impl App {
     fn ensure_keyboard(&mut self, cx: &mut Cx) {
         // Without storage it can still type, and remembers until the phone is switched off.
@@ -4670,6 +5120,14 @@ impl App {
             log!("mobile-os-shell: keyboard unavailable: {error}");
             self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
         }
+    }
+
+    /// For a field that got the cursor without a tap on it.
+    fn bring_keyboard(&mut self, cx: &mut Cx, field: &[LiveId]) {
+        let field = self.ui.widget(cx, field).widget_uid();
+        self.keyboard.select(format!("{field:?}"));
+        self.ensure_keyboard(cx);
+        self.keyboard_layout(cx);
     }
 
     fn keyboard_layout(&mut self, cx: &mut Cx) {
@@ -4733,7 +5191,7 @@ impl App {
                         kind,
                         empty: self.ui.text_input(cx, id).text().is_empty(),
                         // Where somebody wants to go is not kept, not even as a word.
-                        learn: matches!(kind, "text" | "names" | "search") && self.current_screen != AppScreen::Compass,
+                        learn: matches!(kind, "text" | "names" | "search") && !matches!(self.current_screen, AppScreen::Compass | AppScreen::Remus),
                     });
                     if self.keyboard.visible && self.keys.ready() {
                         self.show_field(cx, &widget);
@@ -4765,11 +5223,7 @@ impl App {
 
     /// Scrolls the page so that the keyboard does not cover the field.
     fn show_field(&mut self, cx: &mut Cx, widget: &WidgetRef) {
-        let scroll = if self.ui.widget(cx, ids!(power_settings)).visible() {
-            self.ui.view(cx, ids!(apps_scroll))
-        } else {
-            self.ui.view(cx, ids!(shell_content_scroll))
-        };
+        let scroll = self.ui.view(cx, ids!(shell_content_scroll));
         let (viewport, rect) = (scroll.area().rect(cx), widget.area().rect(cx));
         let Some(extent) = scroll.scroll_extent() else { return };
         let delta = if rect.pos.y + rect.size.y > viewport.pos.y + viewport.size.y - 12.0 {
@@ -4811,52 +5265,8 @@ impl App {
     }
 }
 
-type SettingsButton = (&'static [LiveId], &'static str, Option<&'static [LiveId]>, &'static [LiveId]);
-
-/// These buttons of the Settings page open an app.
-const SETTINGS_APPS: [&str; 3] = ["settings", "bluetooth-settings", "online-accounts"];
-
-/// The buttons of the Settings page: what each asks for, the field that goes with it, and
-/// where the answer appears.
-fn settings_buttons() -> [SettingsButton; 22] {
-    [
-        (ids!(system_settings), "settings", None, ids!(settings_result)),
-        (ids!(settings_refresh), REFRESH, None, ids!(settings_result)),
-        (ids!(wifi_on), "wifi-on", None, ids!(wifi_answer)),
-        (ids!(wifi_off), "wifi-off", None, ids!(wifi_answer)),
-        (ids!(wifi_scan), "wifi-scan", None, ids!(wifi_answer)),
-        (ids!(wifi_connect), "wifi-connect", Some(ids!(settings_ssid)), ids!(wifi_answer)),
-        (ids!(wifi_disconnect), "wifi-disconnect", None, ids!(wifi_answer)),
-        (ids!(bluetooth_on), "bluetooth-on", None, ids!(bluetooth_answer)),
-        (ids!(bluetooth_off), "bluetooth-off", None, ids!(bluetooth_answer)),
-        (ids!(bluetooth_scan), "bluetooth-scan", None, ids!(bluetooth_answer)),
-        (
-            ids!(bluetooth_connect),
-            "bluetooth-connect",
-            Some(ids!(settings_bluetooth_address)),
-            ids!(bluetooth_answer),
-        ),
-        (
-            ids!(bluetooth_disconnect),
-            "bluetooth-disconnect",
-            Some(ids!(settings_bluetooth_address)),
-            ids!(bluetooth_answer),
-        ),
-        (ids!(bluetooth_pairing), "bluetooth-settings", None, ids!(bluetooth_answer)),
-        (ids!(email_accounts), "online-accounts", None, ids!(accounts_answer)),
-        (ids!(cellular_on), "cellular-on", None, ids!(cellular_answer)),
-        (ids!(cellular_off), "cellular-off", None, ids!(cellular_answer)),
-        (ids!(data_on), "data-on", Some(ids!(settings_apn)), ids!(data_answer)),
-        (ids!(data_off), "data-off", None, ids!(data_answer)),
-        (ids!(brightness_apply), "brightness", Some(ids!(settings_brightness)), ids!(display_answer)),
-        (ids!(volume_apply), "volume", Some(ids!(settings_volume)), ids!(display_answer)),
-        (ids!(speaker_mute), "speaker-mute", None, ids!(display_answer)),
-        (ids!(mic_mute), "mic-mute", None, ids!(display_answer)),
-    ]
-}
-
 /// The text fields of the shell, with what the keyboard should be like.
-fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 31] {
+fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 41] {
     [
         (ids!(chronos_title), "text"),
         (ids!(chronos_place), "names"),
@@ -4866,15 +5276,25 @@ fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 31] {
         (ids!(chronos_city), "search"),
         (ids!(chronos_alarm_name), "text"),
         (ids!(chronos_timer_name), "text"),
-        (ids!(weather_input), "number"),
-        (ids!(settings_ssid), "plain"),
-        (ids!(settings_wifi_password), "password"),
-        (ids!(settings_bluetooth_address), "plain"),
-        (ids!(settings_apn), "plain"),
-        (ids!(settings_brightness), "number"),
-        (ids!(settings_volume), "number"),
+        (ids!(citadel_words), "search"),
+        (ids!(citadel_name), "plain"),
+        (ids!(cumulo_words), "search"),
+        (ids!(remus_name), "names"),
+        (ids!(remus_code), "plain"),
+        (ids!(remus_other), "plain"),
+        (ids!(remus_text), "text"),
+        (ids!(remus_post), "text"),
+        (ids!(settings_address), "email"),
+        (ids!(settings_server), "url"),
+        (ids!(settings_other), "url"),
+        (ids!(settings_plain), "plain"),
+        (ids!(settings_secret), "password"),
+        (ids!(settings_name), "names"),
+        (ids!(settings_words), "search"),
         (ids!(courier_search), "search"),
         (ids!(almanac_words), "search"),
+        (ids!(folio_words), "search"),
+        (ids!(folio_text), "text"),
         (ids!(compass_words), "search"),
         // Nobody should learn it.
         (ids!(compass_key), "password"),
@@ -4947,7 +5367,7 @@ impl App {
             && self.keys.ready()
             && !matches!(
                 self.current_screen,
-                AppScreen::Home | AppScreen::NativeReader | AppScreen::Courier | AppScreen::Beacon | AppScreen::Compass | AppScreen::Chronos
+                AppScreen::Home | AppScreen::NativeReader | AppScreen::Courier | AppScreen::Beacon | AppScreen::Compass | AppScreen::Chronos | AppScreen::Citadel | AppScreen::Cumulo | AppScreen::Folio | AppScreen::Settings | AppScreen::Remus
             );
         let height = if preserve_form {
             Size::Fixed(
@@ -4972,12 +5392,11 @@ impl App {
 mod tests {
     use super::{
         first_run_needed,
-        battery_percentage_setting, format_clock_time, format_home_clock, format_slate_weather,
-        home_slate_size, observation, settings_buttons, shell_colors, slate_icons, valid_zip,
-        weather_answer, weather_due, zip_place, AppUsage, BTreeMap, Value, Vec4, HOME_APPS, SETTINGS_APPS,
+        battery_percentage_setting, format_clock_time, format_home_clock,
+        home_slate_size, shell_colors, slate_icons,
+        AppUsage, BTreeMap, Vec4, HOME_APPS,
     };
     use makepad_widgets::image_cache::ImageBuffer;
-    use serde_json::json;
 
     #[test]
     fn app_usage_orders_by_confirmed_launches_and_keeps_default_ties() {
@@ -5033,20 +5452,6 @@ mod tests {
     }
 
     #[test]
-    fn weather_is_checked_sooner_while_offline() {
-        assert!(!weather_due(30, false));
-        assert!(weather_due(1800, false));
-        assert!(!weather_due(29, true));
-        assert!(weather_due(30, true));
-    }
-
-    #[test]
-    fn slate_weather_does_not_repeat_its_label() {
-        assert_eq!(format_slate_weather("Weather\nOffline"), "WEATHER\nOffline");
-        assert_eq!(format_slate_weather("43°F\nRain"), "WEATHER\n43°F\nRain");
-    }
-
-    #[test]
     fn home_slate_pairs_are_square_and_fill_the_available_width() {
         for width in [240.0, 430.0, 800.0] {
             assert_eq!(home_slate_size(width) * 2.0 + 40.0, width);
@@ -5076,49 +5481,5 @@ mod tests {
         assert_eq!(first_run_needed(None), Ok(true));
         assert_eq!(first_run_needed(Some("complete")), Ok(false));
         assert!(first_run_needed(Some("incomplete")).is_err());
-    }
-
-    #[test]
-    fn weather_is_read_from_the_answers_of_the_services() {
-        assert!(valid_zip("90210") && !valid_zip("9021") && !valid_zip("9021a"));
-        let place = json!({"post code": "90210", "places": [{"place name": "Beverly Hills",
-            "longitude": "-118.5", "latitude": "34.25", "state abbreviation": "CA"}]});
-        assert_eq!(zip_place(&place), Some((34.25, -118.5, "Beverly Hills, CA".to_string())));
-        assert_eq!(zip_place(&Value::Null), None);
-        let mut answer = json!({"properties": {
-            "station": "https://api.weather.gov/stations/KSMO",
-            "textDescription": "Mostly Cloudy",
-            "temperature": {"value": 20.0},
-            "windSpeed": {"value": 16.1},
-            "relativeHumidity": {"value": 61.4},
-            "precipitationLastHour": {"value": null},
-        }});
-        let (slate, details) = observation(&answer).unwrap();
-        assert_eq!(slate, "68°F\nMostly C…");
-        assert_eq!(details, "68°F · Mostly Cloudy\nPrecipitation (last hour) 0.00 in\n\
-            Humidity 61%\nWind 10 mph\nSource: National Weather Service station KSMO.");
-        answer["properties"]["temperature"]["value"] = Value::Null;
-        assert_eq!(observation(&answer), None);
-    }
-
-    #[test]
-    fn a_busy_weather_service_is_asked_again_and_a_clear_answer_counts() {
-        for status in [429, 500, 503] {
-            assert!(weather_answer(status, "{}").is_err(), "{status}");
-        }
-        // The page of a network that wants a sign-in first.
-        assert!(weather_answer(200, "<html></html>").is_err());
-        assert_eq!(weather_answer(200, "{\"places\": []}"), Ok(json!({"places": []})));
-        assert_eq!(weather_answer(404, "{}"), Ok(Value::Null));
-    }
-
-    #[test]
-    fn every_settings_button_asks_for_something_else() {
-        let mut actions: Vec<_> = settings_buttons().iter().map(|button| button.1).collect();
-        assert!(SETTINGS_APPS.iter().all(|app| actions.contains(app)));
-        let count = actions.len();
-        actions.sort();
-        actions.dedup();
-        assert_eq!(actions.len(), count);
     }
 }

@@ -13,17 +13,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 #[cfg(any(target_os = "linux", test))]
 pub fn client_for_app(app_id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match app_id {
-        "files" => Some(("files", "Thunar", "thunar")),
-        "notes" => Some(("notes", "Gnote", "gnote")),
-        "remus" => Some(("remus", "Remus", "tabula-remus")),
-        "weather" => Some(("weather", "GNOME Weather", "gnome-weather")),
-        "settings" => Some(("settings", "GNOME Settings", "gnome-control-center")),
-        "bluetooth-settings" => {
-            Some(("bluetooth-settings", "Bluetooth pairing", "blueman-manager"))
-        }
-        "online-accounts" => {
-            Some(("online-accounts", "Online accounts", "gnome-control-center"))
-        }
+        "online-accounts" => Some(("online-accounts", "Online accounts", "gnome-control-center")),
         _ => None,
     }
 }
@@ -35,7 +25,6 @@ fn reader_for(kind: &str) -> Option<(&'static str, &'static str)> {
         ("pdf", "Document Reader"),
         ("text", "Text Editor"),
         ("media", "VLC"),
-        ("archive", "Archive Manager"),
         ("office", "LibreOffice"),
     ]
     .into_iter()
@@ -70,13 +59,6 @@ fn app_host() -> Result<PathBuf, String> {
     } else {
         Err(format!("Native app host is missing: {}", host.display()))
     }
-}
-
-/// Whether both are the same program. All pages of GNOME Settings are.
-#[cfg(target_os = "linux")]
-fn same_app(one: &str, other: &str) -> bool {
-    let program = |kind| client_for_app(kind).map(|(_, _, program)| program);
-    one == other || program(one).is_some_and(|name| program(other) == Some(name))
 }
 
 /// GNOME Settings runs only once. This turns the one that runs, or is still starting, to the
@@ -273,12 +255,12 @@ impl NativeApps {
     /// other app, and the name by which this one is known there.
     #[cfg(target_os = "linux")]
     fn running(&self, kind: &str) -> Option<(&'static str, Option<String>)> {
-        if let Some(own) = self.sessions.keys().find(|running| same_app(running, kind)) {
+        if let Some(own) = self.sessions.keys().find(|running| **running == kind) {
             return Some((*own, None));
         }
         self.sessions.iter().find_map(|(running, session)| {
             let holds = std::fs::read_to_string(session.geometry.as_ref()?.with_extension("holds"));
-            let held = holds.ok()?.lines().find(|held| same_app(held, kind))?.to_string();
+            let held = holds.ok()?.lines().find(|held| *held == kind)?.to_string();
             Some((*running, Some(held)))
         })
     }
@@ -522,24 +504,10 @@ mod tests {
     }
 
     #[test]
-    fn home_apps_map_to_open_source_clients() {
-        assert_eq!(
-            client_for_app("remus"),
-            Some(("remus", "Remus", "tabula-remus"))
-        );
-        assert_eq!(
-            client_for_app("notes"),
-            Some(("notes", "Gnote", "gnote"))
-        );
-        for app in [
-            "files",
-            "notes",
-            "weather",
-            "settings",
-        ] {
-            assert!(client_for_app(app).is_some(), "{app} needs a client");
-        }
-        for native in ["phone", "connectivity", "music", "courier", "photos", "camera", "almanac", "browser", "maps", "chronos", "calculator"] {
+    fn only_the_page_for_online_accounts_is_still_a_client() {
+        let accounts = Some(("online-accounts", "Online accounts", "gnome-control-center"));
+        assert_eq!(client_for_app("online-accounts"), accounts);
+        for native in ["files", "weather", "settings", "remus", "notes", "courier", "browser", "maps"] {
             assert_eq!(client_for_app(native), None);
         }
     }
@@ -547,23 +515,13 @@ mod tests {
     #[test]
     fn readers_match_the_app_host() {
         let host = include_str!("../scripts/native-app-host.py");
-        for kind in ["pdf", "text", "media", "archive", "office"] {
+        for kind in ["pdf", "text", "media", "office"] {
             let (kind, name) = reader_for(kind).unwrap();
             assert!(host.contains(&format!("\"{kind}\": \"{name}\",")), "{kind}");
         }
         assert!(host.contains("mobile-os-app-open-{args.geometry.stem}.sock"));
         assert!(host.contains("\\nBack to {previous}") && host.contains("else \"Home\""));
-        assert_eq!(reader_for("files"), None);
-    }
-
-    #[test]
-    fn replacement_apps_map_to_their_gnome_clients() {
-        for (id, name, executable) in [
-            ("weather", "GNOME Weather", "gnome-weather"),
-            ("settings", "GNOME Settings", "gnome-control-center"),
-        ] {
-            assert_eq!(client_for_app(id), Some((id, name, executable)));
-        }
+        assert!(reader_for("files").is_none() && reader_for("archive").is_none());
     }
 }
 
@@ -688,35 +646,19 @@ mod surface_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn all_pages_of_gnome_settings_are_one_app() {
-        let directory = folder("settings");
-        let (apps, _ends) = running(&directory, &["online-accounts", "notes"]);
-        for page in ["settings", "online-accounts"] {
-            assert_eq!(apps.running(page), Some(("online-accounts", None)));
-        }
-        for other in ["bluetooth-settings", "pdf"] {
-            assert_eq!(apps.running(other), None);
-        }
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
     fn an_app_that_a_link_has_started_is_found_inside_the_other_one() {
         let directory = folder("inside");
-        let (apps, _ends) = running(&directory, &["remus", "notes"]);
-        std::fs::write(directory.join("remus.holds"), "online-accounts").unwrap();
-        std::fs::write(directory.join("notes.holds"), "media
-files").unwrap();
+        let (apps, _ends) = running(&directory, &["office", "text"]);
+        std::fs::write(directory.join("office.holds"), "online-accounts").unwrap();
+        std::fs::write(directory.join("text.holds"), "media\npdf").unwrap();
         let held = |host, name: &str| Some((host, Some(name.to_string())));
-        assert_eq!(apps.running("files"), held("notes", "files"));
-        assert_eq!(apps.running("media"), held("notes", "media"));
-        assert_eq!(apps.running("settings"), held("remus", "online-accounts"));
-        assert_eq!(apps.running("notes"), Some(("notes", None)));
-        assert_eq!(apps.running("weather"), None);
+        assert_eq!(apps.running("pdf"), held("text", "pdf"));
+        assert_eq!(apps.running("media"), held("text", "media"));
+        assert_eq!(apps.running("online-accounts"), held("office", "online-accounts"));
+        assert_eq!(apps.running("text"), Some(("text", None)));
         // It has been closed there.
-        std::fs::write(directory.join("notes.holds"), "").unwrap();
-        assert_eq!(apps.running("files"), None);
+        std::fs::write(directory.join("text.holds"), "").unwrap();
+        assert_eq!(apps.running("pdf"), None);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

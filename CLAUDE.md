@@ -3,18 +3,18 @@
 TabulaOS is a native Linux phone OS. Its first device is the OnePlus 12. It has a
 Rust/Makepad home shell (`mobile-os-shell`) on X11 with Openbox, with its own apps for
 calls, texts, email and contacts (Courier), music (Zephyr), and photos, videos and the
-camera (Vision), offline knowledge (Almanac), the web (Beacon), maps (Compass), and the calendar, clocks,
-alarms and timers (Chronos), and the calculator (Abacus). It also has a keyboard of its own, GTK/GNOME apps embedded by a Python app
-host, and the Remus messenger (GTK/Python client with a Rust transport). The plan is to
-replace the GTK apps with native ones, one at a time.
+camera (Vision), offline knowledge (Almanac), notes (Folio), the web (Beacon), maps (Compass), and the calendar, clocks,
+alarms and timers (Chronos), the calculator (Abacus), the weather (Cumulo), files (Citadel), private messages (Remus, with a Rust
+transport) and settings. It also has a keyboard of its own. A Python app host embeds the few GTK and other Linux apps that are
+left (PDF, CSV, sound files, office documents). The plan is to replace these with native ones too.
 
 ## Layout
 
-- `src/`: shell. `main.rs` contains the UI and navigation, `native_apps.rs` handles app surfaces and Home hiding, and `settings.rs` the Settings slate.
-- `src/courier/`, `src/zephyr/`, `src/vision/`, `src/almanac/`, `src/beacon/`, `src/compass/`, `src/chronos/`, `src/abacus/`: the shell's own apps. `src/service.rs` runs their Python helpers; Zephyr has none.
+- `src/`: shell. `main.rs` contains the UI and navigation, `native_apps.rs` handles app surfaces and Home hiding, and `trash.rs` the trash that Vision, Folio and Citadel share.
+- `src/courier/`, `src/zephyr/`, `src/vision/`, `src/almanac/`, `src/folio/`, `src/beacon/`, `src/compass/`, `src/chronos/`, `src/abacus/`, `src/cumulo/`, `src/citadel/`, `src/remus/`, `src/settings/`: the shell's own apps. `src/service.rs` runs their Python helpers; Zephyr and Folio have none.
 - `src/keyboard/`: the on-screen keyboard. The shell starts itself a second time with `--keyboard FOLDER`; `mod.rs` holds both sides. `words.rs` corrects, `glide.rs` reads drawn words, `typist.rs` decides what is typed, `board.rs` follows the fingers, `paint.rs` and `window.rs` draw and type under X11. `english.zst` is made by `os/keyboard/make-words.py`.
-- `scripts/`: those helpers (`courier-service.py`, `vision-service.py`, `almanac-service.py`, `beacon-service.py`, `compass-service.py`, `chronos-service.py`, `abacus-service.py`), `hardware-settings.py`, `clock-service.py`, which rings Chronos's alarms, and `native-app-host.py`, which embeds GTK apps under the shell. Tests are `scripts/test-*.py`.
-- `apps/remus-native/`: native Remus client. `crates/remus-*`: Remus Rust code.
+- `scripts/`: those helpers (`courier-service.py`, `vision-service.py`, `almanac-service.py`, `beacon-service.py`, `compass-service.py`, `chronos-service.py`, `abacus-service.py`, `cumulo-service.py`, `citadel-service.py`, `remus-service.py` with `remus_call.py`, `settings-service.py`), `hardware-settings.py`, `clock-service.py`, which rings Chronos's alarms, and `native-app-host.py`, which embeds GTK apps under the shell. Tests are `scripts/test-*.py`.
+- `crates/remus-*`: Remus Rust code. `apps/remus-android/`, `apps/remus-relay/`: Remus for Android and its relay.
 - `os/oneplus12/`: phone boot, init, display, installers, keyring prompt, and schemas. `audio/`: the speaker and the sound of calls. `modem/`: calls, texts and mobile data over LTE. `camera/`: the cameras, through Android's driver and camera service in a sealed corner.
 - `os/virtual-phone/`: session, Openbox, and build scripts.
 - `os/keyboard/make-words.py`: makes the keyboard's word data from public sources.
@@ -29,7 +29,6 @@ bash os/virtual-phone/build-shell-arm64.sh --release --offline       # phone (AR
 cargo test --offline
 /usr/bin/python3 scripts/test-native-app-host.py                     # run each scripts/test-*.py directly
 gcc -Wall -Wextra -o /tmp/test scripts/test-native-init-screen.c && /tmp/test
-(cd apps/remus-native && /usr/bin/python3 -m unittest test_client)
 git -c core.whitespace=cr-at-eol diff --check
 ```
 
