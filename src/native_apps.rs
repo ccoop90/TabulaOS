@@ -14,7 +14,6 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 pub fn client_for_app(app_id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match app_id {
         "files" => Some(("files", "Thunar", "thunar")),
-        "maps" => Some(("maps", "GNOME Maps", "gnome-maps")),
         "notes" => Some(("notes", "Gnote", "gnote")),
         "calculator" => Some(("calculator", "GNOME Calculator", "gnome-calculator")),
         "remus" => Some(("remus", "Remus", "tabula-remus")),
@@ -590,7 +589,6 @@ mod tests {
         );
         for app in [
             "files",
-            "maps",
             "notes",
             "calculator",
             "calendar",
@@ -600,7 +598,7 @@ mod tests {
         ] {
             assert!(client_for_app(app).is_some(), "{app} needs a client");
         }
-        for native in ["phone", "connectivity", "music", "courier", "photos", "camera", "almanac", "browser"] {
+        for native in ["phone", "connectivity", "music", "courier", "photos", "camera", "almanac", "browser", "maps"] {
             assert_eq!(client_for_app(native), None);
         }
     }
@@ -683,7 +681,7 @@ mod surface_tests {
         let (mut apps, _ends) = running(&directory, &["notes"]);
         apps.show("notes").unwrap();
         apps.request_close().unwrap();
-        std::fs::write(directory.join("notes.show"), "maps").unwrap();
+        std::fs::write(directory.join("notes.show"), "files").unwrap();
         apps.hide().unwrap();
         assert!(directory.join("notes.hidden").exists());
         apps.show("notes").unwrap();
@@ -733,11 +731,11 @@ mod surface_tests {
     #[cfg(target_os = "linux")]
     fn a_link_brings_the_app_that_opens_it_forward() {
         let directory = folder("link");
-        let (mut apps, _ends) = running(&directory, &["maps", "notes"]);
+        let (mut apps, _ends) = running(&directory, &["files", "notes"]);
         apps.show("notes").unwrap();
         assert_eq!(apps.take_wanted(), None);
         let note = directory.join("notes.show");
-        for (kind, wanted) in [("maps", Some("maps")), ("files", None), ("notes", None)] {
+        for (kind, wanted) in [("files", Some("files")), ("calculator", None), ("notes", None)] {
             std::fs::write(&note, kind).unwrap();
             assert_eq!(apps.take_wanted(), wanted, "{kind}");
             assert!(!note.exists());
@@ -769,14 +767,14 @@ mod surface_tests {
         let directory = folder("inside");
         let (apps, _ends) = running(&directory, &["calendar", "notes"]);
         std::fs::write(directory.join("calendar.holds"), "online-accounts").unwrap();
-        std::fs::write(directory.join("notes.holds"), "files
-maps").unwrap();
+        std::fs::write(directory.join("notes.holds"), "calculator
+files").unwrap();
         let held = |host, name: &str| Some((host, Some(name.to_string())));
         assert_eq!(apps.running("files"), held("notes", "files"));
-        assert_eq!(apps.running("maps"), held("notes", "maps"));
+        assert_eq!(apps.running("calculator"), held("notes", "calculator"));
         assert_eq!(apps.running("settings"), held("calendar", "online-accounts"));
         assert_eq!(apps.running("notes"), Some(("notes", None)));
-        assert_eq!(apps.running("calculator"), None);
+        assert_eq!(apps.running("weather"), None);
         // It has been closed there.
         std::fs::write(directory.join("notes.holds"), "").unwrap();
         assert_eq!(apps.running("files"), None);

@@ -27,11 +27,11 @@ class SelfTestTests(unittest.TestCase):
 
     def test_an_app_is_open_when_the_shell_has_a_note_about_it(self):
         def tap(*place):
-            (self.notes / "surface-7-maps.activity").write_text("GNOME Maps\nBack to Home")
+            (self.notes / "surface-7-files.activity").write_text("Thunar\nBack to Home")
 
-        self_test.open_app(Mock(tap=tap), "maps", (0, 0))
+        self_test.open_app(Mock(tap=tap), "files", (0, 0))
         self_test.open_app(Mock(), "clock", (0, 0))
-        self.assertRegex(self.reports[0], "^maps: window after")
+        self.assertRegex(self.reports[0], "^files: window after")
         self.assertRegex(self.reports[1], "^clock: DID NOT OPEN")
 
     def test_the_notes_are_where_the_session_has_them(self):

@@ -22,12 +22,12 @@ spec.loader.exec_module(host)
 
 class AppHandoffTests(unittest.TestCase):
     def test_windowless_handoff_reports_at_the_exact_deadline_once(self):
-        pending = {20: (float(host.APP_WINDOW_TIMEOUT), "GNOME Maps", frozenset())}
+        pending = {20: (float(host.APP_WINDOW_TIMEOUT), "GNOME Weather", frozenset())}
         notify = Mock()
         host.expire_handoffs(pending, host.APP_WINDOW_TIMEOUT - 0.001, notify)
         notify.assert_not_called()
         host.expire_handoffs(pending, host.APP_WINDOW_TIMEOUT, notify)
-        notify.assert_called_once_with("GNOME Maps did not create a window within 180 seconds.")
+        notify.assert_called_once_with("GNOME Weather did not create a window within 180 seconds.")
         self.assertFalse(pending)
         host.expire_handoffs(pending, host.APP_WINDOW_TIMEOUT + 1, notify)
         self.assertEqual(notify.call_count, 1)
@@ -39,10 +39,10 @@ class AppHandoffTests(unittest.TestCase):
         notify = Mock()
         with tempfile.TemporaryFile("w+b", buffering=0) as output:
             output.write(b"WebKit helper is missing")
-            host.report_handoff_exit(process, "GNOME Maps", output, checked, notify)
+            host.report_handoff_exit(process, "GNOME Weather", output, checked, notify)
             notify.assert_called_once_with(
-                "GNOME Maps handoff failed (-5): WebKit helper is missing")
-            host.report_handoff_exit(process, "GNOME Maps", output, checked, notify)
+                "GNOME Weather handoff failed (-5): WebKit helper is missing")
+            host.report_handoff_exit(process, "GNOME Weather", output, checked, notify)
         self.assertEqual(notify.call_count, 1)
 
     def test_running_and_successful_handoffs_do_not_report_errors(self):
@@ -50,34 +50,34 @@ class AppHandoffTests(unittest.TestCase):
             process = Mock(pid=20)
             process.poll.return_value = status
             notify = Mock()
-            host.report_handoff_exit(process, "GNOME Maps", None, set(), notify)
+            host.report_handoff_exit(process, "GNOME Weather", None, set(), notify)
             notify.assert_not_called()
 
     def test_reused_single_window_client_is_brought_to_the_front(self):
-        navigation = ["map", "files"]
-        owners = {"map": 10, "files": 20}
-        names = {10: "GNOME Maps", 20: "Thunar"}
-        self.assertTrue(host.resume_client(navigation, owners, names, "GNOME Maps"))
-        self.assertEqual(navigation, ["files", "map"])
+        navigation = ["weather", "files"]
+        owners = {"weather": 10, "files": 20}
+        names = {10: "GNOME Weather", 20: "Thunar"}
+        self.assertTrue(host.resume_client(navigation, owners, names, "GNOME Weather"))
+        self.assertEqual(navigation, ["files", "weather"])
         self.assertFalse(host.resume_client(navigation, owners, names, "Gnote"))
-        self.assertEqual(navigation, ["files", "map"])
+        self.assertEqual(navigation, ["files", "weather"])
 
-    def test_a_link_is_an_argument_of_its_app(self):
-        uri = "geo:51.5,-0.12?q=a%2Bb"
+    def test_a_folder_is_an_argument_of_its_app(self):
+        folder = "/tmp/a folder; $(touch bad)"
         self.assertEqual(
-            host.handoff_command_for({"kind": "maps", "uri": uri}, Path("/tmp/profile")),
-            ["gnome-maps", uri],
+            host.handoff_command_for({"kind": "files", "file": folder}, Path("/tmp/profile")),
+            ["thunar", folder],
         )
 
     def test_nested_handoffs_keep_the_callers_window_in_the_stack(self):
-        names = {10: "GNOME Calendar", 20: "GNOME Maps"}
-        owners = {"calendar": 10, "map": 20, "event": 10}
+        names = {10: "GNOME Calendar", 20: "Thunar"}
+        owners = {"calendar": 10, "files": 20, "event": 10}
         self.assertEqual(host.navigation_activity(["calendar"], owners, names),
                          "GNOME Calendar\nBack to Home")
-        self.assertEqual(host.navigation_activity(["calendar", "map"], owners, names),
-                         "GNOME Maps\nBack to GNOME Calendar")
-        self.assertEqual(host.navigation_activity(["calendar", "map", "event"], owners, names),
-                         "GNOME Calendar\nBack to GNOME Maps")
+        self.assertEqual(host.navigation_activity(["calendar", "files"], owners, names),
+                         "Thunar\nBack to GNOME Calendar")
+        self.assertEqual(host.navigation_activity(["calendar", "files", "event"], owners, names),
+                         "GNOME Calendar\nBack to Thunar")
 
     def test_web_and_mail_uris_keep_query_and_callback_bytes(self):
         for uri, kind in (
@@ -85,12 +85,13 @@ class AppHandoffTests(unittest.TestCase):
             ("mailto:test@example.com?subject=Hello%20there", "email"),
             ("tel:+15550100", "calls"),
             ("sms:+15550100?body=Hello", "messages"),
+            ("sms:?body=Meet%20me", "messages"),
             ("geo:51.5,-0.12", "maps"),
         ):
             self.assertEqual(host.app_open.request_for(uri), {"kind": kind, "uri": uri})
 
     def test_rejects_unknown_schemes_and_malformed_links(self):
-        for uri in ("javascript:alert(1)", "https:", "file://remote/etc/passwd",
+        for uri in ("javascript:alert(1)", "https:", "sms:", "sms:?subject=x", "file://remote/etc/passwd",
                     "https://example.com\nx", ""):
             with self.subTest(uri=uri):
                 self.assertRaises(ValueError, host.app_open.request_for, uri)
@@ -115,8 +116,9 @@ class AppHandoffTests(unittest.TestCase):
             try:
                 self.assertEqual(server.path.stat().st_mode & 0o777, 0o600)
                 for request, failure in (
-                    ({"kind": "maps", "uri": "geo:51.5,-0.12"}, False),
-                    # Beacon opens this itself.
+                    ({"kind": "files", "file": directory}, False),
+                    # Compass and Beacon open these themselves.
+                    ({"kind": "maps", "uri": "geo:51.5,-0.12"}, True),
                     ({"kind": "browser", "uri": "https://example.com"}, True),
                     ({"kind": "email", "uri": "https://example.com"}, True),
                     ([], True),
@@ -131,9 +133,9 @@ class AppHandoffTests(unittest.TestCase):
                         self.assertEqual(bool(accepted), not failure)
                 with socket.socket(socket.AF_UNIX) as client:
                     client.connect(str(server.path))
-                    client.sendall(b'{"kind":"maps","uri":"geo:51.5,-0.12"}\n')
+                    client.sendall(json.dumps({"kind": "files", "file": directory}).encode() + b"\n")
                     def fail(request):
-                        raise RuntimeError("Maps is not installed.")
+                        raise RuntimeError("Files is not installed.")
                     server.poll(fail)
                     self.assertIn("not installed", json.loads(client.recv(4096))["error"])
             finally:
@@ -262,15 +264,15 @@ class AppHandoffTests(unittest.TestCase):
                               lambda _: False, lambda: next(times), lambda _: None)
 
     def test_the_shell_can_ask_for_an_app_without_anything_to_open(self):
-        self.assertEqual(host.handoff_command_for({"kind": "maps"}, Path("/tmp/profile")),
-                         ["gnome-maps"])
+        self.assertEqual(host.handoff_command_for({"kind": "notes"}, Path("/tmp/profile")),
+                         ["gnote"])
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory}):
             server = host.AppHandoff()
             try:
-                for request, accepted in (({"kind": "maps"}, True), ({"kind": "pdf"}, False),
-                                          ({"kind": "email"}, False), ({"kind": []}, False),
-                                          ({"kind": "maps", "also": 1}, False), ({}, False)):
+                for request, accepted in (({"kind": "notes"}, True), ({"kind": "pdf"}, False),
+                                          ({"kind": "email"}, False), ({"kind": "maps"}, False), ({"kind": []}, False),
+                                          ({"kind": "notes", "also": 1}, False), ({}, False)):
                     with socket.socket(socket.AF_UNIX) as client:
                         client.connect(str(server.path))
                         client.sendall(json.dumps(request).encode() + b"\n")
@@ -280,10 +282,10 @@ class AppHandoffTests(unittest.TestCase):
                         self.assertEqual(launched, [request] if accepted else [])
             finally:
                 server.close()
-        with patch.object(host.app_open.sys, "argv", ["open", "--client", "maps"]), \
+        with patch.object(host.app_open.sys, "argv", ["open", "--client", "notes"]), \
                 patch.object(host.app_open, "send_request") as send:
             self.assertEqual(host.app_open.main(), 0)
-        send.assert_called_once_with({"kind": "maps"})
+        send.assert_called_once_with({"kind": "notes"})
 
     def test_existing_host_socket_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -342,7 +344,7 @@ class AppHandoffTests(unittest.TestCase):
             try:
                 with socket.socket(socket.AF_UNIX) as client:
                     client.connect(str(server.path))
-                    client.sendall(b'{"kind":"maps","uri":"geo:51.5,-0.12"}\n')
+                    client.sendall(json.dumps({"kind": "files", "file": directory}).encode() + b"\n")
                 launched = []
                 server.poll(launched.append)
                 self.assertEqual(len(launched), 1)
@@ -428,7 +430,9 @@ class RunningHostTests(unittest.TestCase):
         self.pipe = os.open(pipe, os.O_RDWR | os.O_CLOEXEC)
         self.app = ["cat", str(pipe)]
         self.screen = FakeScreen(pipe)
-        self.commands = {"notes": self.app, "maps": ["true"]}
+        self.text = self.folder / "list.txt"
+        self.text.touch()
+        self.commands = {"notes": self.app, "files": ["true"]}
 
         def contain(x, window, _container, _bounds):
             x.call("XMapWindow", int(window, 16))
@@ -487,8 +491,8 @@ class RunningHostTests(unittest.TestCase):
         self.until(lambda: self.screen.call.call_args_list.count(
             unittest.mock.call("XFlush")) >= before + count, "progress")
 
-    def link(self, uri="geo:51.5,-0.12"):
-        self.ask(host.app_open.request_for(uri))
+    def link(self, uri=None):
+        self.ask(host.app_open.request_for(uri or str(self.folder)))
 
     def ask(self, request):
         with socket.socket(socket.AF_UNIX) as client:
@@ -501,8 +505,8 @@ class RunningHostTests(unittest.TestCase):
         self.start()
         self.link()
         self.until(self.file(".show").exists, "request to the shell")
-        self.assertEqual(self.file(".show").read_text(), "maps")
-        # The shell takes it once, and shows the map instead of this app.
+        self.assertEqual(self.file(".show").read_text(), "files")
+        # The shell takes it once, and shows the folder instead of this app.
         self.file(".show").unlink()
         with patch.object(host, "expire_handoffs") as expire:
             self.file(".hidden").touch()
@@ -514,16 +518,16 @@ class RunningHostTests(unittest.TestCase):
 
     def test_a_link_that_opens_or_fails_here_is_not_for_the_shell(self):
         self.start()
-        self.commands["maps"] = self.app
+        self.commands["files"] = self.app
         self.link()
-        self.until(lambda: "GNOME Maps" in self.title(), "map")
-        # This map now passes the next link to itself.
-        self.commands["maps"] = ["true"]
+        self.until(lambda: "Thunar" in self.title(), "folder")
+        # This app now passes the next link to itself.
+        self.commands["files"] = ["true"]
         self.link()
         self.turns()
         self.assertFalse(self.file(".show").exists())
-        self.commands["files"] = ["false"]
-        self.link(str(self.folder))
+        self.commands["text"] = ["false"]
+        self.link(str(self.text))
         self.until(lambda: self.dialogs.MessageDialog.called, "error")
         self.assertFalse(self.file(".show").exists())
 
@@ -532,16 +536,16 @@ class RunningHostTests(unittest.TestCase):
         holds = self.file(".holds")
         self.until(holds.exists, "list of the apps")
         self.assertEqual(holds.read_text(), "")
-        for kind, uri, name in (("maps", "geo:51.5,-0.12", "GNOME Maps"),
-                                ("files", str(self.folder), "Thunar")):
+        for kind, uri, name in (("files", str(self.folder), "Thunar"),
+                                ("text", str(self.text), "Text Editor")):
             self.commands[kind] = self.app
             self.link(uri)
             self.until(lambda: name in self.title(), kind)
-        self.assertEqual(holds.read_text(), "files\nmaps")
-        # The shell asks for the map, which is behind the files now. It is not started again.
-        self.commands["maps"] = ["false"]
-        self.ask({"kind": "maps"})
-        self.until(lambda: self.title() == "GNOME Maps\nBack to Thunar", "map in front")
+        self.assertEqual(holds.read_text(), "files\ntext")
+        # The shell asks for the folder, which is behind the text now. It is not started again.
+        self.commands["files"] = ["false"]
+        self.ask({"kind": "files"})
+        self.until(lambda: self.title() == "Thunar\nBack to Text Editor", "folder in front")
         self.turns()
         self.dialogs.MessageDialog.assert_not_called()
 

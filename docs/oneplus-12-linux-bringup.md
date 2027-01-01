@@ -2358,7 +2358,7 @@ confirmed local launch counts; widget IDs identify grid slots, not fixed apps.
 | VISION, also a slate on Home | `photos` | Tabula Vision (built into the shell): photos and videos |
 | ZEPHYR | `music` | Tabula Zephyr (built into the shell) |
 | ALMANAC | `almanac` | Tabula Almanac (built into the shell) |
-| MAPS | `maps` | GNOME Maps (`gnome-maps`) |
+| COMPASS, also a slate on Home | `maps` | Tabula Compass (built into the shell); eSpeak NG (`espeak-ng`) speaks its directions |
 | FILES | `files` | Thunar (`thunar`) |
 | NOTES | `notes` | Gnote (`gnote`) |
 | CALCULATOR | `calculator` | GNOME Calculator (`gnome-calculator`) |
@@ -2380,6 +2380,19 @@ full even by the local book, which made every change take 10 seconds.
 
 Links are routed by `mobileos-mimeapps.list`. GNOME Web is no longer installed, and neither is
 `60_mobile-os-apps.gschema.override` with its settings; a phone that still has them can lose both.
+GNOME Maps is no longer installed either; Compass opens `geo:` links. It needs
+`org.freedesktop.ModemManager1.Location` in `mobile-os-hardware.rules` where ModemManager has the receiver.
+
+On this phone ModemManager offers only cell ids (`3gpp-lac-ci`): it looks for the modem's location
+service (QMI service 16) when it starts, and the modem offers that later. So `compass-service.py`
+talks to the service itself over QRTR, with `qmi.py` of the modem's helpers. What it took, on 2026-12-31:
+
+- Registering for positions (0x21) is refused with error 48 unless the client type (field 0x11) is 1.
+- Starting (0x22) was refused with error 46, because the receiver was locked for everybody (0x3B says 4).
+  Lock type 3 (0x3A) opens it for the phone and keeps the network out, as ModemManager does elsewhere.
+  Compass sets 4 again when it stops.
+- After that the engine came on and reported every second. Indoors it listed 38 satellites and heard three
+  of them at 22 to 30 dB-Hz. A position needs four.
 GNOME Contacts is no longer installed. A phone that still has it also keeps
 `/usr/local/share/dbus-1/services/org.gnome.Contacts.service`, whose request is
 now refused, so nothing can open it outside the shell.

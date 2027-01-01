@@ -11,6 +11,8 @@ mod almanac;
 use almanac::Almanac;
 mod beacon;
 use beacon::Beacon;
+mod compass;
+use compass::Compass;
 mod courier;
 use courier::{Courier, Tab, Wish};
 mod door;
@@ -57,6 +59,9 @@ fn main() {
         let _ = vision::decoder::answer(arguments);
         return;
     }
+    if option.as_ref().is_some_and(|argument| argument == compass::build::OPTION) {
+        std::process::exit(compass::build::answer(arguments));
+    }
     if option.is_some_and(|argument| argument == keyboard::OPTION) {
         if let Err(error) = keyboard::run(arguments) {
             eprintln!("Tabula Keyboard: {error}");
@@ -72,7 +77,7 @@ const HOME_APPS: [(&str, &str, &str); 14] = [
     ("browser", "Beacon", "BEACON"),
     ("camera", "Camera", "CAMERA"),
     ("photos", "Vision", "VISION"),
-    ("maps", "Maps", "MAPS"),
+    ("maps", "Compass", "COMPASS"),
     ("music", "Zephyr", "ZEPHYR"),
     ("calendar", "Calendar", "CALENDAR"),
     ("clock", "Clock", "CLOCK"),
@@ -104,10 +109,11 @@ fn home_app_slots() -> [&'static [LiveId]; 14] {
 }
 
 /// The pictures on the slates: how much of the line's colour each point has.
-fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 6] {
+fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 7] {
     [
         (ids!(almanac_icon), include_bytes!("icons/almanac.png")),
         (ids!(beacon_icon), include_bytes!("icons/beacon.png")),
+        (ids!(compass_icon), include_bytes!("icons/compass.png")),
         (ids!(courier_icon), include_bytes!("icons/courier.png")),
         (ids!(remus_icon), include_bytes!("icons/remus.png")),
         (ids!(vision_icon), include_bytes!("icons/vision.png")),
@@ -665,6 +671,145 @@ script_mod! {
             }
             return Pal.premul(color)
         }
+    }
+
+    set_type_default() do #(compass::view::DrawMarker::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        turn: 0.0
+        arrow: 0.0
+        stale: 0.0
+        ink: uniform(SlateAmber)
+        old: uniform(RemusSecondary)
+        rim: uniform(ShellText)
+        pixel: fn() {
+            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+            let c = self.rect_size.x * 0.5
+            let fill = mix(self.ink, self.old, self.stale)
+            if self.arrow > 0.5 {
+                // The ends of the arrow, turned around the middle.
+                let s = sin(self.turn)
+                let k = cos(self.turn)
+                // In two halves: only a shape without a notch is filled.
+                sdf.move_to(c + 17.0 * s, c - 17.0 * k)
+                sdf.line_to(c + 12.0 * k - 13.0 * s, c + 12.0 * s + 13.0 * k)
+                sdf.line_to(c - 7.0 * s, c + 7.0 * k)
+                sdf.close_path()
+                sdf.fill(fill)
+                sdf.move_to(c + 17.0 * s, c - 17.0 * k)
+                sdf.line_to(c - 7.0 * s, c + 7.0 * k)
+                sdf.line_to(c - 12.0 * k - 13.0 * s, c - 12.0 * s + 13.0 * k)
+                sdf.close_path()
+                sdf.fill(fill)
+                sdf.move_to(c + 17.0 * s, c - 17.0 * k)
+                sdf.line_to(c + 12.0 * k - 13.0 * s, c + 12.0 * s + 13.0 * k)
+                sdf.line_to(c - 7.0 * s, c + 7.0 * k)
+                sdf.line_to(c - 12.0 * k - 13.0 * s, c - 12.0 * s + 13.0 * k)
+                sdf.close_path()
+                sdf.stroke(self.rim, 2.5)
+            } else {
+                sdf.circle(c, c, 9.0)
+                sdf.fill_keep(fill)
+                sdf.stroke(self.rim, 2.5)
+            }
+            return sdf.result
+        }
+    }
+
+    mod.widgets.CompassMapBase = #(compass::view::CompassMap::register_widget(vm))
+    mod.widgets.CompassMap = set_type_default() do mod.widgets.CompassMapBase{
+        width: Fill
+        height: Fill
+        draw_reach +: {
+            ink: uniform(SlateAmber)
+            pixel: fn() {
+                let at = (self.pos - vec2(0.5, 0.5)) * self.rect_size
+                let far = self.rect_size.x * 0.5 - length(at)
+                let line = clamp(far, 0.0, 1.0) * clamp(2.5 - far, 0.0, 1.0)
+                return Pal.premul(vec4(self.ink.xyz, max(line * 0.7, clamp(far, 0.0, 1.0) * 0.1)))
+            }
+        }
+        draw_pin +: {
+            ink: uniform(SlateAmber)
+            rim: uniform(ShellBg)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let w = self.rect_size.x
+                sdf.move_to(4.0, 2.0)
+                sdf.line_to(w - 4.0, 2.0)
+                sdf.line_to(w - 4.0, 18.0)
+                sdf.line_to(w * 0.5, w - 1.0)
+                sdf.line_to(4.0, 18.0)
+                sdf.close_path()
+                sdf.fill_keep(self.ink)
+                sdf.stroke(self.rim, 2.0)
+                sdf.rect(w * 0.5 - 3.0, 7.0, 6.0, 6.0)
+                sdf.fill(self.rim)
+                return sdf.result
+            }
+        }
+    }
+
+    // What to do next on the way: an arrow that bends by eighths of a turn.
+    let CompassArrow = View{
+        width: 52 height: 52
+        show_bg: true
+        draw_bg +: {
+            bend: uniform(0.0)
+            ink: uniform(SlateAmber)
+            quiet: uniform(ShellLine)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                if self.bend > 8.5 {
+                    sdf.rect(16.0, 16.0, 20.0, 20.0)
+                    sdf.fill(self.ink)
+                    return sdf.result
+                }
+                let mut angle = self.bend * 0.7854
+                let mut y = 27.0
+                let mut far = 17.0
+                let mut x = 26.0
+                if self.bend > 7.5 {
+                    sdf.circle(26.0, 22.0, 11.0)
+                    sdf.stroke(self.ink, 5.0)
+                    sdf.move_to(26.0, 50.0)
+                    sdf.line_to(26.0, 34.0)
+                    sdf.stroke(self.ink, 5.0)
+                    return sdf.result
+                }
+                if self.bend < -3.5 {
+                    // Back where it came from.
+                    sdf.move_to(36.0, 48.0)
+                    sdf.line_to(36.0, 10.0)
+                    sdf.line_to(17.0, 10.0)
+                    sdf.line_to(17.0, 32.0)
+                    sdf.stroke(self.ink, 5.0)
+                    sdf.move_to(7.0, 30.0)
+                    sdf.line_to(27.0, 30.0)
+                    sdf.line_to(17.0, 44.0)
+                    sdf.close_path()
+                    sdf.fill(self.ink)
+                    return sdf.result
+                }
+                let s = sin(angle)
+                let k = cos(angle)
+                sdf.move_to(x, 50.0)
+                sdf.line_to(x, y)
+                sdf.line_to(x + s * (far - 6.0), y - k * (far - 6.0))
+                sdf.stroke(self.ink, 5.0)
+                sdf.move_to(x + s * (far + 6.0), y - k * (far + 6.0))
+                sdf.line_to(x + s * (far - 8.0) + k * 10.0, y - k * (far - 8.0) + s * 10.0)
+                sdf.line_to(x + s * (far - 8.0) - k * 10.0, y - k * (far - 8.0) - s * 10.0)
+                sdf.close_path()
+                sdf.fill(self.ink)
+                return sdf.result
+            }
+        }
+    }
+
+    let CompassLane = Label{
+        visible: false
+        width: Fit height: Fit max_lines: 1
+        draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 17}}
     }
 
     mod.widgets.VisionTilesBase = #(vision::grid::VisionTiles::register_widget(vm))
@@ -1540,6 +1685,261 @@ script_mod! {
                             }
                         }
 
+                        compass_panel := View{
+                            visible: false
+                            width: Fill
+                            height: Fill
+                            flow: Down
+                            compass_back := SlateBack{visible: false}
+                            compass_field := View{
+                                width: Fill height: 48 flow: Right align: Align{y: 0.5} spacing: 8
+                                compass_words := CourierInput{
+                                    width: Fill empty_text: "Where to?"
+                                    autocorrect: Disabled
+                                    return_key_type: Search
+                                }
+                                compass_more := SlateTab{width: 64 text: "MORE"}
+                            }
+                            compass_kinds := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right
+                                compass_kind_fuel := SlateTab{text: "FUEL"}
+                                compass_kind_charge := SlateTab{text: "CHARGE"}
+                                compass_kind_food := SlateTab{text: "FOOD"}
+                                compass_kind_parking := SlateTab{text: "PARKING"}
+                            }
+                            compass_kinds_more := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right
+                                compass_kind_shop := SlateTab{text: "SHOPS"}
+                                compass_kind_cash := SlateTab{text: "CASH"}
+                                compass_kind_pharmacy := SlateTab{text: "PHARMACY"}
+                                compass_kind_toilet := SlateTab{text: "TOILETS"}
+                            }
+                            compass_time := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                margin: Inset{top: 8}
+                                compass_earlier := SlateControl{width: 64 height: Fill text: "−" draw_text +: {text_style: theme.font_regular{font_size: 18}}}
+                                compass_when := SlateControl{height: Fill text: "LEAVE NOW"}
+                                compass_later := SlateControl{width: 64 height: Fill text: "+" draw_text +: {text_style: theme.font_regular{font_size: 18}}}
+                            }
+                            compass_note := SlateNote{margin: Inset{top: 6 bottom: 6} max_lines: 5 text_overflow: Ellipsis}
+                            compass_banner := View{
+                                visible: false
+                                width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 12
+                                padding: Inset{top: 4 bottom: 8}
+                                compass_arrow := CompassArrow{}
+                                View{
+                                    width: Fill height: Fit flow: Down
+                                    compass_far := Label{
+                                        width: Fill height: Fit max_lines: 1
+                                        draw_text +: {color: SlateAmber text_style: theme.font_bold{font_size: 20}}
+                                    }
+                                    compass_what := Label{
+                                        width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
+                                        draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 14}}
+                                    }
+                                    compass_after := Label{
+                                        width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                                        draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                    }
+                                    compass_lanes := View{
+                                        visible: false
+                                        width: Fill height: Fit flow: Right spacing: 14
+                                        margin: Inset{top: 4}
+                                        compass_lane_0 := CompassLane{}
+                                        compass_lane_1 := CompassLane{}
+                                        compass_lane_2 := CompassLane{}
+                                        compass_lane_3 := CompassLane{}
+                                        compass_lane_4 := CompassLane{}
+                                        compass_lane_5 := CompassLane{}
+                                        compass_lane_6 := CompassLane{}
+                                        compass_lane_7 := CompassLane{}
+                                    }
+                                }
+                            }
+                            compass_stage := View{
+                                visible: false
+                                width: Fill height: Fill flow: Overlay
+                                compass_map := mod.widgets.CompassMap{}
+                                View{
+                                    width: Fill height: Fill align: Align{x: 1.0 y: 1.0}
+                                    padding: Inset{right: 12 bottom: 28}
+                                    View{
+                                        width: 52 height: Fit flow: Down spacing: 4
+                                        compass_closer := SlateControl{height: 52 text: "+" draw_text +: {text_style: theme.font_regular{font_size: 20}}}
+                                        compass_farther := SlateControl{height: 52 text: "−" draw_text +: {text_style: theme.font_regular{font_size: 20}}}
+                                        compass_locate := SlateControl{height: 52 text: "ME" draw_text +: {text_style: theme.font_bold{font_size: 11}}}
+                                    }
+                                }
+                                View{
+                                    width: Fill height: Fill align: Align{x: 0.0 y: 1.0}
+                                    padding: Inset{left: 12 bottom: 44}
+                                    compass_speed := View{
+                                        visible: false
+                                        width: 64 height: Fit flow: Down align: Align{x: 0.5} padding: Inset{top: 6 bottom: 6}
+                                        show_bg: true
+                                        draw_bg +: {surface: uniform(RemusPanel) pixel: fn() {return self.surface}}
+                                        compass_speed_now := Label{
+                                            width: Fit height: Fit text: "0"
+                                            draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 19}}
+                                        }
+                                        compass_speed_limit := Label{
+                                            width: Fit height: Fit text: ""
+                                            draw_text +: {color: RemusSecondary text_style: theme.font_bold{font_size: 9}}
+                                        }
+                                    }
+                                }
+                                View{
+                                    width: Fill height: Fill align: Align{x: 0.0 y: 1.0}
+                                    View{
+                                        width: Fit height: Fit padding: Inset{left: 8 right: 8 top: 4 bottom: 4}
+                                        show_bg: true
+                                        draw_bg +: {surface: uniform(ShellBg) pixel: fn() {return self.surface}}
+                                        Label{
+                                            width: Fit height: Fit text: "© OpenStreetMap contributors"
+                                            draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 8}}
+                                        }
+                                    }
+                                }
+                            }
+                            compass_card := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down spacing: 4
+                                padding: Inset{top: 10 bottom: 8}
+                                compass_title := Label{
+                                    width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
+                                    draw_text +: {color: ShellText text_style: theme.font_bold{font_size: 15}}
+                                }
+                                compass_detail := Label{
+                                    width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
+                                    margin: Inset{bottom: 4}
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                }
+                                compass_offer := View{
+                                    visible: false
+                                    width: Fill height: 48 flow: Right align: Align{y: 0.5} spacing: 4
+                                    compass_offer_text := Label{
+                                        width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
+                                        draw_text +: {color: SlateAmber text_style: theme.font_bold{font_size: 12}}
+                                    }
+                                    compass_take := SlatePrimary{width: 104 height: Fill text: "TAKE IT"}
+                                    compass_refuse := SlateControl{width: 64 height: Fill text: "NO"}
+                                }
+                                compass_ways := View{
+                                    visible: false
+                                    width: Fill height: 44 flow: Right
+                                    compass_way_0 := SlateTab{height: Fill}
+                                    compass_way_1 := SlateTab{height: Fill}
+                                    compass_way_2 := SlateTab{height: Fill}
+                                }
+                                compass_modes := View{
+                                    width: Fill height: 48 flow: Right
+                                    compass_car := SlateTab{text: "DRIVE"}
+                                    compass_bike := SlateTab{text: "CYCLE"}
+                                    compass_foot := SlateTab{text: "WALK"}
+                                    compass_ride := SlateTab{text: "TRANSIT"}
+                                }
+                                compass_add := SlatePrimary{visible: false text: "ADD AS A STOP"}
+                                compass_reach := View{
+                                    visible: false
+                                    width: Fill height: 48 flow: Right spacing: 4
+                                    compass_board := SlateControl{height: Fill text: "DEPARTURES"}
+                                    compass_call := SlateControl{height: Fill text: "CALL"}
+                                    compass_web := SlateControl{height: Fill text: "WEBSITE"}
+                                }
+                                compass_place_actions := View{
+                                    width: Fill height: 48 flow: Right spacing: 4
+                                    compass_save := SlateControl{height: Fill text: "SAVE"}
+                                    compass_share := SlateControl{height: Fill text: "SHARE"}
+                                    compass_from := SlateControl{height: Fill text: "START HERE"}
+                                }
+                                compass_journey_actions := View{
+                                    visible: false
+                                    width: Fill height: 48 flow: Right spacing: 4
+                                    compass_legs := SlatePrimary{height: Fill text: "DETAILS"}
+                                }
+                                compass_way_actions := View{
+                                    visible: false
+                                    width: Fill height: 48 flow: Right spacing: 4
+                                    compass_steps := SlateControl{height: Fill text: "STEPS"}
+                                    compass_stops := SlateControl{height: Fill text: "STOPS"}
+                                    compass_options_button := SlateControl{height: Fill text: "OPTIONS"}
+                                    compass_go := SlatePrimary{height: Fill text: "START"}
+                                }
+                                compass_drive_actions := View{
+                                    visible: false
+                                    width: Fill height: 48 flow: Right spacing: 4
+                                    compass_mute := SlateControl{height: Fill text: "MUTE"}
+                                    compass_overview := SlateControl{height: Fill text: "OVERVIEW"}
+                                    compass_stop_add := SlateControl{height: Fill text: "ADD STOP"}
+                                    compass_eta := SlateControl{height: Fill text: "SHARE"}
+                                    compass_end := SlateControl{height: Fill text: "END"}
+                                }
+                            }
+                            compass_list := mod.widgets.SlateList{visible: false}
+                            compass_empty := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill padding: 12
+                                compass_empty_text := Label{
+                                    width: Fill height: Fit max_lines: 60
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 13}}
+                                }
+                            }
+                            compass_key_box := View{
+                                visible: false
+                                width: Fill height: Fit
+                                margin: Inset{bottom: 8}
+                                compass_key := CourierInput{
+                                    width: Fill empty_text: "TomTom key"
+                                    autocapitalize: None
+                                    autocorrect: Disabled
+                                }
+                            }
+                            compass_options := View{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 4
+                                padding: Inset{top: 8 bottom: 8}
+                                compass_tolls := SlateControl{height: 48 text: "AVOID TOLLS: OFF"}
+                                compass_motorways := SlateControl{height: 48 text: "AVOID MOTORWAYS: OFF"}
+                                compass_ferries := SlateControl{height: 48 text: "AVOID FERRIES: OFF"}
+                            }
+                            compass_stop_actions := View{
+                                visible: false
+                                width: Fill height: 48 flow: Right spacing: 4
+                                margin: Inset{bottom: 4}
+                                compass_up := SlateControl{height: Fill text: "EARLIER"}
+                                compass_down := SlateControl{height: Fill text: "LATER"}
+                                compass_remove := SlateControl{height: Fill text: "REMOVE"}
+                                compass_order := SlateControl{height: Fill text: "BEST ORDER"}
+                            }
+                            compass_settings := ScrollYView{
+                                visible: false
+                                width: Fill height: Fill flow: Down spacing: 4
+                                padding: Inset{top: 8 bottom: 8}
+                                compass_maps := SlateControl{height: 48 text: "MAPS ON THIS PHONE"}
+                                compass_parked := SlateControl{height: 48 text: "I PARKED HERE"}
+                                compass_traffic := SlateControl{height: 48 text: "LIVE TRAFFIC: OFF"}
+                                compass_transit := SlateControl{height: 48 text: "PUBLIC TRANSPORT: OFF"}
+                                compass_units := SlateControl{height: 48 text: "DISTANCES: KILOMETRES"}
+                                compass_voice := SlateControl{height: 48 text: "SPOKEN DIRECTIONS: ON"}
+                                compass_light := SlateControl{height: 48 text: "MAP: DARK"}
+                                compass_north := SlateControl{height: 48 text: "ON THE WAY: AHEAD IS UP"}
+                                Label{
+                                    width: Fill height: Fit padding: Inset{top: 12} max_lines: 20
+                                    text: "Compass never writes down where you are, where you were or what you searched for. The satellites are asked only while the map is on screen or a way is being followed. Only the places that you save are kept, on this phone.
+
+Live traffic tells TomTom the way that you drive, and public transport tells Transitous where a journey begins and ends. Both are off until you turn them on.
+
+Map data © OpenStreetMap contributors, under the Open Database License. Timetables: transitous.org/sources. Traffic © TomTom."
+                                    draw_text +: {color: RemusSecondary text_style: theme.font_regular{font_size: 11}}
+                                }
+                            }
+                            compass_delete := SlateControl{visible: false height: 48 margin: Inset{bottom: 4} text: "DELETE"}
+                            compass_main := SlatePrimary{visible: false margin: Inset{bottom: 8}}
+                        }
+
                         beacon_panel := View{
                             visible: false
                             width: Fill
@@ -1923,6 +2323,10 @@ script_mod! {
                                             IconPlace{align: Align{x: 1.0 y: 1.0} padding: Inset{right: 10 bottom: 6} almanac_icon := SlateIcon{width: 96 height: 96}}
                                         }
                                     }
+                                    View{width: Fill height: 132 flow: Overlay
+                                        slate_compass := PassiveSlate{width: Fill height: Fill text: "COMPASS\nMaps offline"}
+                                        IconPlace{compass_icon := SlateIcon{width: 112 height: 112}}
+                                    }
                                     vision_slate := View{width: Fill height: 180 flow: Overlay
                                         slate_gallery := PassiveSlate{text: "VISION\nPhotos & videos"}
                                         IconPlace{vision_icon := SlateIcon{}}
@@ -2011,7 +2415,7 @@ script_mod! {
                                 }
                                 View{width: Fill height: 68 flow: Right spacing: 12
                                     photos_button := UtilityTile{text: "VISION"}
-                                    maps_button := UtilityTile{text: "MAPS"}
+                                    maps_button := UtilityTile{text: "COMPASS"}
                                     music_button := UtilityTile{text: "ZEPHYR"}
                                 }
                                 View{width: Fill height: 68 flow: Right spacing: 12
@@ -2142,6 +2546,8 @@ pub struct App {
     #[rust]
     almanac: Almanac,
     #[rust]
+    compass: Compass,
+    #[rust]
     beacon: Beacon,
     #[rust]
     courier: Courier,
@@ -2177,6 +2583,7 @@ enum AppScreen {
     Zephyr,
     Vision,
     Almanac,
+    Compass,
     Beacon,
     Courier,
     NativeReader,
@@ -2185,7 +2592,7 @@ enum AppScreen {
 impl AppScreen {
     /// These are part of the shell. They have lists that scroll by themselves.
     fn is_own_app(self) -> bool {
-        matches!(self, Self::Zephyr | Self::Vision | Self::Almanac | Self::Beacon | Self::Courier)
+        matches!(self, Self::Zephyr | Self::Vision | Self::Almanac | Self::Compass | Self::Beacon | Self::Courier)
     }
 }
 
@@ -2359,12 +2766,14 @@ impl App {
         self.ui.widget(cx, ids!(zephyr_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(vision_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(almanac_panel)).set_visible(cx, false);
+        self.ui.widget(cx, ids!(compass_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(beacon_panel)).set_visible(cx, false);
         self.ui.widget(cx, ids!(courier_panel)).set_visible(cx, false);
         self.refresh_zephyr_slate(cx);
         self.courier.leave();
         self.refresh_vision_slate(cx);
         self.refresh_almanac_slate(cx);
+        self.refresh_compass_slate(cx);
         self.refresh_beacon_slate(cx);
         self.refresh_courier_slate(cx);
         let mut scroll = self.ui.widget(cx, ids!(shell_content_scroll));
@@ -2439,6 +2848,9 @@ impl App {
         self.ui
             .widget(cx, ids!(almanac_panel))
             .set_visible(cx, screen == AppScreen::Almanac);
+        self.ui
+            .widget(cx, ids!(compass_panel))
+            .set_visible(cx, screen == AppScreen::Compass);
         self.ui
             .widget(cx, ids!(beacon_panel))
             .set_visible(cx, screen == AppScreen::Beacon);
@@ -2529,6 +2941,52 @@ impl App {
     fn poll_almanac(&mut self, cx: &mut Cx) {
         if self.almanac.poll(cx, &self.ui) {
             self.refresh_almanac_slate(cx);
+        }
+    }
+
+    fn open_compass(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let data = self.store()?.root().to_path_buf();
+        self.show_workspace(cx, AppScreen::Compass);
+        self.compass.open(cx, &self.ui, &data);
+        self.ui.redraw(cx);
+        Ok(())
+    }
+
+    fn refresh_compass_slate(&mut self, cx: &mut Cx) {
+        let text = self.compass.slate();
+        self.ui.button(cx, ids!(slate_compass)).set_text(cx, &text);
+    }
+
+    fn poll_compass(&mut self, cx: &mut Cx) {
+        if self.compass.poll(cx, &self.ui) {
+            self.refresh_compass_slate(cx);
+        }
+        self.run_compass_errands();
+        if self.compass.is_wanted() {
+            if self.current_screen != AppScreen::Compass {
+                let place = self.place(cx);
+                self.origins.opened_from(place);
+            }
+            if let Err(error) = self.open_compass(cx) {
+                log!("mobile-os-shell: Compass: {error}");
+            }
+        }
+    }
+
+    /// Hands links from Compass to the app that opens them, in the same way as any other app's.
+    fn run_compass_errands(&mut self) {
+        for link in self.compass.take_errands() {
+            let opener = std::process::Command::new("/usr/bin/python3")
+                .arg(service::helper("native-app-open.py"))
+                .arg(&link)
+                .spawn();
+            match opener {
+                Ok(mut opener) => {
+                    // Nobody waits for it, but it must not stay behind as a zombie.
+                    std::thread::spawn(move || opener.wait());
+                }
+                Err(error) => log!("mobile-os-shell: Compass: a link was not opened: {error}"),
+            }
         }
     }
 
@@ -2665,6 +3123,12 @@ impl App {
         if self.current_screen == AppScreen::Almanac && self.almanac.back(cx, &self.ui) {
             return;
         }
+        if self.current_screen == AppScreen::Compass {
+            if !self.compass.back(cx, &self.ui) {
+                self.go_back(cx);
+            }
+            return;
+        }
         if self.current_screen == AppScreen::Beacon {
             if !self.beacon.back(cx, &self.ui) {
                 self.go_back(cx);
@@ -2691,6 +3155,7 @@ impl App {
         match self.current_screen {
             AppScreen::Courier => Some(Origin::Courier),
             AppScreen::Beacon => Some(Origin::Beacon),
+            AppScreen::Compass => Some(Origin::Compass),
             AppScreen::NativeReader => self.native_apps.foreground().map(Origin::App),
             _ if self.ui.widget(cx, ids!(power_settings)).visible() => Some(Origin::Settings),
             _ => None,
@@ -2703,6 +3168,10 @@ impl App {
             match origin {
                 Origin::Courier => return self.open_courier(cx, None),
                 Origin::Beacon => return self.open_beacon(cx),
+                Origin::Compass => match self.open_compass(cx) {
+                    Ok(()) => return,
+                    Err(error) => log!("mobile-os-shell: {error}"),
+                },
                 Origin::Settings => return self.open_power_settings(cx),
                 Origin::App(kind) => match self.native_apps.show(kind) {
                     Ok(()) => return self.show_native_app(cx),
@@ -3308,6 +3777,16 @@ impl App {
             }
             return;
         }
+        if app_id == "maps" {
+            if let Err(error) = self.record_app_usage(app_id) {
+                log!("mobile-os-shell: {error}");
+            }
+            self.origins.clear();
+            if let Err(error) = self.open_compass(cx) {
+                self.ui.label(cx, ids!(utility_status)).set_text(cx, &format!("{name} unavailable: {error}"));
+            }
+            return;
+        }
         if app_id == "photos" || app_id == "camera" {
             if let Err(error) = self.record_app_usage(app_id) {
                 log!("mobile-os-shell: {error}");
@@ -3539,6 +4018,10 @@ impl MatchEvent for App {
                 }
                 self.zephyr.load_settings(&store);
                 self.almanac.load(store.root());
+                self.compass.load(store.root());
+                if let Err(error) = self.compass.listen() {
+                    log!("mobile-os-shell: Compass hears no other apps: {error}");
+                }
                 self.beacon.load(store.root());
                 if let Err(error) = self.beacon.listen() {
                     log!("mobile-os-shell: {error}");
@@ -3588,6 +4071,10 @@ impl MatchEvent for App {
         }
         if self.current_screen == AppScreen::Almanac {
             self.almanac.handle_actions(cx, &self.ui, actions);
+        }
+        if self.current_screen == AppScreen::Compass {
+            self.compass.handle_actions(cx, &self.ui, actions);
+            self.run_compass_errands();
         }
         if self.current_screen == AppScreen::Beacon {
             self.beacon.handle_actions(cx, &self.ui, actions);
@@ -3730,6 +4217,7 @@ impl MatchEvent for App {
             (ids!(slate_settings), "Settings", "settings"),
             (ids!(slate_almanac), "Almanac", "almanac"),
             (ids!(slate_beacon), "Beacon", "browser"),
+            (ids!(slate_compass), "Compass", "maps"),
             (ids!(slate_gallery), "Vision", "photos"),
         ] {
             if self.ui.button(cx, button).clicked(actions) {
@@ -3886,6 +4374,8 @@ impl AppMain for App {
             self.vision.tick(cx, &self.ui);
             self.poll_almanac(cx);
             self.almanac.tick(cx, &self.ui);
+            self.poll_compass(cx);
+            self.compass.tick(cx, &self.ui);
             self.poll_beacon(cx);
             self.beacon.tick(cx, &self.ui);
             self.poll_courier(cx);
@@ -3908,6 +4398,7 @@ impl AppMain for App {
             self.poll_zephyr(cx);
             self.poll_vision(cx);
             self.poll_almanac(cx);
+            self.poll_compass(cx);
             self.poll_beacon(cx);
             self.poll_courier(cx);
         }
@@ -3924,6 +4415,11 @@ impl AppMain for App {
             self.almanac.handle_event(cx, &self.ui, event);
         } else if self.almanac.is_open() {
             self.almanac.leave();
+        }
+        if self.current_screen == AppScreen::Compass {
+            self.compass.handle_event(cx, &self.ui, event);
+        } else if self.compass.is_open() {
+            self.compass.leave(cx, &self.ui);
         }
         if self.current_screen == AppScreen::Beacon {
             self.beacon.handle_event(cx, &self.ui, event);
@@ -4351,7 +4847,8 @@ impl App {
                         name: format!("{:?}", widget.widget_uid()),
                         kind,
                         empty: self.ui.text_input(cx, id).text().is_empty(),
-                        learn: matches!(kind, "text" | "names" | "search"),
+                        // Where somebody wants to go is not kept, not even as a word.
+                        learn: matches!(kind, "text" | "names" | "search") && self.current_screen != AppScreen::Compass,
                     });
                     if self.keyboard.visible && self.keys.ready() {
                         self.show_field(cx, &widget);
@@ -4474,7 +4971,7 @@ fn settings_buttons() -> [SettingsButton; 22] {
 }
 
 /// The text fields of the shell, with what the keyboard should be like.
-fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 25] {
+fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 27] {
     [
         (ids!(calendar_event_when_input), "number"),
         (ids!(calendar_event_title_input), "text"),
@@ -4489,6 +4986,9 @@ fn shell_text_inputs() -> [(&'static [LiveId], &'static str); 25] {
         (ids!(settings_volume), "number"),
         (ids!(courier_search), "search"),
         (ids!(almanac_words), "search"),
+        (ids!(compass_words), "search"),
+        // Nobody should learn it.
+        (ids!(compass_key), "password"),
         (ids!(beacon_words), "url"),
         (ids!(courier_number), "names"),
         (ids!(courier_text), "text"),
@@ -4558,7 +5058,7 @@ impl App {
             && self.keys.ready()
             && !matches!(
                 self.current_screen,
-                AppScreen::Home | AppScreen::NativeReader | AppScreen::Courier | AppScreen::Beacon
+                AppScreen::Home | AppScreen::NativeReader | AppScreen::Courier | AppScreen::Beacon | AppScreen::Compass
             );
         let height = if preserve_form {
             Size::Fixed(

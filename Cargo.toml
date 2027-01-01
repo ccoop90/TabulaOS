@@ -9,6 +9,9 @@ makepad-audio-decode = { path = "makepad/libs/audio_decode" }
 jpeg-encoder = { path = "makepad/libs/jpeg-encoder" }
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 lzma-rs = "0.3"
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }
+memmap2 = "0.9"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 makepad-civil-time = { path = "makepad/libs/civil_time" }
 rustybuzz = { path = "makepad/libs/rustybuzz" }
 ttf-parser = { path = "makepad/libs/ttf-parser" }

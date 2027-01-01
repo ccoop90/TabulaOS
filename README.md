@@ -34,7 +34,8 @@ slot, and that is where TabulaOS is. It can destroy TabulaOS and your files in i
 | Calls with sound, and texts | Work over LTE. Tried with one carrier |
 | Mobile data, the ringing tone, alarms, lighting a dark screen for a call or an alarm, switching off | Written, not tried on the phone yet |
 | Cameras | The front camera and the main back camera work in Vision, with Android's driver and camera service in a sealed corner of Tabula. Videos have sound, in step with the picture. See [the cameras](docs/oneplus-12-linux-bringup.md#the-cameras) |
-| Headphones, Bluetooth, NFC, positioning | Not tried yet |
+| Satellite positioning | The receiver runs and hears satellites; a position outdoors is still to be confirmed |
+| Headphones, Bluetooth, NFC | Not tried yet |
 | Standby, screen lock, encryption of the storage | Missing |
 
 The [bring-up log](docs/oneplus-12-linux-bringup.md#native-boot-status-2026-12-27) has the details.
@@ -58,6 +59,11 @@ included in this source repository.
   shows the pages with WebKitGTK, and `scripts/beacon-filters.py` turns filter lists into
   WebKit's rules. `scripts/beacon/` holds Mozilla's Readability 0.6.0 (Apache License 2.0),
   unchanged.
+- `src/compass/`: Tabula Compass, for maps and directions without a connection. It makes
+  its maps from OpenStreetMap's data, paints them, searches them and finds the way. Its
+  service, `scripts/compass-service.py`, fetches that data from Geofabrik, asks
+  the modem for the position and speaks the directions with eSpeak NG. If the user turns
+  them on, it asks TomTom for live traffic and Transitous for public transport.
 - `src/keyboard/`: the on-screen keyboard, with corrections, next words, glide typing and
   emoji. `english.zst` is made by `os/keyboard/make-words.py` from the English word list of
   Android's LatinIME (Apache License 2.0), counts of neighbouring words in the sentences of
@@ -120,6 +126,8 @@ mobile data, roaming, Bluetooth, NFC and airplane mode. The Vision tile opens ph
 videos, and the Camera tile Vision's camera.
 The Almanac tile opens the offline library; its slate shows the page read last.
 The Beacon tile opens the web browser, and so do links in other apps.
+The Compass tile opens the map, and so do links to places in other apps; its slate shows
+the next turn while a way is being followed.
 
 ### Build and test
 
@@ -586,7 +594,7 @@ must be installed on the host; missing clients report an error when opened.
 On Ubuntu/Mint, install the Home clients with:
 
 ```sh
-sudo apt-get install thunar gnome-maps gnote gnome-calculator \
+sudo apt-get install thunar gnote gnome-calculator espeak-ng \
   gir1.2-webkit2-4.1 evolution-data-server gnome-online-accounts \
   gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2 \
   gir1.2-gst-plugins-base-1.0 gstreamer1.0-x gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
@@ -602,6 +610,13 @@ without one. Each is a GStreamer pipeline description, for example
 packs, and `TABULA_BEACON_LISTS` the one from which Beacon fetches `easylist.txt` and
 `easyprivacy.txt`. `ALMANAC_PACK=file.zim cargo test --release --bin mobile-os-shell -- --ignored real_pack`
 reads the pages of a real pack.
+
+`TABULA_COMPASS_LIBRARY` replaces the address of Geofabrik's list of regions, and
+`TABULA_COMPASS_TRAFFIC` and `TABULA_COMPASS_TRANSIT` those of TomTom's and Transitous' servers.
+`TABULA_COMPASS_NMEA` names a file or pipe with the sentences of a satellite receiver, for a
+machine without a modem. `mobile-os-shell --build-map DATA.osm.pbf OUT.map NAME` makes a map
+without the app. `COMPASS_MAP=file.map cargo test --release --bin mobile-os-shell -- --ignored --nocapture a_real_map_has_ways`
+finds ways in it, and others too with `COMPASS_OTHERS=1`; with `COMPASS_VIEWS="lat,lon,zoom,turn"`, `a_real_map_is_painted` paints it.
 
 Home backgrounds apps; different apps can stay open and resume from their tiles.
 The shell uses dark mode only. Home shows its large clock once; native apps

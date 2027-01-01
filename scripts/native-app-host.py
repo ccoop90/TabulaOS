@@ -35,7 +35,6 @@ APP_NAMES = {
 # Home-screen apps fulfilled by open-source clients; they launch without a file.
 CLIENT_APPS = {
     "files": "Thunar",
-    "maps": "GNOME Maps",
     "notes": "Gnote",
     "calculator": "GNOME Calculator",
     "remus": "Remus",
@@ -61,8 +60,6 @@ def client_command_for(kind):
         return ["gnome-control-center", "online-accounts"]
     if kind == "files":
         return ["thunar", str(Path.home())]
-    if kind == "maps":
-        return ["gnome-maps"]
     if kind == "notes":
         return ["gnote"]
     if kind == "calculator":
@@ -353,10 +350,6 @@ def handoff_command_for(request, profile):
     if "service" in request:
         # Activated by the session bus; the client then receives the caller's action.
         return [client_command_for(kind)[0], "--gapplication-service"]
-    if kind in CLIENT_APPS:
-        command = client_command_for(kind)
-        command.append(request["uri"])
-        return command
     profile = profile / kind
     profile.mkdir(parents=True, exist_ok=True)
     return command_for(kind, Path(request["file"]), profile)

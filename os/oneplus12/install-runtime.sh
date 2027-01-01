@@ -14,7 +14,7 @@ packages() { # that the session, the shell, its helpers and its apps need, on De
 xserver-xorg xinit xauth x11-utils x11-xserver-utils openbox dunst wmctrl xdotool
 libx11-6 libxcursor1 libxi6 libxkbcommon0 libwayland-client0 libwayland-egl1
 dbus polkitd binutils xdg-utils xdg-desktop-portal xdg-desktop-portal-gtk
-network-manager modemmanager bluez blueman pulseaudio pulseaudio-utils sound-theme-freedesktop
+network-manager modemmanager bluez blueman pulseaudio pulseaudio-utils sound-theme-freedesktop espeak-ng
 python3-gi python3-qrcode python3-xapian libglib2.0-bin gir1.2-gtk-3.0
 libxtst6 at-spi2-core gir1.2-atspi-2.0 gnome-keyring gir1.2-gcr-3 gir1.2-secret-1
 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gir1.2-gst-plugins-bad-1.0
@@ -22,14 +22,14 @@ gstreamer1.0-x gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-
 gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-libcamera gstreamer1.0-nice
 evolution-data-server gir1.2-ebook-1.2 gir1.2-ebookcontacts-1.2 gir1.2-edataserver-1.2
 gnome-online-accounts gnome-control-center gnome-calendar gnome-clocks gnome-weather
-gnome-maps gnome-calculator gnote thunar gir1.2-webkit2-4.1
+gnome-calculator gnote thunar gir1.2-webkit2-4.1
 evince libreoffice libreoffice-gtk3 mousepad vlc xarchiver
 EOF
 }
 
 files() { # each with its mode and its place
     for name in native-app-host native-app-open volume-key-monitor \
-        hardware-settings clock-service courier-service vision-service almanac-service beacon-service beacon-filters; do
+        hardware-settings clock-service courier-service vision-service almanac-service beacon-service beacon-filters compass-service; do
         echo "0644 scripts/$name.py $RUNTIME/$name.py"
     done
     for name in Readability.js Readability-readerable.js; do

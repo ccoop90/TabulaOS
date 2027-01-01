@@ -94,7 +94,7 @@ client reports an error instead of falling back to an Android app.
 | Camera, photos, videos | Tabula Vision, built into the shell |
 | Offline knowledge | Tabula Almanac, built into the shell |
 | Music | Tabula Zephyr, built into the shell. Plays MP3, FLAC and Ogg Vorbis files from the `Music` folder; other formats are counted but not played. The OnePlus 12 speaker starts with the phone |
-| Maps | GNOME Maps |
+| Maps and directions | Tabula Compass, built into the shell |
 | Files | Thunar |
 | Notes | Gnote |
 | Calculator | GNOME Calculator |
@@ -106,7 +106,8 @@ shows a call in progress, missed calls, and new texts and email, and opens the I
 texts and email are listed together. Missed calls stay marked there until Courier is left.
 
 The slates of Tabula's own apps carry their icons in gold lines: a raven with a letter for Courier, a
-wolf for Remus, a hawk for Zephyr and an eye for Vision. The pictures in `src/icons/` are grey: a
+wolf for Remus, a hawk for Zephyr, a lighthouse for Beacon, an open book for Almanac, a compass rose
+for Compass and an eye for Vision. The pictures in `src/icons/` are grey: a
 point's brightness says how much gold it gets, so the colour stays in the shell.
 
 Home's Settings slate opens Settings. It shows the state of Wi-Fi, the mobile signal, mobile data,
@@ -227,6 +228,56 @@ site and a few real ones. On the OnePlus 12 a page that the phone served to itse
 0.6 seconds after another app had sent its link, and a second one after 0.3; a page of text and
 pictures scrolled at 35 to 47 pictures a second. Real sites, touch and signing in to online
 accounts through Beacon are not verified there.
+
+**Maps and directions:** Compass needs a map on the phone first; none is installed. It lists the
+regions that Geofabrik cuts out of OpenStreetMap, fetches the data of the chosen one, checks it
+against its published MD5 sum, makes the map from it, and deletes the download. On a PC with two
+cores, 12 MB of a dense city took 1.3 seconds and became 9 MB; an artificial 144 MB took 21 seconds.
+Making a map needs about nine times the download in memory, so a region that the free memory
+cannot hold is refused before it is loaded: on the OnePlus 12, expect that from about 500 MB to 1 GB on.
+An update loads the whole region again. It does not run by itself.
+
+The shell paints the map itself, dark or light, in a thread of its own. It searches places,
+streets, house numbers and coordinates, and lists fuel, chargers, food, parking, shops, cash,
+pharmacies and toilets around the user or beside the way. A place shows its opening hours, address,
+telephone and website where OpenStreetMap has them; hours that say more than weekdays and times are
+shown as they are written.
+
+Ways by car, bicycle and on foot know one-way streets, banned turns, barriers and private roads, and
+go on from one map into the next. Up to three are offered. A way can have nine stops, which can be put
+into the best order as the crow flies, and avoid tolls, motorways and ferries. While a way is
+followed, the map turns with the user, turns are announced in English, and lanes, exit numbers, the
+speed and its limit are shown where the data has them. A new way is found four seconds after the user
+has left the old one. This goes on behind other apps, and Home's slate shows the next turn. X11
+passes on one finger only, so there is no pinch: a double tap, a double tap with a slide, and two
+buttons zoom.
+
+**Live traffic** is off until the user enters a key of their own for TomTom. Then TomTom gets the ways
+by car that are looked at, and every four minutes the rest of the one that is driven with up to two
+others. Compass shows where it is slow, looks for a way around it, and offers a faster one if it saves
+two minutes. The key lies in `compass/compass.json`, which only the user can read. **Public transport**
+is off until the user turns it on. Then Transitous gets the beginning, the end and the time of each
+journey that is asked for, and the place whose departures are. Its policy wants open-source,
+non-commercial projects that publish their code under an open licence; TabulaOS has assigned none
+to its own code yet, so until then this is for light testing only. It also wants to be asked before
+more than about 720 journeys a day.
+
+There is no height, no satellite picture, no street photographs, no reviews, no live guidance inside
+buses and trains, and no colour of traffic on roads beside the way.
+
+The position comes from the modem's satellite receiver through ModemManager, once a second, and
+only while the map is on screen or a way is being followed. Other programs are not told of it, and the modem
+locks the receiver again when Compass stops. While it is open, the network still may not use it. No position, way or search is written to the disk or a log, and but for the two services
+above, none leaves the phone; what was searched for is forgotten when Compass is left.
+`compass/compass.json` in the shell's data folder keeps the saved places, the settings and the key. Geofabrik learns which region is fetched, and when.
+
+Building, painting, searching, finding the way and guidance passed on a PC with real data of
+Utrecht, Monaco, Baltimore, Andorra and Liechtenstein and a pretended receiver and library. Of 200 ways through Utrecht, 198 were the same after the city was cut
+into two maps. Traffic and public transport passed against servers that only pretend to be TomTom and
+Transitous, after their documentation.
+On the OnePlus 12, Compass asks the modem's location service itself. On 2026-12-31 the receiver ran and
+heard three satellites indoors, too few for a position. How long the first one takes outdoors without
+assistance data is not verified. Neither are the real servers of Geofabrik, TomTom and Transitous.
 
 **Offline knowledge:** Almanac shows packs from the Kiwix library. Nothing is installed at
 first; GET THE ESSENTIALS fetches Wikipedia in Simple English, Wikivoyage and WikEM, about

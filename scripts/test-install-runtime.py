@@ -275,6 +275,9 @@ mount() {
              b"native-app-open.py --service org.gnome.Settings"),
             ("etc/sysctl.d/60-mobile-os-webkit-sandbox.conf",
              b"-kernel.apparmor_restrict_unprivileged_userns = 0"),
+            # Compass may ask the modem for the position.
+            ("etc/polkit-1/rules.d/50-mobile-os-hardware.rules", b"ModemManager1.Location"),
+            (f"{library}/runtime/compass-service.py", b"Tabula Compass"),
             (f"{library}/runtime/beacon/Readability.js", b"Apache License"),
             (f"{library}/runtime/beacon/Readability-readerable.js", b"isProbablyReaderable"),
         ):

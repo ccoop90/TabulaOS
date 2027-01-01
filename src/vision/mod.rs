@@ -10,7 +10,7 @@ mod door;
 pub mod grid;
 mod library;
 pub mod stage;
-mod stills;
+pub mod stills;
 mod trash;
 
 use crate::list::{choose_tab, count, pointer, scrub, show_note, Place, Pointer, Scrub};
