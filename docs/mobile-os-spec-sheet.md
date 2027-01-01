@@ -296,13 +296,17 @@ into two maps. Traffic and public transport passed against servers that only pre
 Transitous, after their documentation.
 On the OnePlus 12, Compass asks the modem's location service itself. On 2026-12-31 the receiver ran and
 heard three satellites indoors, too few for a position. How long the first one takes outdoors without
-assistance data is not verified. Neither are the real servers of Geofabrik, TomTom and Transitous.
+assistance data is not verified. Neither are the real servers of Geofabrik and TomTom.
+On 2027-01-01 the live map, search, places, ways and speed limits answered the OnePlus 12 from their real
+servers in 0.2 to 1.2 seconds, for places in Vaduz. Transitous answered a PC in about one second
+for Zurich, Bern and New York. Test fingers sent through the touchscreen's device
+zoomed the map at more than 30 pictures a second; real fingers are not confirmed yet.
 
 **Offline knowledge:** Almanac shows packs from the Kiwix library. Nothing is installed at
 first; GET THE ESSENTIALS fetches Wikipedia in Simple English, Wikivoyage and WikEM, about
 1.7 GB. Shorter introductions, Appropedia, the World Factbook and the NHS medicines can be
-fetched one by one. Only the storage limits them: 500 MB of it stay free. Packs have no
-pictures. WikEM is written by emergency physicians for each other and does not replace a doctor.
+fetched one by one. Only the storage limits them: 500 MB of it stay free. The OnePlus 12
+has 472 GB for the files of the user. Packs have no pictures. WikEM is written by emergency physicians for each other and does not replace a doctor.
 
 **WikEM is the edition of June 2020**, 17 MB, from the Internet Archive, with a fixed
 SHA-256. The Kiwix library withdrew its newer one in October 2026; that had grown to 347 MB by

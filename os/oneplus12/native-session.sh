@@ -20,6 +20,9 @@ try() { "$@" || complain "$1 failed"; }
 # With some space of its own, that does not happen when the storage is full.
 try fallocate --keep-size --length 1M /var/log/direct-xinit.log
 
+# What the user keeps can lie on a partition of its own.
+try "$library/native-storage.sh" >&2
+
 start_system_bus() {
     mkdir -p /run/dbus
     [ -s /etc/machine-id ] || dbus-uuidgen > /etc/machine-id

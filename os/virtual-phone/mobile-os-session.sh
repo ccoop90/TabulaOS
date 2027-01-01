@@ -77,6 +77,15 @@ if command -v dunst >/dev/null 2>&1; then
 else
     complain "dunst is missing; application notifications are unavailable"
 fi
+# See native-storage.sh: the desktop has begun without the user's files.
+tell_missing() {
+    gdbus wait --session --timeout 30 org.freedesktop.Notifications &&
+        gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.Notify -- Tabula 0 '' 'Your files are not attached' \
+            'The large storage could not be opened. Nothing was deleted. Restart the phone before you set anything up again.' \
+            '[]' '{"urgency": <byte 2>}' 0 > /dev/null
+}
+[ ! -e /run/tabula-home-missing ] || try tell_missing &
 start /usr/bin/python3 "$runtime/clock-service.py" present
 # With systemd, mobile-os-clock.service does this.
 [ "$(cat /proc/1/comm)" = systemd ] || start /usr/bin/python3 "$runtime/clock-service.py" run

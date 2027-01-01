@@ -47,7 +47,7 @@ put 0755 "$BUILD/wifi-address" "$LIBRARY/wifi-address"
 for name in xorg-oneplus12 llvm-oneplus12 shm-oneplus12 wpa-oneplus12; do
     put 0644 "$BUILD/$name.so" "$LIBRARY/$name.so"
 done
-for name in autostart native-session native-xserver native-hardware; do
+for name in autostart native-session native-storage native-xserver native-hardware; do
     put 0755 "$SCRIPT_DIR/$name.sh" "$LIBRARY/$name.sh"
 done
 put 0644 "$SCRIPT_DIR/native-keyring-prompt.py" "$LIBRARY/native-keyring-prompt.py"

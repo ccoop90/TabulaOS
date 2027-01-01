@@ -3608,6 +3608,30 @@ Problems seen on the phone, and what fixed them:
 The kernel refuses atomic display changes to programs whose name starts with an
 X unless they ask for version 2 of that feature; `display.c` does.
 
+### The large storage (2027-01-01)
+
+The root of TabulaOS has 8 GiB inside `super`, and there is no room to enlarge it. Since 2027-01-01 the files of
+the user lie on a partition of their own. `userdata`, the last partition on `sda`, was 489 GB for Android. It now
+has 16 GiB, and the rest is `tabula_home`, with 472 GB. **That erased Android's data**, with the owner's consent.
+
+- Only the two copies of the partition table on `sda` were written. Blocks have 4096 bytes there, and the table
+  has room for 32 partitions. Every other entry stayed the same to the byte. `super`, in use as the root, was not
+  touched, and neither were the boot slots, which are on another disk (`sde`).
+- The start of the small `userdata` holds only zeros. Android's fstab says `formattable`, so Android should format
+  an empty one by itself; otherwise the recovery's factory reset does. **That start of Android is not tried yet.**
+  Do not make `userdata` smaller than Android needs, or remove it: it is still the recovery system, and the
+  cameras use its system files in `super`.
+- `native-storage.sh` runs before the desktop, finds the partition by its name, checks it with `e2fsck -p`, and
+  mounts it on `/home`. An ext4 with the label `TABULA_NEW` gets a copy of `/home` first, and is used only if the
+  names, sizes, owners, rights and times of all files are right; then its label becomes `TABULA_HOME`. To prepare one:
+  `mkfs.ext4 -L TABULA_NEW -m 0.5 -i 65536 /dev/NAME`, and restart.
+- If the partition is missing or damaged, the desktop starts with the `/home` of the root, and a message says that
+  the files are not attached. `/home/.moved` on the root tells that they belong on the partition.
+
+The change was practised in QEMU with the phone's kernel and partition table on an empty disk of the same size:
+the split, the move, two normal starts, one with a damaged partition, and one after its repair. On the phone, moving
+3 GB made that start about three seconds longer. The storage is not encrypted, as before.
+
 ### Touch input and keyring prompts (userspace update)
 
 Onboard discovery checks the registered service's process before probing other

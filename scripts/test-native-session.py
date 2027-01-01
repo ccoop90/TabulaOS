@@ -34,6 +34,7 @@ class SessionTests(unittest.TestCase):
         self.program("xdotool", "echo 1")
         self.program("python3", "exec /bin/sleep 60")
         self.program("../local/lib/mobile-os-shell/set-display-mode.sh")
+        self.program("../local/lib/mobile-os-shell/native-storage.sh")
         self.program("../local/bin/mobile-os-shell")
 
     def put(self, name, text):
@@ -87,7 +88,8 @@ class SessionTests(unittest.TestCase):
         self.assertGreaterEqual(log.stat().st_blocks * 512, 1 << 20)
 
     def test_desktop_starts_without_what_it_does_not_need(self):
-        for broken in ("dbus-daemon", "chgrp", "install", "max_brightness", "dunstrc", "fallocate"):
+        for broken in ("dbus-daemon", "chgrp", "install", "max_brightness", "dunstrc", "fallocate",
+                       "../local/lib/mobile-os-shell/native-storage.sh"):
             with self.subTest(broken):
                 self.setUp()
                 self.assertNotIn("error: ", self.native_session().stderr)
@@ -100,6 +102,14 @@ class SessionTests(unittest.TestCase):
                 result = self.native_session()
                 self.assertIn("setpriv --reuid=mobile", self.called, result.stderr)
                 self.assertIn("error: ", result.stderr)
+
+    def test_missing_files_are_told(self):
+        self.program("gdbus")
+        self.desktop_session()
+        self.assertNotIn("gdbus", self.called)
+        self.put("run/tabula-home-missing", "")
+        self.desktop_session()
+        self.assertIn("Notifications.Notify -- Tabula 0", self.called)
 
     def test_the_camera_service_starts_as_root_where_it_is_installed(self):
         self.native_session()
