@@ -95,7 +95,8 @@ All apps are Tabula's own and part of the shell. What can be used depends on the
 | PDF files, text and CSV files, office documents | Tabula Citadel; Poppler paints the pages, and LibreOffice turns office documents into pages without a window |
 | Sound files | Tabula Zephyr. Citadel first turns kinds that Zephyr does not read into FLAC |
 
-Home has one Courier slate for all of these, and the app list has one COURIER tile. The slate
+Every app has a slate on Home. There is no other list of apps; the camera is in Vision. One Courier slate stands
+for calls, texts, email and contacts. It
 shows a call in progress, missed calls, and new texts and email, and opens the Inbox, where calls,
 texts and email are listed together. Missed calls stay marked there until Courier is left.
 
@@ -155,8 +156,10 @@ a restart.
 
 **Email:** Courier shows the newest 50 inbox messages of every GNOME Online
 Accounts mail account and can reply, write and move mail to Trash. It uses only
-encrypted connections, shows HTML mail as text without loading anything from it,
-and opens an attachment only when it is tapped, after saving it in Downloads. An email that
+encrypted connections and shows HTML mail as text. Nothing is loaded from it until LOAD IMAGES is tapped, because that
+tells the sender that the email was opened. Then the images appear between the words, and ALWAYS LOAD does the same for every
+later email of that sender. They are fetched over HTTPS only, without cookies and never from the network at home, and are
+decoded in a closed room without the network or the user's files. Images that only count readers are left out. Courier opens an attachment only when it is tapped, after saving it in Downloads. An email that
 cannot be opened says why, and a tap tries again.
 Attachments can be sent, up to 20 MB in total. While the keyring is locked Courier does
 not fetch mail or ask for the password until UNLOCK EMAIL is tapped. This passed with a local IMAP and SMTP
@@ -230,6 +233,8 @@ needs an account or a key:
 | Overpass | kinds of places, opening hours, telephone | the place that is tapped, or where is searched |
 | Valhalla (FOSSGIS) | ways by car, bicycle and on foot, speed limits | where a way begins, stops and ends |
 | Transitous | public transport, only when TRANSIT is chosen | the beginning, the end and the time, and this project's address |
+| Qualcomm (xtracloud.net) | where the satellites will be in the next days, once a day | nothing; the file is the same for everybody |
+| beaconDB | the position while no satellites are heard, only after the user has agreed | the addresses and the strength of up to 20 Wi-Fi networks nearby |
 
 Each of them also sees the internet address. They are free services that ask for fair use, so Compass
 asks Valhalla at most once in 1.1 seconds, sends only the last of several quick searches, and keeps up to
@@ -272,7 +277,7 @@ more than about 720 journeys a day.
 There is no height, no satellite picture, no street photographs, no reviews, no live guidance inside
 buses and trains, and no colour of traffic on roads beside the way.
 
-The position comes from the modem's satellite receiver through ModemManager, once a second, and
+**The position** comes from the modem's satellite receiver, once a second, and
 only while the map is on screen or a way is being followed. Other programs are not told of it, and the modem
 locks the receiver again when Compass stops. While it is open, the network still may not use it. No position, way or search is written to the disk or a log, and but for the
 services above, none leaves the phone; what was searched for is forgotten when Compass is left.
@@ -285,7 +290,17 @@ into two maps. Traffic and public transport passed against servers that only pre
 Transitous, after their documentation.
 On the OnePlus 12, Compass asks the modem's location service itself. On 2026-12-31 the receiver ran and
 heard three satellites indoors, too few for a position. How long the first one takes outdoors without
-assistance data is not verified. Neither are the real servers of Geofabrik and TomTom.
+help was not verified. Neither are the real servers of Geofabrik and TomTom.
+
+Satellites are faint indoors, and a receiver that does not know where they are has to read that from
+their own signals, for which these are too weak. So Compass gives it the same file with predicted orbits that Android uses. On
+2027-01-01 the phone's receiver took it and called it good for seven days; before, it had none. Indoors it then heard one to four
+satellites at 18 to 33 dB-Hz and still found no position in four minutes. What works indoors is Wi-Fi: after eight seconds without a position, Compass
+asks once whether beaconDB may be told which networks are nearby. Left out are hidden networks, those whose name ends in `_nomap`, and
+those with made-up addresses. Nobody is asked again at the same place for half an hour. Such a position is as good as what
+others have recorded there, and where nobody has, there is none. It is shown with its circle and used for search and ways, but never for
+turns. It also goes to the receiver, which then knows what to listen for. This passed against a pretended server and receiver; the real
+beaconDB has not been asked from the phone.
 On 2027-01-01 the live map, search, places, ways and speed limits answered the OnePlus 12 from their real
 servers in 0.2 to 1.2 seconds, for places in Vaduz. Transitous answered a PC in about one second
 for Zurich, Bern and New York. Test fingers sent through the touchscreen's device

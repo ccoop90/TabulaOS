@@ -51,6 +51,8 @@ const HELPER: &str = "compass-service.py";
 const SURE_FOR: Duration = Duration::from_secs(4);
 /// After this time without a new one, a position is old.
 const STALE: Duration = Duration::from_secs(8);
+/// After so long without satellites, Compass offers another way.
+const NO_SATELLITES: Duration = Duration::from_secs(8);
 /// What lies over the map, so that a finger there does not move it.
 const OVER_MAP: [&[LiveId]; 6] = [
     ids!(compass_closer),
@@ -265,7 +267,9 @@ pub struct Compass {
     facing: Option<f64>,
     /// What the service says about the position.
     position_note: String,
-    asked_position: Option<bool>,
+    /// The position comes from the networks nearby.
+    rough: bool,
+    asked_position: Option<[bool; 3]>,
     /// The place on the card.
     place: Option<Place>,
     /// Where a route begins if it is not where the user is.
@@ -304,6 +308,10 @@ pub struct Compass {
     refused: Option<Instant>,
     /// Whether servers are asked. If not, only the maps on the phone count.
     online: bool,
+    /// Whether the Wi-Fi networks nearby may tell where the phone is. Nobody has said so at first.
+    nearby: Option<bool>,
+    /// Since when the position is asked for.
+    looking: Option<Instant>,
     /// Whether they could be reached the last time.
     connected: Option<bool>,
     /// Where the map was last, roughly, and its zoom.
@@ -386,6 +394,7 @@ impl Default for Compass {
             here: None,
             facing: None,
             position_note: String::new(),
+            rough: false,
             asked_position: None,
             place: None,
             start: None,
@@ -413,6 +422,8 @@ impl Default for Compass {
             offer: None,
             refused: None,
             online: true,
+            nearby: None,
+            looking: None,
             connected: None,
             last_view: None,
             wanted_tiles: Vec::new(),
@@ -783,6 +794,7 @@ impl Compass {
                 self.no_motorways = value["no_motorways"] == true;
                 self.no_ferries = value["no_ferries"] == true;
                 self.online = value["online"] != false;
+                self.nearby = value["nearby"].as_bool();
                 let view = &value["view"];
                 self.last_view = view[0].as_f64().zip(view[1].as_f64()).zip(view[2].as_f64()).map(|((lat, lon), zoom)| (lat, lon, zoom));
                 self.key = value["key"].as_str().unwrap_or_default().to_string();
@@ -798,7 +810,7 @@ impl Compass {
         let value = json!({
             "saved": saved, "metric": self.metric, "voice": self.voice, "light": self.light, "north_up": self.north_up,
             "no_tolls": self.no_tolls, "no_motorways": self.no_motorways, "no_ferries": self.no_ferries,
-            "online": self.online, "view": self.last_view, "traffic": self.traffic, "key": self.key,
+            "online": self.online, "nearby": self.nearby, "view": self.last_view, "traffic": self.traffic, "key": self.key,
         });
         let part = self.folder.join("compass.part");
         let kept = fs::create_dir_all(&self.folder)
@@ -856,14 +868,33 @@ impl Compass {
         // The pages of a way need it as much as the map does.
         let needed = self.screen.has_map() || self.screen == Screen::Search || self.goal.is_some();
         let wanted = self.guide.is_some() || self.open && needed;
-        if self.asked_position != Some(wanted) && (wanted || self.asked_position.is_some()) {
-            self.asked_position = Some(wanted);
-            self.ask(json!({"do": "position", "on": wanted}));
+        let how = [wanted, self.online, self.nearby == Some(true)];
+        if self.asked_position != Some(how) && (wanted || self.asked_position.is_some()) {
+            self.asked_position = Some(how);
+            self.looking = wanted.then(Instant::now);
+            self.ask(json!({"do": "position", "on": wanted, "live": how[1], "rough": how[2]}));
             if !wanted {
                 self.here = None;
                 self.position_note.clear();
             }
         }
+    }
+
+    /// Whether it is time to ask if the Wi-Fi networks may help.
+    fn offers_nearby(&self) -> bool {
+        self.online && self.nearby.is_none() && self.here.is_none() && self.screen == Screen::Map
+            && self.looking.is_some_and(|since| since.elapsed() >= NO_SATELLITES)
+    }
+
+    fn allow_nearby(&mut self, allowed: bool) {
+        self.nearby = Some(allowed);
+        self.note = if allowed {
+            "Looking at the Wi-Fi networks nearby.".to_string()
+        } else {
+            "The satellites alone are used. You can change this under MORE.".to_string()
+        };
+        self.keep();
+        self.mind_position();
     }
 
     // What servers know
@@ -1050,11 +1081,15 @@ impl Compass {
                         self.note.clear();
                     }
                     self.position_note.clear();
+                    self.rough = event["rough"] == true;
                     let waited = self.screen == Screen::Place && self.goal == self.place;
                     if std::mem::take(&mut self.when_here) && waited {
                         self.look_for_ways(Purpose::Plan);
                     }
-                    self.guide_on(&fix);
+                    // A street further off would only look like a wrong turn.
+                    if !self.rough {
+                        self.guide_on(&fix);
+                    }
                 }
                 "position" => self.position_note = text("message"),
                 "facing" => self.facing = event["heading"].as_f64(),
@@ -1876,6 +1911,7 @@ impl Compass {
                 } else {
                     self.position_note.clone()
                 };
+                self.looking = Instant::now().checked_sub(NO_SATELLITES);
             }
         }
         for (id, kind) in KINDS {
@@ -2044,6 +2080,11 @@ impl Compass {
                 self.share(&goal, &format!("I arrive about {at}: "));
             }
         }
+        for (id, allowed) in [(ids!(compass_nearby_yes), true), (ids!(compass_nearby_no), false)] {
+            if clicked(cx, id) {
+                self.allow_nearby(allowed);
+            }
+        }
         if clicked(cx, ids!(compass_take)) {
             self.take_offer();
         }
@@ -2120,6 +2161,9 @@ impl Compass {
                 changed = true;
             }
         }
+        if clicked(cx, ids!(compass_nearby)) {
+            self.allow_nearby(self.nearby != Some(true));
+        }
         let mut avoid = false;
         for (id, setting) in [
             (ids!(compass_tolls), &mut self.no_tolls),
@@ -2144,7 +2188,7 @@ impl Compass {
             }
         }
         if clicked(cx, ids!(compass_parked)) {
-            match self.here {
+            match self.here.filter(|_| !self.rough) {
                 Some(here) => {
                     let time = makepad_civil_time::local_now();
                     let detail = format!("{}, {}", makepad_civil_time::weekday_name(time.weekday()), clock(now()));
@@ -2154,7 +2198,7 @@ impl Compass {
                     self.note = "Saved. You find it where you search.".to_string();
                     changed = true;
                 }
-                None => self.note = "Your position is not known yet.".to_string(),
+                None => self.note = "Your exact position is not known yet.".to_string(),
             }
         }
         if changed || avoid {
@@ -2438,7 +2482,7 @@ impl Compass {
             if self.open && !self.wanted_tiles.is_empty() && self.tiles_asked.is_none_or(|when| when.elapsed() >= TILES_AGAIN) {
                 self.ask_for_tiles();
             }
-            if self.open && self.here.is_some_and(|here| here.since.elapsed() >= STALE) {
+            if self.open && (self.here.is_some_and(|here| here.since.elapsed() >= STALE) || self.offers_nearby()) {
                 self.show(cx, ui, Scroll::Keep);
             }
         } else if self.maps_known && !self.is_busy() {
@@ -2873,6 +2917,7 @@ impl Compass {
         visible(ids!(compass_more), !matches!(screen, Screen::Library(_)) || !self.words.is_empty());
         visible(ids!(compass_stage), on_map);
         visible(ids!(compass_banner), guide.is_some());
+        visible(ids!(compass_nearby_offer), self.offers_nearby());
         visible(ids!(compass_card), card);
         visible(ids!(compass_modes), planning);
         visible(ids!(compass_kinds), kinds);
@@ -3033,6 +3078,7 @@ impl Compass {
         text(cx, ids!(compass_motorways), &onoff("AVOID MOTORWAYS", self.no_motorways));
         text(cx, ids!(compass_ferries), &onoff("AVOID FERRIES", self.no_ferries));
         text(cx, ids!(compass_online), &onoff("LIVE MAP AND SEARCH", self.online));
+        text(cx, ids!(compass_nearby), &onoff("FIND ME BY WI-FI TOO", self.nearby == Some(true)));
         text(cx, ids!(compass_traffic), &onoff("LIVE TRAFFIC", self.traffic));
         text(cx, ids!(compass_north), if self.north_up { "ON THE WAY: NORTH IS UP" } else { "ON THE WAY: AHEAD IS UP" });
         text(cx, ids!(compass_units), if self.metric { "DISTANCES: KILOMETRES" } else { "DISTANCES: MILES" });

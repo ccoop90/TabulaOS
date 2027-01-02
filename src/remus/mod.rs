@@ -66,6 +66,8 @@ enum Sure {
 
 #[derive(Default)]
 pub struct Remus {
+    /// A field that waits for the cursor, as its page was opened to write into it.
+    wants_keyboard: Option<&'static [LiveId]>,
     service: Service,
     folder: PathBuf,
     relay: String,
@@ -146,6 +148,11 @@ impl Remus {
         self.open
     }
 
+    /// The field of a page that was opened to write into. It gets the cursor and the keyboard by itself.
+    pub fn take_wants_keyboard(&mut self) -> Option<&'static [LiveId]> {
+        self.wants_keyboard.take()
+    }
+
     /// A call came in, so Remus has to be on screen.
     pub fn take_wants_screen(&mut self) -> bool {
         std::mem::take(&mut self.wants_screen)
@@ -212,6 +219,11 @@ impl Remus {
         fill(cx, ids!(remus_name), &name);
         fill(cx, ids!(remus_code), &code);
         fill(cx, ids!(remus_other), &other);
+        self.wants_keyboard = match &page {
+            Page::Add | Page::Rename(_) => Some(ids!(remus_name)),
+            Page::Direct(_) => Some(ids!(remus_code)),
+            _ => None,
+        };
         self.page = page;
         self.look();
         self.show(cx, ui, Place::Top);
@@ -531,7 +543,8 @@ impl Remus {
                 self.connect(&peer);
             }
         } else if clicked(cx, ids!(remus_call)) {
-            self.ask(json!({"do": "call"}));
+            let (relay, turn) = (self.relay.clone(), self.turn.clone());
+            self.ask(json!({"do": "call", "peer": peer, "address": relay, "turn": turn}));
         } else if clicked(cx, ids!(remus_contact)) {
             return self.go(cx, ui, Page::Person(peer));
         } else if clicked(cx, ids!(remus_answer)) {
@@ -812,7 +825,7 @@ impl Remus {
                 Some(false) => "STOP CONNECTING",
                 Some(true) => "DISCONNECT",
             });
-            see(cx, ids!(remus_call), session == Some(true) && call.is_null());
+            see(cx, ids!(remus_call), call.is_null());
         }
         see(cx, ids!(remus_share_row), on(Tab::Social) && !self.contacts().is_empty());
 

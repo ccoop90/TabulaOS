@@ -63,12 +63,10 @@ WORLD = "tabula-beacon"
 # Tells whether a field has the cursor, for the keyboard. It runs apart from the page's scripts.
 FIELDS = """(() => {
     const plain = /^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/;
-    const tell = event => {
-        const at = event.type === "focusin" ? event.composedPath()[0] : null;
-        const field = !!at && !at.readOnly && !at.disabled && (at.isContentEditable
-            || at.localName === "textarea" || (at.localName === "input" && !plain.test(at.type)));
-        window.webkit.messageHandlers.field.postMessage(field ? kind(at) + (empty(at) ? " empty" : "") : "");
-    };
+    const writes = at => !!at && !at.readOnly && !at.disabled && (at.isContentEditable
+        || at.localName === "textarea" || (at.localName === "input" && !plain.test(at.type)));
+    const tell = at => window.webkit.messageHandlers.field.postMessage(
+        writes(at) ? kind(at) + (empty(at) ? " empty" : "") : "");
     const kinds = {search: "search", url: "url", email: "email", password: "password", number: "number", tel: "phone",
         numeric: "number", decimal: "number", date: "number", time: "number", "datetime-local": "number", month: "number",
         week: "number"};
@@ -78,8 +76,19 @@ FIELDS = """(() => {
     const kind = at => kinds[at.type === "password" ? "password" : at.inputMode] || kinds[at.type]
         || (plain_text(at) ? "plain" : "text");
     const empty = at => !(at.isContentEditable ? at.textContent : at.value);
-    addEventListener("focusin", tell, true);
-    addEventListener("focusout", tell, true);
+    addEventListener("focusin", event => tell(event.composedPath()[0]), true);
+    addEventListener("focusout", () => tell(null), true);
+    // A field that has the cursor already, because the page put it there or the keyboard was put away,
+    // gets no focus from a tap. It wants the keyboard all the same.
+    let had = null;
+    addEventListener("pointerdown", event => {
+        const at = event.composedPath()[0], active = at.getRootNode().activeElement;
+        had = writes(at) && active && (active === at || at.isContentEditable && active.contains(at)) ? at : null;
+    }, true);
+    addEventListener("click", event => {
+        if (had && event.isTrusted && event.composedPath()[0] === had) tell(had);
+        had = null;
+    }, true);
     // The keyboard has come, and may lie where the field was.
     addEventListener("resize", () => {
         const at = document.activeElement;

@@ -393,6 +393,21 @@ class Browsing(unittest.TestCase):
                 self.assertEqual((told["kind"], told["empty"]), (kind, empty), field)
             self.close()
 
+    def test_a_tap_brings_the_keyboard_to_a_field_that_has_the_cursor_already(self):
+        style = "position: absolute; left: 0; width: 300px; height: 38px; top: 0"
+        with web({"/": f'<title>Form</title><input style="{style}"><script>document.querySelector("input").focus()</script>'}) \
+                as (address, _):
+            self.open(address)
+            self.ask("open", words=address + "/")
+            self.loaded("Form")
+            time.sleep(1)
+            while not self.events.empty():
+                self.events.get()
+            for _ in range(2):
+                subprocess.run(["xdotool", "mousemove", "100", "120", "click", "1"], env=self.environment, check=True)
+                self.until("field", lambda event: event["on"])
+            self.close()
+
 
 if __name__ == "__main__":
     unittest.main()

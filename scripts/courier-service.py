@@ -39,6 +39,9 @@ import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import courier_pictures
+
 spec = importlib.util.spec_from_file_location(
     "native_app_open", Path(__file__).with_name("native-app-open.py"))
 app_open = importlib.util.module_from_spec(spec)
@@ -71,6 +74,9 @@ MAIL_SECONDS = 300
 MAX_MAIL_BYTES = 10 * 1024 * 1024
 MAX_HEADER = 2000
 MAX_BODY = 50_000
+# Stands in a text where a picture belongs. The sign means just that, and the number says which one.
+PICTURE_MARK = "\ufffc{}\ufffc"
+SMALL_PICTURE = 32
 MAX_FILES = 100
 MAX_ATTACHED_BYTES = 20 * 1024 * 1024
 MAX_CARD_BYTES = 50 * 1024 * 1024
@@ -287,6 +293,7 @@ class Store:
                 mail INTEGER NOT NULL REFERENCES mails(id) ON DELETE CASCADE,
                 place INTEGER NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL,
                 PRIMARY KEY(mail, place));
+            CREATE TABLE IF NOT EXISTS picture_senders(address TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS drafts(id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
         """)
 
@@ -842,9 +849,10 @@ class PlainText(html.parser.HTMLParser):
     # Not "head": its end may be left out, and it holds no other text than these.
     HIDDEN = {"style", "script", "title"}
 
-    def __init__(self):
+    def __init__(self, pictures=None):
         super().__init__(convert_charrefs=True)
         self.parts, self.hidden, self.link = [], 0, None
+        self.pictures = pictures  # a list that is to get the pictures whose places the text marks
 
     def handle_starttag(self, tag, attributes):
         if tag in self.HIDDEN:
@@ -853,6 +861,23 @@ class PlainText(html.parser.HTMLParser):
             self.parts.append("\n")
         elif tag == "a":
             self.link = (dict(attributes).get("href") or "", len(self.parts))
+        elif tag == "img" and self.pictures is not None and not self.hidden:
+            self.picture(dict(attributes))
+
+    def picture(self, attributes):
+        source = (attributes.get("src") or "").strip()
+        style = attributes.get("style") or ""
+        sizes = []
+        for side in ("width", "height"):
+            size = re.match(r"\s*(\d{1,5})(?:px)?\s*$", attributes.get(side) or "") or \
+                re.search(rf"(?:^|[;\s]){side}\s*:\s*(\d{{1,5}})px", style)
+            sizes.append(int(size[1]) if size else None)
+        if any(size is not None and size < SMALL_PICTURE for size in sizes):
+            # Signs between words, or something that only tells the sender that the email was read.
+            self.parts.append(" ".join((attributes.get("alt") or "").split()))
+        elif source.lower().startswith(("cid:", "https:", "http:", "data:image/")) and len(self.pictures) < courier_pictures.MOST:
+            self.parts.append("\n" + PICTURE_MARK.format(len(self.pictures)) + "\n")
+            self.pictures.append({"source": source, "width": sizes[0]})
 
     def handle_endtag(self, tag):
         if tag in self.HIDDEN:
@@ -864,7 +889,8 @@ class PlainText(html.parser.HTMLParser):
             self.link = None
             text = "".join(self.parts[start:]).strip()
             # Where a link really goes is worth seeing.
-            if address.startswith(("http://", "https://")) and text and address not in text:
+            # Under a picture it would only be long.
+            if address.startswith(("http://", "https://")) and re.sub(r"\ufffc\d+\ufffc", "", text).strip() and address not in text:
                 self.parts.append(f" <{address[:200]}>")
 
     def handle_data(self, data):
@@ -924,11 +950,13 @@ def file_name(part):
         return ""
 
 
-def parts_of(part, depth=0):
-    """Which parts of a mail to show as text, and which to list as files. Text with a file name is both."""
+def parts_of(part, depth=0, rich=False):
+    """Which parts of a mail to show as text, and which to list as files. Text with a file name is both.
+
+    `rich` prefers the form of a text that may have pictures in it."""
     kind = part.get_content_type()
     if kind.startswith("multipart/") and part.is_multipart() and depth < 20:
-        found = [parts_of(one, depth + 1) for one in part.get_payload()]
+        found = [parts_of(one, depth + 1, rich) for one in part.get_payload()]
         files = [one for _, files in found for one in files]
         if kind != "multipart/alternative":
             return [one for texts, _ in found for one in texts], files
@@ -936,14 +964,14 @@ def parts_of(part, depth=0):
         files = [one for one in files if one.get_content_maintype() != "text" or file_name(one) or
                  one.get_content_disposition() == "attachment" or one.get_content_subtype() == "calendar"]
         forms = [texts for texts, _ in found if texts]
-        plain = [texts for texts in forms if texts[0].get_content_subtype() != "html"]
+        plain = [] if rich else [texts for texts in forms if texts[0].get_content_subtype() != "html"]
         return next((texts for texts in plain + forms[::-1] if any(map(part_text, texts))), []), files
     shown = part.get_content_disposition() != "attachment" and not part.is_multipart() and \
         kind.startswith(("text/plain", "text/html", "multipart/"))
     return [part] if shown else [], [] if shown and not file_name(part) else [part]
 
 
-def part_text(part):
+def part_text(part, pictures=None):
     data = part.get_payload(decode=True) or b""
     try:
         charset = part.get_content_charset("utf-8")
@@ -952,18 +980,50 @@ def part_text(part):
     except (LookupError, ValueError):  # Nobody knows this character set.
         text = data.decode("utf-8", "replace")
     if part.get_content_subtype() == "html":
-        reader = PlainText()
+        reader = PlainText(pictures)
         reader.feed(text)
         reader.close()
         text = reader.text()
     return whole(text).replace("\r\n", "\n").strip()
 
 
-def mail_text(message):
-    text = "\n\n".join(filter(None, map(part_text, parts_of(message)[0])))
+def mail_text(message, pictures=None):
+    """The text of an email. With a list for its pictures, it has a mark wherever one belongs."""
+    texts = parts_of(message, rich=pictures is not None)[0]
+    text = "\n\n".join(filter(None, (part_text(part, pictures) for part in texts)))
     if len(text) > MAX_BODY:
         text = text[:MAX_BODY] + "\n\n[The rest of this email is not shown]"
     return text or "[This email has no text]"
+
+
+def mail_pictures(message):
+    """The text with marks, and what each mark stands for: what came with the email, or where to fetch it."""
+    pictures, held, loose = [], {}, []
+    text = mail_text(message, pictures)
+    for part in message.walk():
+        if part.get_content_maintype() == "image" and not part.is_multipart():
+            one = {"data": part.get_payload(decode=True) or b"", "width": None}
+            name = header(part, "Content-ID").strip("<> ")
+            held[name] = one
+            if part.get_content_disposition() != "attachment":
+                loose.append(one)
+    for one in pictures:
+        kind, _, rest = one["source"].partition(":")
+        if kind.lower() == "cid":
+            known = held.get(unquote(rest))
+            one["data"] = known["data"] if known else b""
+            loose = [other for other in loose if other is not known]
+        elif kind.lower() == "data":
+            about, _, data = rest.partition(",")
+            try:
+                one["data"] = base64.b64decode(data + "==") if about.lower().endswith(";base64") else b""
+            except ValueError:
+                one["data"] = b""
+    # Pictures between the texts that no text speaks of.
+    for one in loose[:max(0, courier_pictures.MOST - len(pictures))]:
+        text += "\n" + PICTURE_MARK.format(len(pictures))
+        pictures.append(one)
+    return text, pictures
 
 
 def attachments(message):
@@ -1322,12 +1382,29 @@ class Mail(Worker):
             answer = address_in(message, "Reply-To")[1] or address_in(message, "From")[1]
             identifier = message_ids(message, "message-id")[:1]
             thread = message_ids(message, "references") + identifier
-            reply = {"to": answer or mail["address"], "id": "".join(identifier),
+            reply = {"to": answer or mail["address"], "id": "".join(identifier), "pictures": bool(mail_pictures(message)[1]),
                      "references": " ".join(thread[:1] + thread[1:][-20:])}
             GLib.idle_add(self.courier.mail_opened, mail["id"], body, json.dumps(reply), files[:MAX_FILES])
             checked(server.uid("STORE", str(mail["uid"]), "+FLAGS", r"(\Seen)"))
         finally:
             self.leave(server)
+
+    def load_pictures(self, mail):
+        server = self.account(mail["account"]).imap()
+        try:
+            self.enter(server, mail, readonly=True)
+            text, pictures = mail_pictures(self.fetch(server, mail))
+        finally:
+            self.leave(server)
+        found = courier_pictures.fetch([one["source"] for one in pictures if "data" not in one])
+        for one in pictures:
+            one.setdefault("data", found.get(one.get("source")))
+        sizes, data = courier_pictures.points([one["data"] for one in pictures]) if pictures else ([], b"")
+        for one, size in zip(pictures, sizes):
+            if size:
+                size["shown"] = one["width"] or size.pop("natural")
+        missing = sum(size is None for size in sizes)
+        GLib.idle_add(self.courier.pictures_loaded, mail["id"], text, sizes, missing, data)
 
     def save_file(self, mail, file):
         server = self.account(mail["account"]).imap()
@@ -1858,10 +1935,29 @@ class Courier:
         except ValueError as error:  # It left the inbox while it was fetched.
             return self.mail_unopened(identifier, str(error))
         reply = json.loads(mail["reply"] or "{}")
+        # Of an email that was opened with an earlier version, nobody knows.
+        pictures = reply.get("pictures", True)
+        always = bool(self.store.rows("SELECT 1 FROM picture_senders WHERE address = ?", mail["address"].lower()))
+        loads = pictures and always and not self.keyring_locked and self.mail is not None
+        if loads:
+            self.load_pictures(mail)
         self.emit({"event": "mail", "id": mail["id"], "body": mail["body"],
+                   "pictures": pictures, "always": always, "loading": loads,
                    "reply_to": reply.get("to", mail["address"]),
                    "files": [{"name": file["name"], "size": file["size"]}
                              for file in self.store.files(identifier)]})
+
+    def load_pictures(self, mail):
+        """Ends in one event `mail_pictures`, with the points of all the pictures after it."""
+        self.need_mail().do(self.mail.load_pictures, mail, failed=lambda message: self.emit(
+            {"event": "mail_pictures", "id": mail["id"], "problem": message, "bytes": 0}))
+
+    def pictures_loaded(self, identifier, text, sizes, missing, data):
+        self.emit({"event": "mail_pictures", "id": identifier, "body": text, "pictures": sizes, "missing": missing,
+                   "bytes": len(data)})
+        if data:
+            self.output.buffer.write(data)
+            self.output.flush()
 
     def mail_deleted(self, identifier):
         self.store.run("DELETE FROM mails WHERE id = ?", identifier)
@@ -1954,6 +2050,11 @@ class Courier:
             self.changed()
         elif action == "open_mail":
             self.open_mail(request["id"])
+        elif action == "load_pictures":
+            self.load_pictures(self.stored_mail(request["id"]))
+        elif action == "always_pictures":
+            change = "INSERT OR IGNORE INTO picture_senders VALUES(?)" if request["on"] else "DELETE FROM picture_senders WHERE address = ?"
+            self.store.run(change, self.stored_mail(request["id"])["address"].lower())
         elif action == "delete_mail":
             self.need_mail().do(self.mail.delete, self.stored_mail(request["id"]))
         elif action == "send_mail":

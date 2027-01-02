@@ -144,6 +144,8 @@ struct SignIn {
 }
 
 pub struct Settings {
+    /// A field that waits for the cursor, as its page was opened to write into it.
+    wants_keyboard: Option<&'static [LiveId]>,
     service: Service,
     radios: Service,
     open: bool,
@@ -197,6 +199,7 @@ impl Default for Settings {
             retype: false,
             servers: false,
             signing: None,
+            wants_keyboard: None,
             power: None,
             percentage: false,
             sure: None,
@@ -271,6 +274,11 @@ impl Settings {
         self.steps = vec![page.unwrap_or(Page::Main)];
         self.turn_page();
         self.tell_page();
+    }
+
+    /// The field of a page that was opened to write into. It gets the cursor and the keyboard by itself.
+    pub fn take_wants_keyboard(&mut self) -> Option<&'static [LiveId]> {
+        self.wants_keyboard.take()
     }
 
     pub fn open(&mut self, cx: &mut Cx, ui: &WidgetRef) {
@@ -368,6 +376,10 @@ impl Settings {
         self.steps.push(page);
         self.tell_page();
         self.show(cx, ui, Place::Top);
+        // Cities are chosen from a list, which the keyboard would cover.
+        let first = self.layout().fields.first().map(|(field, _)| *field).filter(|field| *field != Field::Words);
+        let first = FIELDS.iter().find(|(field, ..)| Some(*field) == first).map(|(_, id, _)| *id);
+        self.wants_keyboard = first.filter(|id| ui.text_input(cx, id).text().is_empty());
     }
 
     /// Goes back one page. Returns false if there was none to leave.

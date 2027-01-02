@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.parse
 
 SERVICE = Path(__file__).with_name("compass-service.py")
@@ -634,6 +635,7 @@ class Messages:
     def __init__(self, offered=True, refused=()):
         self.mine, self.theirs = socket.socketpair()
         self.offered, self.refused, self.queue, self.asked = offered, refused, [], []
+        self.orbits, self.trouble = (315964800, 0), 0
 
     def fileno(self):
         return self.mine.fileno()
@@ -660,6 +662,10 @@ class Messages:
         self.put(qmi.encode(qmi.RESPONSE, number, message, qmi.field(2, "HH", refused, 3 if refused else 0)), address)
         if message == 0x3A:
             self.put(qmi.encode(qmi.INDICATION, 0, message, qmi.field(1, "I", 0)), address)
+        elif message == 0x37:
+            self.put(qmi.encode(qmi.INDICATION, 0, message, qmi.field(1, "I", 0), qmi.field(0x10, "QH", *self.orbits)), address)
+        elif message == 0xA7:
+            self.put(qmi.encode(qmi.INDICATION, 0, message, qmi.field(1, "I", self.trouble)), address)
 
     def recvfrom(self, _):
         self.mine.recv(1)
@@ -675,6 +681,125 @@ class Messages:
     def close(self):
         self.mine.close()
         self.theirs.close()
+
+
+class NearbyTest(unittest.TestCase):
+    """Where the phone is, from the Wi-Fi networks around it. The networks are made up."""
+
+    def points(self, *names, seen=100):
+        return [{"Ssid": list(name.encode()), "HwAddress": f"00:11:22:33:44:{number:02X}", "Strength": 60 - number,
+                 "Frequency": 2412, "LastSeen": seen} for number, name in enumerate(names)]
+
+    def setUp(self):
+        self.places = []
+        test = self
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                test.places.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                known = len(test.places) < 3
+                answer = json.dumps({"location": {"lat": 52.5, "lng": 5.25}, "accuracy": 24.06} if known else {}).encode()
+                self.send_response(200 if known else 404)
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def do_GET(self):
+                test.places.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"\1" * 5000)
+
+            def log_message(self, *_):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_port}"
+        for name, value in (("NEARBY", self.base), ("ORBITS", f"{self.base}/orbits")):
+            change = patch.object(compass, name, value)
+            change.start()
+            self.addCleanup(change.stop)
+
+    def test_only_networks_that_may_be_used_are_used(self):
+        points = self.points("one", "two_nomap", "", "three", "four_optout_nomap")
+        points[3]["HwAddress"] = "02:11:22:33:44:55"
+        self.assertEqual(compass.usable(points, 150), [
+            {"macAddress": "00:11:22:33:44:00", "signalStrength": -60, "frequency": 2412}])
+        self.assertEqual(compass.usable(points, 300), [])
+
+    def test_nobody_is_asked_twice_about_the_same_place(self):
+        nearby = compass.Nearby()
+        networks = self.points("a", "b", "c", "d", "e")
+        with patch.object(compass, "networks", lambda: compass.usable(networks, 100)):
+            place = {"lat": 52.5, "lon": 5.25, "accuracy": 24.1}
+            self.assertEqual(nearby.find(), place)
+            del networks[4]
+            self.assertEqual(nearby.find(), place)
+            self.assertEqual(len(self.places), 1)
+            self.assertEqual(self.places[0]["fallbacks"], {"ipf": False, "lacf": False})
+            self.assertEqual(len(self.places[0]["wifiAccessPoints"]), 5)
+            self.assertNotIn("ssid", str(self.places[0]).lower())
+            networks[2:] = []
+            del networks[1]
+            self.assertIsNone(nearby.find())
+            self.assertEqual(len(self.places), 1)
+            for number, found in ((1, place), (2, None), (2, None)):
+                networks[:] = self.points("a", "b")
+                for point in networks:
+                    point["HwAddress"] = point["HwAddress"].replace("00:11", f"00:1{number}", 1).replace("22:", f"2{number}:")
+                self.assertEqual(nearby.find(), found)
+            self.assertEqual(len(self.places), 3)
+
+    def follow(self, source, **how):
+        """Runs the position with a receiver, and returns what the shell is told."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        told = queue.Queue()
+        networks = patch.object(compass, "networks", lambda: compass.usable(self.points("a", "b"), 100))
+        networks.start()
+        self.addCleanup(networks.stop)
+        change = patch.object(compass, "receiver", source)
+        change.start()
+        self.addCleanup(change.stop)
+        position = compass.Position(told.put, Path(folder.name))
+        self.addCleanup(position.close)
+        position.set(True, **how)
+        return position, told
+
+    def test_the_networks_help_until_the_satellites_are_found(self):
+        modem = Messages()
+        position, told = self.follow(lambda: compass.Satellites(modem), live=True, rough=True)
+        while (event := told.get(timeout=5))["event"] != "fix":
+            pass
+        self.assertEqual(event, {"event": "fix", "rough": True, "lat": 52.5, "lon": 5.25, "accuracy": 24.1})
+        time.sleep(1.5)
+        messages = [message for message, _ in modem.asked]
+        self.assertEqual((messages.count(0x39), messages.count(0xA7)), (1, 5))
+        modem.place(5.0)
+        while "rough" in (event := told.get(timeout=5)):
+            pass
+        self.assertEqual(event["accuracy"], 5.0)
+        position.close()
+
+    def test_without_a_receiver_the_networks_remain(self):
+        def missing():
+            raise compass.Problem("No satellite receiver was found.")
+        position, told = self.follow(missing, live=True, rough=True)
+        while (event := told.get(timeout=8))["event"] != "fix":
+            pass
+        self.assertTrue(event["rough"])
+
+    def test_nobody_is_asked_without_leave(self):
+        for how in ({"live": False, "rough": True}, {"live": True, "rough": False}):
+            modem = Messages()
+            position, told = self.follow(lambda: compass.Satellites(modem), **how)
+            self.assertEqual(told.get(timeout=3)["event"], "position")
+            time.sleep(1.5)
+            position.close()
+            self.assertTrue(told.empty())
+        self.assertEqual(self.places, ["/orbits"])
 
 
 class SatellitesTest(unittest.TestCase):
@@ -721,6 +846,29 @@ class SatellitesTest(unittest.TestCase):
         self.modem.directory(compass.Satellites.DEL_SERVER)
         with self.assertRaises(OSError):
             self.satellites.read()
+
+    def test_it_is_told_where_the_satellites_will_be(self):
+        data = bytes(range(256)) * 10
+        self.satellites.learn_orbits(data)
+        parts = [fields for message, fields in self.modem.asked if message == 0xA7]
+        self.assertEqual([struct.unpack("<IHH", part[1] + part[2] + part[3]) for part in parts],
+                         [(2560, 3, 1), (2560, 3, 2), (2560, 3, 3)])
+        self.assertEqual(b"".join(part[4][2:] for part in parts), data)
+        self.assertEqual(qmi.number(parts[2][4], 2), 512)
+        # It knows them now.
+        self.modem.asked.clear()
+        self.modem.orbits = int(time.time()) - 60, 168
+        self.satellites.learn_orbits(data)
+        self.assertEqual([message for message, _ in self.modem.asked], [0x37])
+        self.modem.orbits, self.modem.trouble = (int(time.time()) - 3 * 86400, 168), 5
+        with self.assertRaisesRegex(OSError, "part 1 of the orbits was refused with error 5"):
+            self.satellites.learn_orbits(data)
+
+    def test_it_is_told_roughly_where_it_is(self):
+        self.satellites.learn_place({"lat": 52.5, "lon": 5.25, "accuracy": 30.0})
+        message, fields = self.modem.asked[-1]
+        self.assertEqual((message, *struct.unpack("<dd", fields[0x10] + fields[0x11]), *struct.unpack("<f", fields[0x12])),
+                         (0x39, 52.5, 5.25, 100.0))
 
     def test_a_refusal_is_told_and_the_time_is_optional(self):
         compass.Satellites(Messages(refused=[0x38])).port.close()

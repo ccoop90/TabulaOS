@@ -11,7 +11,6 @@ The results are in /var/log/tabula-self-test.log and /var/log/tabula-self-test/.
 """
 import fcntl
 import hashlib
-import json
 import os
 from pathlib import Path
 import random
@@ -31,7 +30,6 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf
 
 RESULTS = Path("/var/log/tabula-self-test")
-DATA = Path("/home/mobile/.local/share/mobile-os-shell")
 TOUCHSCREEN = "/dev/input/tabula-touch"
 TRACING = Path("/sys/kernel/tracing")
 PANEL_EVENTS = TRACING / "events/sde/sde_evtlog/enable"
@@ -45,13 +43,13 @@ SLOT, X, Y, TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
 
 # Pixels on the 1440x3168 panel.
 HOME_KEY = (952, 3090)
-ALL_APPS = (720, 2880)
-TILE_COLUMNS = (260, 720, 1180)
-TILE_ROWS = (1334, 1560, 1790, 2016, 2246)
-
-# The order Home starts with; it then sorts by use. See HOME_APPS in main.rs.
-APPS = ["courier", "browser", "camera", "photos", "maps", "music", "chronos",
-        "weather", "files", "notes", "calculator", "settings", "almanac"]
+# Where each app is on Home, in the order of main.rs, and how far Home is moved up for it. Remus is not
+# opened, as it may ask for a password that holds every other touch.
+HOME = {
+    "courier": (0, 300, 1250), "weather": (0, 300, 2000), "music": (0, 1000, 2000), "settings": (0, 300, 2880),
+    "browser": (1300, 300, 2250), "almanac": (1300, 1060, 2250), "notes": (1300, 300, 2700),
+    "maps": (2100, 300, 1120), "chronos": (2100, 300, 1480), "calculator": (2100, 1060, 1480),
+    "photos": (2100, 300, 2200), "files": (2100, 300, 2760)}
 
 
 def report(message):
@@ -155,24 +153,16 @@ def settle(limit):
     return picture, float("inf")
 
 
-def usage_order():
-    try:
-        counts = json.loads((DATA / "state" / "app-usage.txt").read_text())
-    except (OSError, ValueError):
-        counts = {}
-    return sorted(APPS, key=lambda app: -counts.get(app, 0))
-
-
 def chosen_apps():
     """The apps to open in this run. A wrong name must not end it."""
     wanted = os.environ.get("TABULA_SELF_TEST", "1")
     if wanted == "1":
-        return APPS
+        return list(HOME)
     names = wanted.split(",")
     for name in names:
-        if name not in APPS:
+        if name not in HOME:
             report(f"{name}: SKIPPED, Home has no app of this name")
-    return [name for name in names if name in APPS]
+    return [name for name in names if name in HOME]
 
 
 def go_home(finger):
@@ -182,20 +172,18 @@ def go_home(finger):
     report(f"home: back after {drawn - tapped:.1f} s")
 
 
-def open_all_apps(finger):
-    """Opens the app list, which is below the end of Home, and scrolls to its end.
-
-    Returns how long the list took to appear.
-    """
-    finger.drag(720, 2500, 700)
-    settle(30)
-    tapped = time.monotonic()
-    finger.tap(*ALL_APPS)
-    _, drawn = settle(30)
-    for _ in range(2):
-        finger.drag(720, 2500, 700)
+def show_app(finger, app):
+    """Scrolls Home from its beginning to the slate of an app. Returns where that is."""
+    for _ in range(3):
+        finger.drag(720, 1100, 2900)
         settle(30)
-    return drawn - tapped
+    far, x, y = HOME[app]
+    if far:
+        finger.drag(720, 2900, 2900 - min(far, 1800))
+        if far > 1800:
+            finger.drag(720, 2900, 1100)
+        settle(30)
+    return x, y
 
 
 def open_app(finger, app, tap):
@@ -290,10 +278,7 @@ def run():
     check_panel(finger)
     settle(30)
     for app in chosen_apps():
-        report(f"app list: drawn after {open_all_apps(finger):.1f} s")
-        slot = usage_order().index(app)
-        tile = (TILE_COLUMNS[slot % 3], TILE_ROWS[slot // 3])
-        open_app(finger, app, tile)
+        open_app(finger, app, show_app(finger, app))
         go_home(finger)
     save("home-after")
     check_network()

@@ -8,6 +8,7 @@ from pathlib import Path
 import resource
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import threading
 import time
 import unittest
 from unittest.mock import DEFAULT, Mock, patch
+import zlib
 
 import gi
 gi.require_version("Gio", "2.0")
@@ -900,6 +902,16 @@ class FakeSmtp(threading.Thread):
                         command, b"250 ok"))
 
 
+def png(width, height, color):
+    def part(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+    return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + part(
+        b"IDAT", zlib.compress((b"\0" + bytes(color) * width) * height)) + part(b"IEND", b"")
+
+
+PICTURE = png(40, 30, (1, 2, 3))
+
+
 class MailTests(unittest.TestCase):
     def setUp(self):
         self.server = FakeImap({
@@ -972,8 +984,23 @@ class MailTests(unittest.TestCase):
         self.mail.open({"id": 1, "account": "a", "uid": 4, "address": "dana@example.com"})
         identifier, body, reply, files = self.heard("mail_opened")
         self.assertEqual((identifier, body, files), (1, "See you there.", []))
-        self.assertEqual(json.loads(reply), {"to": "dana@example.com", "id": "<1@x>", "references": "<1@x>"})
+        self.assertEqual(json.loads(reply), {"to": "dana@example.com", "id": "<1@x>", "references": "<1@x>",
+                                             "pictures": False})
         self.assertTrue(self.mail.inbox(self.account)[1][0]["seen"])
+
+    def test_pictures_come_with_their_places_in_the_text(self):
+        self.server.mails[4][0] = (
+            b"Content-Type: multipart/related; boundary=b\n\n--b\nContent-Type: text/html\n\n"
+            b"<p>One</p><img src='cid:lamp' width=300><p>Two</p><img src='https://example.com/gone.png'>"
+            b"\n--b\nContent-Type: image/png\nContent-ID: <lamp>\nContent-Transfer-Encoding: base64\n\n"
+            + base64.b64encode(PICTURE) + b"\n--b--\n")
+        with patch.object(courier.courier_pictures, "fetch", return_value={}) as fetch:
+            self.mail.load_pictures({"id": 1, "account": "a", "uid": 4})
+        fetch.assert_called_once_with(["https://example.com/gone.png"])
+        identifier, text, sizes, missing, data = self.heard("pictures_loaded")
+        self.assertEqual((identifier, text, missing), (1, "One\n\n\ufffc0\ufffc\n\nTwo\n\n\ufffc1\ufffc", 1))
+        self.assertEqual(sizes, [{"width": 40, "height": 30, "natural": 40, "shown": 300}, None])
+        self.assertEqual(data, bytes((3, 2, 1, 255)) * 1200)
 
     def test_deleted_mail_goes_to_trash_and_does_not_come_back(self):
         self.mail.delete({"id": 1, "account": "a", "uid": 4})
@@ -1021,7 +1048,7 @@ class MailTests(unittest.TestCase):
             self.mail.open({"id": 1, "account": "a", "uid": 9, "address": "x"})
             _, body, reply, _ = self.heard("mail_opened")
             self.assertEqual((body, json.loads(reply)), (
-                "Hello", {"to": "lee@example.com", "id": kept, "references": kept}), identifier)
+                "Hello", {"to": "lee@example.com", "id": kept, "references": kept, "pictures": False}), identifier)
 
     def test_of_many_attachments_the_first_are_listed(self):
         self.server.mails[9][0] = b"Content-Type: multipart/mixed; boundary=B\n\n--B\n\nHello\n" + \
@@ -1205,6 +1232,40 @@ class PlainTests(unittest.TestCase):
             b"<p>Caf&eacute;  <b>one</b></p><img src='http://t.example/p.gif'><script>no()</script>"
             b"<a href='http://evil.example/'>my bank</a>", policy=courier.email.policy.default)
         self.assertEqual(courier.mail_text(message), "Caf\u00e9 one\nmy bank <http://evil.example/>")
+
+    def test_pictures_are_known_before_any_is_fetched(self):
+        def found(html, kind="text/html"):
+            message = courier.email.message_from_string(f"Content-Type: {kind}\n\n{html}", policy=courier.READING)
+            text, pictures = courier.mail_pictures(message)
+            return text, [one.get("data", one.get("source")) for one in pictures]
+        mark = courier.PICTURE_MARK.format
+        self.assertEqual(found("<a href='https://shop.example/x'><img src='http://a.example/b.png'></a>Hello"),
+                         (f"{mark(0)}\nHello", ["http://a.example/b.png"]))
+        # What counts readers, and signs between words.
+        self.assertEqual(found("Hi<img src='https://a.example/t' width=1 height='1'>"), ("Hi", []))
+        self.assertEqual(found("Hi <img src='https://a.example/s.png' style='width:16px' alt=':-)'>"), ("Hi :-)", []))
+        self.assertEqual(found("<img src='data:image/gif;base64,R0lG'>"), (mark(0), [b"GIF"]))
+        self.assertEqual(found("<img src='file:///etc/passwd'><img src='cid:none'><img>"), (mark(0), [b""]))
+        self.assertEqual(found("<img src='https://a.example/x.png'>", "text/plain")[1], [])
+        both = ("\n--b\nContent-Type: text/plain\n\nPlain\n--b\nContent-Type: text/html\n\n"
+                "<img src='https://a.example/x.png'>Rich\n--b--\n")
+        self.assertEqual(found(both, "multipart/alternative; boundary=b"), (f"{mark(0)}\nRich", ["https://a.example/x.png"]))
+        loose = "\n--b\nContent-Type: text/plain\n\nLook\n--b\nContent-Type: image/png\n\nPNG\n--b--\n"
+        self.assertEqual(found(loose, "multipart/mixed; boundary=b"), (f"Look\n{mark(0)}", [b"PNG"]))
+
+    def test_pictures_are_read_apart_and_bad_ones_do_no_harm(self):
+        found, data = courier.courier_pictures.points([b"no picture", PICTURE, None, png(1, 1, (0, 0, 0)), png(3000, 10, (9, 9, 9))])
+        self.assertEqual(found, [None, {"width": 40, "height": 30, "natural": 40}, None, False,
+                                 {"width": 1080, "height": 3, "natural": 3000}])
+        self.assertEqual(len(data), 4 * (1200 + 1080 * 3))
+
+    def test_an_email_cannot_reach_into_the_network_at_home(self):
+        pictures = courier.courier_pictures
+        for address in ("https://127.0.0.1/a", "https://localhost/a", "https://192.168.1.1/a", "https://[::1]/a",
+                        "https://10.0.0.1:8080/a", "ftp://example.com/a", "https://me:secret@example.com/a", "https:///a"):
+            with patch.object(pictures.socket, "socket", side_effect=AssertionError(address)):
+                self.assertEqual(pictures.fetch([address]), {}, address)
+        self.assertEqual(pictures.secure("http://example.com/a b?c=\u00e9"), "https://example.com/a%20b?c=%C3%A9")
 
     def test_html_mail_without_an_end_of_head_is_still_shown(self):
         message = courier.email.message_from_bytes(
@@ -1472,6 +1533,31 @@ class PlainTests(unittest.TestCase):
         with patch.object(user, "emit") as emit:
             user.mail_opened(one, "Hello", "{}", [])
         emit.assert_called_once_with(*unopened(one, "This email is no longer in the inbox."))
+
+    def test_pictures_load_by_themselves_for_chosen_senders_only(self):
+        user, ask = self.requests(None)
+        user.mail, user.keyring_locked = Mock(), False
+        user.store.update_mailbox("a", "1", [
+            {"uid": 1, "name": "A", "address": "A@b", "subject": "S", "at": 1, "seen": True}], [1])
+        one = user.store.mails()[0]["id"]
+        user.store.keep_mail(one, "Hello", '{"to": "a@b", "pictures": true}', [])
+
+        def opened():
+            user.mail.do.reset_mock()
+            told = ask(do="open_mail", id=one)[0]
+            self.assertEqual(user.mail.do.called, told["loading"])
+            return told["pictures"], told["always"], told["loading"]
+        self.assertEqual(opened(), (True, False, False))
+        ask(do="always_pictures", id=one, on=True)
+        self.assertEqual(opened(), (True, True, True))
+        user.keyring_locked = True
+        self.assertEqual(opened(), (True, True, False))
+        user.keyring_locked = False
+        ask(do="always_pictures", id=one, on=False)
+        self.assertEqual(opened(), (True, False, False))
+        self.assertEqual(ask(do="load_pictures", id=one), [])
+        user.mail.do.call_args.kwargs["failed"]("No.")
+        self.assertEqual(json.loads(user.output.getvalue()), {"event": "mail_pictures", "id": one, "problem": "No.", "bytes": 0})
 
     def test_what_nobody_can_see_in_courier_is_told_by_a_notification(self):
         user, ask = self.requests(None)

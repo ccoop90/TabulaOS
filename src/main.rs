@@ -1,7 +1,6 @@
 pub use makepad_widgets;
 use makepad_widgets::*;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -78,42 +77,8 @@ fn main() {
     program::app_main();
 }
 
-const HOME_APPS: [(&str, &str, &str); 13] = [
-    ("courier", "Courier", "COURIER"),
-    ("browser", "Beacon", "BEACON"),
-    ("camera", "Camera", "CAMERA"),
-    ("photos", "Vision", "VISION"),
-    ("maps", "Compass", "COMPASS"),
-    ("music", "Zephyr", "ZEPHYR"),
-    ("chronos", "Chronos", "CHRONOS"),
-    ("weather", "Cumulo", "CUMULO"),
-    ("files", "Citadel", "CITADEL"),
-    ("notes", "Folio", "FOLIO"),
-    ("calculator", "Abacus", "ABACUS"),
-    ("settings", "Settings", "SETTINGS"),
-    ("almanac", "Almanac", "ALMANAC"),
-];
-
 /// What Home asks for to begin a note at once.
 const NEW_NOTE: &str = "new-note";
-
-fn home_app_slots() -> [&'static [LiveId]; 13] {
-    [
-        ids!(courier_button),
-        ids!(browser_button),
-        ids!(camera_button),
-        ids!(photos_button),
-        ids!(maps_button),
-        ids!(music_button),
-        ids!(chronos_button),
-        ids!(weather_button),
-        ids!(files_button),
-        ids!(notes_button),
-        ids!(calculator_button),
-        ids!(settings_button),
-        ids!(almanac_button),
-    ]
-}
 
 /// The pictures on the slates: how much of the line's colour each point has.
 fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 12] {
@@ -131,43 +96,6 @@ fn slate_icons() -> [(&'static [LiveId], &'static [u8]); 12] {
         (ids!(vision_icon), include_bytes!("icons/vision.png")),
         (ids!(zephyr_icon), include_bytes!("icons/zephyr.png")),
     ]
-}
-
-#[derive(Clone, Default)]
-struct AppUsage(BTreeMap<String, u64>);
-
-impl AppUsage {
-    fn from_state(state: Option<&str>) -> Result<Self, String> {
-        match state {
-            None => Ok(Self::default()),
-            Some(value) => serde_json::from_str(value)
-                .map(|counts| Self(counts).with_chronos())
-                .map_err(|error| format!("Invalid app usage data: {error}")),
-        }
-    }
-
-    /// Chronos has taken the place of two apps, and gets what was counted for them.
-    fn with_chronos(mut self) -> Self {
-        let counts = ["calendar", "clock"].map(|old| self.0.remove(old).unwrap_or(0));
-        let count = counts.into_iter().fold(0, u64::saturating_add);
-        if count > 0 {
-            let all = self.0.entry("chronos".to_string()).or_default();
-            *all = all.saturating_add(count);
-        }
-        self
-    }
-
-    fn ordered(&self) -> Vec<(&'static str, &'static str, &'static str)> {
-        let mut apps = HOME_APPS.to_vec();
-        apps.sort_by_key(|(id, _, _)| std::cmp::Reverse(self.0.get(*id).copied().unwrap_or(0)));
-        apps
-    }
-
-    fn record(&mut self, id: &str) -> Result<(), String> {
-        let count = self.0.entry(id.to_string()).or_default();
-        *count = count.checked_add(1).ok_or("App usage count is full.")?;
-        Ok(())
-    }
 }
 
 struct ShellColors {
@@ -1301,6 +1229,11 @@ script_mod! {
                 padding: Inset{left: 12 right: 12}
                 row_title +: {padding: theme.mspace_1{top: 0 bottom: 2}}
             }
+            PictureRow := View{
+                width: Fill height: Fit
+                padding: Inset{left: 12 right: 12 top: 4 bottom: 4}
+                row_picture := Image{}
+            }
             PassageRow := SlateLines{
                 padding: Inset{left: 12 right: 12 top: 7 bottom: 7}
                 row_title +: {draw_text +: {text_style: theme.font_regular{font_size: 13 line_spacing: 1.3}}}
@@ -1574,6 +1507,7 @@ script_mod! {
                                 visible: false
                                 width: Fill height: 48 flow: Right spacing: 8
                                 courier_delete := SlateControl{height: Fill text: "DELETE" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
+                                courier_pictures := SlateControl{height: Fill text: "LOAD IMAGES" draw_text +: {text_style: theme.font_bold{font_size: 12}}}
                                 courier_reply := SlatePrimary{text: "REPLY"}
                             }
                             courier_write_actions := View{
@@ -2758,6 +2692,21 @@ script_mod! {
                                 compass_later := SlateControl{width: 64 height: Fill text: "+" draw_text +: {text_style: theme.font_regular{font_size: 18}}}
                             }
                             compass_note := SlateNote{margin: Inset{top: 6 bottom: 6} max_lines: 5 text_overflow: Ellipsis}
+                            compass_nearby_offer := View{
+                                visible: false
+                                width: Fill height: Fit flow: Down spacing: 6
+                                padding: Inset{top: 6 bottom: 8}
+                                Label{
+                                    width: Fill height: Fit max_lines: 8
+                                    text: "The satellites are hard to hear indoors. The Wi-Fi networks nearby can tell where you are, too. beaconDB, a free public service, is then told their addresses and how strong they are, but not their names or who you are."
+                                    draw_text +: {color: ShellText text_style: theme.font_regular{font_size: 12}}
+                                }
+                                View{
+                                    width: Fill height: 48 flow: Right spacing: 4
+                                    compass_nearby_yes := SlatePrimary{height: Fill text: "FIND ME BY WI-FI"}
+                                    compass_nearby_no := SlateControl{width: 120 height: Fill text: "NO"}
+                                }
+                            }
                             compass_banner := View{
                                 visible: false
                                 width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 12
@@ -2952,6 +2901,7 @@ script_mod! {
                                 width: Fill height: Fill flow: Down spacing: 4
                                 padding: Inset{top: 8 bottom: 8}
                                 compass_online := SlateControl{height: 48 text: "LIVE MAP AND SEARCH: ON"}
+                                compass_nearby := SlateControl{height: 48 text: "FIND ME BY WI-FI TOO: OFF"}
                                 compass_maps := SlateControl{height: 48 text: "REGIONS FOR OFFLINE USE"}
                                 compass_parked := SlateControl{height: 48 text: "I PARKED HERE"}
                                 compass_traffic := SlateControl{height: 48 text: "LIVE TRAFFIC: OFF"}
@@ -2963,6 +2913,8 @@ script_mod! {
                                 Label{
                                     width: Fill height: Fit padding: Inset{top: 12} max_lines: 20
                                     text: "The live map asks servers, as any map app does. OpenFreeMap learns which part of the map you look at, Photon what you search for and roughly where, Overpass which place you tap, FOSSGIS where a way begins and ends, and Transitous the same for a journey by public transport. They also see your internet address, and Transitous gets the address of this project, as its volunteers ask for a contact. Live traffic is off until you enter a key, and then tells TomTom the way that you drive.
+
+So that satellites are found sooner and indoors, Compass gets a file once a day from Qualcomm, who made the receiver. It is the same for everybody. With FIND ME BY WI-FI TOO on, beaconDB is told which Wi-Fi networks are around the phone whenever Compass looks for you and the satellites cannot be heard.
 
 Parts of the map that you have seen stay on this phone, so that they are there without a connection. Your exact position and what you searched for are never written down.
 
@@ -3247,6 +3199,8 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
                                 clip_y: true
                                 scroll_bars.scroll_bar_y.show_handle: false
                                 scroll_bars.scroll_bar_y.mouse_drag_children: true
+                                // A list that still creeps to its rest takes a tap as the wish to stop it.
+                                scroll_bars.scroll_bar_y.flick_scroll_minimum: 0.8
                                 utility_status := Label{
                                     width: Fill
                                     height: Fit
@@ -3363,34 +3317,6 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
                                         slate_citadel := PassiveSlate{width: Fill height: Fill text: "CITADEL\nFiles"}
                                         IconPlace{citadel_icon := SlateIcon{width: 112 height: 112}}
                                     }
-                                    slate_all_apps := PassiveSlate{height: 56 text: "ALL APPS  →"}
-                                }
-                                app_tiles := View{visible: false width: Fill height: Fit flow: Down spacing: 8
-                                View{width: Fill height: 68 flow: Right spacing: 12
-                                    courier_button := UtilityTile{text: "COURIER"}
-                                    browser_button := UtilityTile{text: "BEACON"}
-                                    camera_button := UtilityTile{text: "CAMERA"}
-                                }
-                                View{width: Fill height: 68 flow: Right spacing: 12
-                                    photos_button := UtilityTile{text: "VISION"}
-                                    maps_button := UtilityTile{text: "COMPASS"}
-                                    music_button := UtilityTile{text: "ZEPHYR"}
-                                }
-                                View{width: Fill height: 68 flow: Right spacing: 12
-                                    chronos_button := UtilityTile{text: "CHRONOS"}
-                                    weather_button := UtilityTile{text: "CUMULO"}
-                                    files_button := UtilityTile{text: "CITADEL"}
-                                }
-                                View{width: Fill height: 68 flow: Right spacing: 12
-                                    notes_button := UtilityTile{text: "FOLIO"}
-                                    calculator_button := UtilityTile{text: "ABACUS"}
-                                    settings_button := UtilityTile{text: "SETTINGS"}
-                                }
-                                View{width: Fill height: 68 flow: Right spacing: 12
-                                    almanac_button := UtilityTile{text: "ALMANAC"}
-                                    View{width: Fill height: Fill}
-                                    View{width: Fill height: Fill}
-                                }
                                 }
                             }
                         }
@@ -3417,12 +3343,8 @@ Map data © OpenStreetMap contributors, under the Open Database License; mistake
     }
 }
 
-struct AppsReveal {
-    frame: NextFrame,
-    target: f64,
-    closed_height: f64,
-    attempts: u8,
-}
+/// Which field of the page.
+type FieldId = &'static [LiveId];
 
 #[derive(Script, ScriptHook)]
 pub struct App {
@@ -3434,8 +3356,9 @@ pub struct App {
     keyboard: InputState,
     #[rust]
     keyboard_tick: Option<Timer>,
+    /// A field of a page that has just been opened. It can only get the cursor once it is on screen.
     #[rust]
-    apps_reveal: Option<AppsReveal>,
+    waiting_field: Option<FieldId>,
     #[rust]
     press: Press,
     #[rust]
@@ -3454,9 +3377,6 @@ pub struct App {
     chronos: Chronos,
     #[rust]
     abacus: Abacus,
-    #[rust]
-    /// The app on screen was asked to close then, and may refuse.
-    #[rust]
     #[rust]
     zephyr: Zephyr,
     #[rust]
@@ -3488,11 +3408,6 @@ pub struct App {
     battery_last_error: Option<String>,
     #[rust]
     battery_display: Option<(f32, battery::Band)>,
-    #[rust]
-    app_usage: Option<AppUsage>,
-    /// The apps in the order that their tiles have on screen.
-    #[rust]
-    tiles: Vec<(&'static str, &'static str, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3614,32 +3529,10 @@ impl App {
         self.store.as_ref().ok_or_else(|| "Persistent app storage is unavailable.".to_string())
     }
 
-    fn refresh_app_tiles(&mut self, cx: &mut Cx) {
-        self.tiles = self.app_usage.clone().unwrap_or_default().ordered();
-        for (slot, (_, _, label)) in home_app_slots().into_iter().zip(&self.tiles) {
-            self.ui.button(cx, slot).set_text(cx, label);
-        }
-    }
-
-    fn record_app_usage(&mut self, id: &str) -> Result<(), String> {
-        let usage = self
-            .app_usage
-            .as_ref()
-            .ok_or("App usage data is unavailable.")?;
-        let mut updated = usage.clone();
-        updated.record(id)?;
-        let serialized = serde_json::to_string(&updated.0)
-            .map_err(|error| format!("Cannot encode app usage: {error}"))?;
-        self.store()?
-            .save_state("app-usage", &serialized)
-            .map_err(|error| format!("Cannot save app usage: {error}"))?;
-        self.app_usage = Some(updated);
-        Ok(())
-    }
-
     /// Another page comes on screen. No field that is out of sight keeps the keyboard.
     fn put_keyboard_away(&mut self, cx: &mut Cx) {
         cx.set_key_focus(Area::Empty);
+        self.waiting_field = None;
         self.keyboard = InputState::default();
         self.keyboard_layout(cx);
     }
@@ -3647,11 +3540,7 @@ impl App {
     fn show_home(&mut self, cx: &mut Cx) {
         self.put_keyboard_away(cx);
         self.origins.clear();
-        self.refresh_app_tiles(cx);
-        self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, false);
         self.ui.widget(cx, ids!(home_slates)).set_visible(cx, true);
-        self.ui.button(cx, ids!(slate_all_apps)).set_text(cx, "ALL APPS  →");
-        self.apps_reveal = None;
         self.current_screen = AppScreen::Home;
         self.ui
             .widget(cx, ids!(shell_content_scroll))
@@ -3685,36 +3574,6 @@ impl App {
         self.ui.redraw(cx);
     }
 
-    /// The app list opens below the edge of the screen. Once it has been laid out,
-    /// scroll its heading to the top so its tiles can be tapped straight away.
-    fn start_apps_reveal(&mut self, cx: &mut Cx) -> Option<AppsReveal> {
-        let scroll = self.ui.view(cx, ids!(apps_scroll));
-        let extent = scroll.scroll_extent()?;
-        let heading = self.ui.widget(cx, ids!(slate_all_apps)).area().rect(cx);
-        Some(AppsReveal {
-            frame: cx.new_next_frame(),
-            target: extent.pos.y + heading.pos.y - scroll.area().rect(cx).pos.y,
-            closed_height: extent.total.y,
-            attempts: 0,
-        })
-    }
-
-    fn continue_apps_reveal(&mut self, cx: &mut Cx, event: &Event) {
-        let Some(mut reveal) = self.apps_reveal.take_if(|reveal| {
-            reveal.frame.is_event(event).is_some()
-        }) else {
-            return;
-        };
-        let scroll = self.ui.view(cx, ids!(apps_scroll));
-        if scroll.scroll_extent().is_some_and(|extent| extent.total.y > reveal.closed_height) {
-            scroll.set_scroll_pos(cx, dvec2(0.0, reveal.target));
-        } else if reveal.attempts < 30 {
-            reveal.attempts += 1;
-            reveal.frame = cx.new_next_frame();
-            self.apps_reveal = Some(reveal);
-        }
-    }
-
     fn show_workspace(&mut self, cx: &mut Cx, screen: AppScreen) {
         if screen != self.current_screen {
             self.put_keyboard_away(cx);
@@ -3744,9 +3603,6 @@ impl App {
     }
 
     fn open_zephyr(&mut self, cx: &mut Cx) {
-        if let Err(error) = self.record_app_usage("music") {
-            log!("mobile-os-shell: {error}");
-        }
         self.show_workspace(cx, AppScreen::Zephyr);
         self.zephyr.open(cx, &self.ui);
         self.ui.redraw(cx);
@@ -3820,9 +3676,6 @@ impl App {
 
     /// Opens Chronos from Home.
     fn enter_chronos(&mut self, cx: &mut Cx, entry: Entry) {
-        if let Err(error) = self.record_app_usage("chronos") {
-            log!("mobile-os-shell: {error}");
-        }
         self.origins.clear();
         self.open_chronos(cx, entry);
     }
@@ -4106,11 +3959,6 @@ impl App {
 
     /// Without a tab, Courier shows the page that it has chosen itself.
     fn open_courier(&mut self, cx: &mut Cx, tab: Option<Tab>) {
-        if tab.is_some() {
-            if let Err(error) = self.record_app_usage("courier") {
-                log!("mobile-os-shell: {error}");
-            }
-        }
         self.show_workspace(cx, AppScreen::Courier);
         self.courier.open(cx, &self.ui, tab);
         self.ui.redraw(cx);
@@ -4311,12 +4159,6 @@ impl App {
         script_apply_eval!(cx, utility_title, {draw_text.text_style.font_size: #(11.0 * scale)});
         let mut utility_status = self.ui.widget(cx, ids!(utility_status));
         script_apply_eval!(cx, utility_status, {draw_text.text_style.font_size: #(10.0 * scale)});
-
-        let grid_font = ((size.x - 72.0) / 3.0 / 14.0).clamp(8.0, 14.0);
-        for id in home_app_slots() {
-            let mut widget = self.ui.widget(cx, id);
-            script_apply_eval!(cx, widget, {draw_text.text_style.font_size: #(grid_font)});
-        }
     }
 
     fn update_clock(&mut self, cx: &mut Cx) {
@@ -4341,116 +4183,42 @@ impl App {
         }
     }
 
+    /// Opens the app of a slate.
     fn activate_utility(&mut self, cx: &mut Cx, name: &str, app_id: &str) {
         if app_id == "settings" {
-            if let Err(error) = self.record_app_usage(app_id) {
-                log!("mobile-os-shell: {error}");
-            }
-            self.enter_settings(cx, None);
-            return;
+            // It remembers by itself where it was opened from.
+            return self.enter_settings(cx, None);
         }
-        if app_id == "music" {
-            self.open_zephyr(cx);
-            return;
-        }
-        if app_id == "browser" {
-            if let Err(error) = self.record_app_usage(app_id) {
-                log!("mobile-os-shell: {error}");
-            }
-            self.origins.clear();
-            self.open_beacon(cx);
-            return;
-        }
-        if app_id == "chronos" {
-            self.enter_chronos(cx, Entry::Stay);
-            return;
-        }
-        if app_id == "files" {
-            if let Err(error) = self.record_app_usage(app_id) {
-                log!("mobile-os-shell: {error}");
-            }
-            self.origins.clear();
-            self.citadel.start(cx, &self.ui);
-            self.open_citadel(cx);
-            return;
-        }
-        if app_id == "weather" {
-            if let Err(error) = self.record_app_usage(app_id) {
-                log!("mobile-os-shell: {error}");
-            }
-            self.open_cumulo(cx);
-            return;
-        }
-        if app_id == "remus" {
-            if let Err(error) = self.record_app_usage(app_id) {
-                log!("mobile-os-shell: {error}");
-            }
-            self.origins.clear();
-            self.open_remus(cx);
-            return;
-        }
-        if app_id == "calculator" {
-            if let Err(error) = self.record_app_usage(app_id) {
-                log!("mobile-os-shell: {error}");
-            }
-            if let Err(error) = self.open_abacus(cx) {
-                self.ui.label(cx, ids!(utility_status)).set_text(cx, &format!("{name} unavailable: {error}"));
-            }
-            return;
-        }
-        if app_id == "almanac" {
-            if let Err(error) = self.record_app_usage(app_id) {
-                log!("mobile-os-shell: {error}");
-            }
-            if let Err(error) = self.open_almanac(cx) {
-                self.ui.label(cx, ids!(utility_status)).set_text(cx, &format!("{name} unavailable: {error}"));
-            }
-            return;
-        }
-        if app_id == "notes" || app_id == NEW_NOTE {
-            if let Err(error) = self.record_app_usage("notes") {
-                log!("mobile-os-shell: {error}");
-            }
-            self.origins.clear();
-            self.show_folio(cx, |folio, cx, ui| {
-                if app_id == NEW_NOTE {
-                    folio.open_new(cx, ui, folio::New::Note);
-                } else {
-                    folio.open(cx, ui);
-                }
-            });
-            return;
-        }
-        if app_id == "maps" {
-            if let Err(error) = self.record_app_usage(app_id) {
-                log!("mobile-os-shell: {error}");
-            }
-            self.origins.clear();
-            if let Err(error) = self.open_compass(cx) {
-                self.ui.label(cx, ids!(utility_status)).set_text(cx, &format!("{name} unavailable: {error}"));
-            }
-            return;
-        }
-        if app_id == "photos" || app_id == "camera" {
-            if let Err(error) = self.record_app_usage(app_id) {
-                log!("mobile-os-shell: {error}");
-            }
-            self.origins.clear();
-            let shown = self.show_vision(cx, |vision, cx, ui, data| {
-                if app_id == "camera" {
-                    vision.open_camera(cx, ui, data);
-                } else {
-                    vision.open(cx, ui, data);
+        self.origins.clear();
+        let opened = match app_id {
+            "almanac" => self.open_almanac(cx),
+            "calculator" => self.open_abacus(cx),
+            "maps" => self.open_compass(cx),
+            "photos" => self.show_vision(cx, |vision, cx, ui, data| {
+                vision.open(cx, ui, data);
+                Ok(())
+            }),
+            _ => {
+                match app_id {
+                    "browser" => self.open_beacon(cx),
+                    "chronos" => self.enter_chronos(cx, Entry::Stay),
+                    "courier" => self.open_courier(cx, Some(Tab::Inbox)),
+                    "files" => {
+                        self.citadel.start(cx, &self.ui);
+                        self.open_citadel(cx);
+                    }
+                    "music" => self.open_zephyr(cx),
+                    "notes" => self.show_folio(cx, |folio, cx, ui| folio.open(cx, ui)),
+                    NEW_NOTE => self.show_folio(cx, |folio, cx, ui| folio.open_new(cx, ui, folio::New::Note)),
+                    "remus" => self.open_remus(cx),
+                    "weather" => self.open_cumulo(cx),
+                    _ => log!("mobile-os-shell: there is no app called {app_id}"),
                 }
                 Ok(())
-            });
-            if let Err(error) = shown {
-                self.ui.label(cx, ids!(utility_status)).set_text(cx, &format!("{name} unavailable: {error}"));
             }
-            return;
-        }
-        if app_id == "courier" {
-            self.open_courier(cx, Some(Tab::Inbox));
+        };
+        if let Err(error) = opened {
+            self.ui.label(cx, ids!(utility_status)).set_text(cx, &format!("{name} unavailable: {error}"));
         }
     }
 
@@ -4611,16 +4379,6 @@ impl MatchEvent for App {
                     }
                 }
                 self.refresh_battery_preference(cx);
-                match store.read_state("app-usage")
-                    .map_err(|error| format!("Cannot read app usage: {error}"))
-                    .and_then(|state| AppUsage::from_state(state.as_deref()))
-                {
-                    Ok(usage) => self.app_usage = Some(usage),
-                    Err(error) => {
-                        log!("mobile-os-shell: {error}");
-                        self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
-                    }
-                }
                 if std::env::var_os("MOBILE_OS_FIRST_RUN").as_deref()
                     == Some(std::ffi::OsStr::new("1"))
                 {
@@ -4692,7 +4450,6 @@ impl MatchEvent for App {
             }
         }
         self.ensure_keyboard(cx);
-        self.refresh_app_tiles(cx);
         self.update_font_sizes(cx);
         self.update_clock(cx);
         self.update_battery_bar(cx);
@@ -4783,13 +4540,6 @@ impl MatchEvent for App {
             }
         }
         self.handle_keyboard_actions(cx, actions);
-        if self.ui.button(cx, ids!(slate_all_apps)).clicked(actions) {
-            let expanded = !self.ui.widget(cx, ids!(app_tiles)).visible();
-            self.ui.widget(cx, ids!(app_tiles)).set_visible(cx, expanded);
-            self.ui.button(cx, ids!(slate_all_apps)).set_text(cx,
-                if expanded { "HIDE ALL APPS  ↑" } else { "ALL APPS  →" });
-            self.apps_reveal = if expanded { self.start_apps_reveal(cx) } else { None };
-        }
         if self.ui.button(cx, ids!(slate_remus)).clicked(actions) {
             self.activate_utility(cx, "Remus", "remus");
         }
@@ -4818,13 +4568,6 @@ impl MatchEvent for App {
         if self.ui.button(cx, ids!(time_label)).clicked(actions) {
             self.enter_chronos(cx, Entry::Clocks);
         }
-
-        for (slot, (app_id, name, _)) in home_app_slots().into_iter().zip(self.tiles.clone()) {
-            if self.ui.button(cx, slot).clicked(actions) {
-                self.activate_utility(cx, name, app_id);
-                break;
-            }
-        }
     }
 }
 
@@ -4845,7 +4588,6 @@ impl AppMain for App {
                 return;
             }
         }
-        self.continue_apps_reveal(cx, event);
         let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
         let gesture = self.navigation_gestures.handle_event(event, size.x, size.y);
         if self.route_keyboard_pointer(cx, event) {
@@ -5018,6 +4760,7 @@ impl AppMain for App {
             // A call, another app or Home has taken the screen.
             self.vision.leave(cx, &self.ui);
         }
+        self.focus_waiting_field(cx);
         self.update_keys(cx);
         if matches!(
             event,
@@ -5106,6 +4849,25 @@ impl App {
         if let Err(error) = folder.and_then(|folder| self.keys.start(&folder.join("keyboard"))) {
             log!("mobile-os-shell: keyboard unavailable: {error}");
             self.ui.label(cx, ids!(utility_status)).set_text(cx, &error);
+        }
+    }
+
+    /// Gives the cursor to the field of a page that was opened to write into.
+    fn focus_waiting_field(&mut self, cx: &mut Cx) {
+        let wanted = match self.current_screen {
+            AppScreen::Chronos => self.chronos.take_wants_keyboard(),
+            AppScreen::Courier => self.courier.take_wants_keyboard(),
+            AppScreen::Remus => self.remus.take_wants_keyboard(),
+            AppScreen::Settings => self.settings.take_wants_keyboard(),
+            _ => None,
+        };
+        self.waiting_field = wanted.or(self.waiting_field);
+        let Some(field) = self.waiting_field else { return };
+        let input = self.ui.text_input(cx, field);
+        if input.area().rect(cx).size.y > 0.0 {
+            self.waiting_field = None;
+            input.take_key_focus(cx);
+            self.bring_keyboard(cx, field);
         }
     }
 
@@ -5366,25 +5128,9 @@ mod tests {
         first_run_needed,
         battery_percentage_setting, format_clock_time, format_home_clock,
         home_slate_size, shell_colors, slate_icons,
-        AppUsage, BTreeMap, Vec4, HOME_APPS,
+        Vec4,
     };
     use makepad_widgets::image_cache::ImageBuffer;
-
-    #[test]
-    fn app_usage_orders_by_confirmed_launches_and_keeps_default_ties() {
-        let mut usage = AppUsage::from_state(None).unwrap();
-        assert_eq!(usage.ordered(), HOME_APPS.to_vec());
-        usage.record("chronos").unwrap();
-        usage.record("settings").unwrap();
-        usage.record("settings").unwrap();
-        let serialized = serde_json::to_string(&usage.0).unwrap();
-        let restored = AppUsage::from_state(Some(&serialized)).unwrap();
-        let ids: Vec<_> = restored.ordered().iter().map(|app| app.0).collect();
-        assert_eq!(&ids[..4], &["settings", "chronos", "courier", "browser"]);
-        let old = AppUsage::from_state(Some("{\"calendar\":2,\"clock\":3,\"music\":4}")).unwrap();
-        assert_eq!(old.ordered()[0].0, "chronos");
-        assert_eq!(old.0, BTreeMap::from([("chronos".into(), 5), ("music".into(), 4)]));
-    }
 
     #[test]
     fn every_slate_icon_is_a_picture_with_lines_on_black() {
@@ -5397,12 +5143,6 @@ mod tests {
             assert!((0.02..0.5).contains(&share), "{id:?}: {share}");
             assert_eq!(image.data[0] & 0xff, 0, "{id:?}");
         }
-    }
-
-    #[test]
-    fn invalid_app_usage_is_not_silently_reset() {
-        assert!(AppUsage::from_state(Some("{\"calendar\":-1}")).is_err());
-        assert!(AppUsage::from_state(Some("not json")).is_err());
     }
 
     #[test]

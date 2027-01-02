@@ -261,13 +261,6 @@ impl Vision {
         self.show_frame(cx, ui);
     }
 
-    pub fn open_camera(&mut self, cx: &mut Cx, ui: &WidgetRef, data: &Path) {
-        self.begin(cx, ui, data);
-        self.look_for_files();
-        self.start_camera(cx, ui);
-        self.earlier.clear();
-    }
-
     pub fn open_file(&mut self, cx: &mut Cx, ui: &WidgetRef, data: &Path, path: &Path) -> Result<(), String> {
         if library::kind_of(path).is_none() {
             return Err("Vision cannot show this kind of file.".to_string());

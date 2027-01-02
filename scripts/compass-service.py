@@ -12,6 +12,10 @@ input and reads the same from standard output.
 A position goes to the shell: not to a file, not to the log, and other programs are not
 told of it. A server learns only what the shell asks it for. Live traffic (TomTom) gets the way that it
 is asked about, and public transport (Transitous) where a journey begins and ends.
+
+Indoors, satellites are faint. The receiver hears them all the same if it knows where they will be, which a
+file says that Qualcomm offers to every phone. If the user agrees, beaconDB tells where the Wi-Fi networks
+around the phone are.
 """
 import collections
 import contextlib
@@ -51,6 +55,11 @@ TILES = os.environ.get("TABULA_COMPASS_TILES", "https://tiles.openfreemap.org/pl
 PLACES = os.environ.get("TABULA_COMPASS_PLACES", "https://photon.komoot.io")
 TAGS = os.environ.get("TABULA_COMPASS_TAGS", "https://overpass-api.de/api/interpreter")
 WAYS = os.environ.get("TABULA_COMPASS_WAYS", "https://valhalla1.openstreetmap.de")
+# Where the satellites will be in the next seven days, as the modem reads it.
+ORBITS = os.environ.get("TABULA_COMPASS_ORBITS", "https://path1.xtracloud.net/xtra3Mgrbeji.bin")
+ORBITS_AGE = 24 * 60 * 60
+MAX_ORBITS = 200_000
+NEARBY = os.environ.get("TABULA_COMPASS_NEARBY", "https://api.beacondb.net/v1/geolocate")
 SENSORS = "/run/tabula-sensors/link"  # os/oneplus12/sensors
 AGENT = {"User-Agent": "TabulaCompass/1.0"}
 # Only Transitous wants to know whom to write to.
@@ -978,6 +987,9 @@ class Satellites:
     error = OSError
     CONTROL, NEW_SERVER, DEL_SERVER, NEW_LOOKUP = 0xFFFFFFFE, 4, 5, 10
     SERVICE, EVENTS, START, STOP, POSITION, TIME, LOCK = 16, 0x21, 0x22, 0x23, 0x24, 0x38, 0x3A
+    KNOWN_ORBITS, PLACE, ORBITS = 0x37, 0x39, 0xA7
+    PART = 1024  # bytes of the orbits at once
+    WIFI = 3
     # Who is shut out: the network, or everybody, as it is when nobody uses it.
     NETWORK, EVERYBODY = 3, 4
     FINE, GOING_ON = 0, 1
@@ -992,7 +1004,8 @@ class Satellites:
         self.qmi = qmi
         self.port = port or socket.socket(socket.AF_QIPCRTR, socket.SOCK_DGRAM)
         self.address = self.last = None
-        self.sent, self.answers, self.came, self.locked = 0, {}, 0, None
+        self.sent, self.answers, self.came, self.locked, self.results = 0, {}, 0, None, {}
+        self.gone = False
         try:
             # The directory also tells later if the service goes, such as when the modem starts anew.
             self.port.sendto(struct.pack("<5I", self.NEW_LOOKUP, self.SERVICE, 0, 0, 0),
@@ -1041,7 +1054,7 @@ class Satellites:
             if event == self.NEW_SERVER and service == self.SERVICE and port and not self.address:
                 self.address = node, port
             elif event == self.DEL_SERVER and (node, port) == self.address:
-                raise OSError("the modem's location service has gone")
+                self.gone = True
         elif tuple(sender) == self.address:
             try:
                 kind, number, message, fields = self.qmi.decode(data)
@@ -1049,6 +1062,8 @@ class Satellites:
                     self.answers[number] = fields
                 elif kind == self.qmi.INDICATION and message == self.LOCK:
                     self.locked = self.qmi.number(fields.get(1))
+                elif kind == self.qmi.INDICATION and message in (self.KNOWN_ORBITS, self.ORBITS):
+                    self.results[message] = fields
                 elif kind == self.qmi.INDICATION and message == self.POSITION:
                     if fix := self.fix(fields):
                         self.came = time.monotonic()
@@ -1072,9 +1087,38 @@ class Satellites:
             fix["heading"] = round(heading, 1) if heading is not None and speed > 0.7 else None
         return fix
 
+    def result(self, message, *fields):
+        """Asks for something that is answered when it is done."""
+        self.results.pop(message, None)
+        self.ask(message, *fields)
+        return self.wait(lambda: self.results.pop(message, None), 5, f"message {message:#x} was not carried out")
+
+    def learn_orbits(self, data):
+        """Tells the receiver where the satellites will be, unless it knows them for the next days."""
+        known = self.result(self.KNOWN_ORBITS).get(0x10, b"")
+        if len(known) == 10:
+            begin, hours = struct.unpack("<QH", known)
+            if begin <= time.time() + 3600 and begin + hours * 3600 > time.time() + 5 * ORBITS_AGE:
+                return
+        parts = [data[start:start + self.PART] for start in range(0, len(data), self.PART)]
+        for number, part in enumerate(parts, 1):
+            done = self.result(self.ORBITS, self.qmi.field(1, "I", len(data)), self.qmi.field(2, "H", len(parts)),
+                               self.qmi.field(3, "H", number), self.qmi.field(4, f"H{len(part)}s", len(part), part))
+            if problem := self.qmi.number(done.get(1, bytes(4))):
+                raise OSError(f"part {number} of the orbits was refused with error {problem}")
+
+    def learn_place(self, place):
+        """Tells the receiver roughly where it is, so that it listens for the right satellites."""
+        field = self.qmi.field
+        self.ask(self.PLACE, field(0x10, "d", place["lat"]), field(0x11, "d", place["lon"]),
+                 field(0x12, "f", max(place["accuracy"], 100)), field(0x13, "B", 95),
+                 field(0x1B, "Q", int(time.time() * 1000)), field(0x1D, "I", self.WIFI), needed=False)
+
     def read(self):
         while self.receive(0):
             pass
+        if self.gone:
+            raise OSError("the modem's location service has gone")
         return dict(self.last) if self.last and time.monotonic() - self.came < self.FRESH else None
 
     def close(self):
@@ -1207,12 +1251,122 @@ class Facing:
                 self.emit({"event": "facing", "heading": heading})
 
 
+class Orbits:
+    """The file with the orbits of the satellites. It is the same for everybody."""
+
+    def __init__(self, folder):
+        self.file = folder / "orbits.bin"
+
+    def age(self):
+        try:
+            return time.time() - self.file.stat().st_mtime
+        except OSError:
+            return math.inf
+
+    def read(self):
+        """The orbits, if they are still good."""
+        with contextlib.suppress(OSError):
+            if 0 <= self.age() < 5 * ORBITS_AGE:
+                return self.file.read_bytes()
+        return None
+
+    def renew(self):
+        """Gets today's file if there is none. Returns whether a new one came."""
+        if 0 <= self.age() < ORBITS_AGE:
+            return False
+        data = fetch(ORBITS, MAX_ORBITS)
+        if len(data) < 1000 or data[:1] != b"\1":
+            raise ValueError("this is no file with orbits")
+        part = self.file.with_suffix(".new")
+        part.write_bytes(data)
+        part.replace(self.file)
+        return True
+
+
+def networks():
+    """The Wi-Fi networks around the phone that may be used to find it, as beaconDB wants them, the strongest first."""
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    name, root = "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager"
+
+    def call(path, interface, method, arguments=None):
+        answer = bus.call_sync(name, path, interface, method, arguments, None, Gio.DBusCallFlags.NO_AUTO_START, 10_000, None)
+        return answer.unpack()
+
+    def properties(path, interface):
+        return call(path, "org.freedesktop.DBus.Properties", "GetAll", GLib.Variant("(s)", (interface,)))[0]
+    found = []
+    for device in properties(root, name)["Devices"]:
+        if properties(device, f"{name}.Device")["DeviceType"] != 2:
+            continue
+        before = properties(device, f"{name}.Device.Wireless")["LastScan"]
+        with contextlib.suppress(GLib.Error):  # It has just looked, or must not.
+            call(device, f"{name}.Device.Wireless", "RequestScan", GLib.Variant("(a{sv})", ({},)))
+            end = time.monotonic() + 8
+            while time.monotonic() < end and properties(device, f"{name}.Device.Wireless")["LastScan"] == before:
+                time.sleep(0.5)
+        for point in call(device, f"{name}.Device.Wireless", "GetAllAccessPoints")[0]:
+            with contextlib.suppress(GLib.Error):  # It is no longer heard.
+                found.append(properties(point, f"{name}.AccessPoint"))
+    return usable(found, time.clock_gettime(time.CLOCK_BOOTTIME))
+
+
+def usable(points, now):
+    """Leaves out networks that move about, are hidden, or whose owner does not want this."""
+    found = {}
+    for point in points:
+        name, address = bytes(point["Ssid"]), point["HwAddress"].lower()
+        if not name.strip(b"\0") or name.endswith(b"_nomap") or b"_optout" in name or now - point["LastSeen"] > 90:
+            continue
+        # Made up by a phone that shares its connection, or for everybody.
+        if not re.fullmatch("[0-9a-f]{2}(:[0-9a-f]{2}){5}", address) or int(address[:2], 16) & 3:
+            continue
+        # NetworkManager counts -20 dBm as 100 and -90 as 30.
+        found[address] = {"macAddress": address, "signalStrength": point["Strength"] - 120, "frequency": point["Frequency"]}
+    return sorted(found.values(), key=lambda point: -point["signalStrength"])[:20]
+
+
+class Nearby:
+    """Where the Wi-Fi networks around the phone are."""
+
+    def __init__(self):
+        self.asked, self.place, self.since = set(), None, 0
+
+    def find(self):
+        """The place, or None if nobody knows it. Whoever stays where they are is not asked about again."""
+        points = networks()
+        if len(points) < 2:  # One alone could be used to follow its owner.
+            return None
+        now = {point["macAddress"] for point in points}
+        if len(now & self.asked) * 2 > len(now | self.asked) and time.monotonic() - self.since < 1800:
+            return self.place
+        question = {"wifiAccessPoints": points, "considerIp": False, "fallbacks": {"ipf": False, "lacf": False}}
+        try:
+            answer = asked(NEARBY, question)
+            place = {"lat": float(answer["location"]["lat"]), "lon": float(answer["location"]["lng"]),
+                     "accuracy": round(max(float(answer["accuracy"]), 10), 1)}
+            good = abs(place["lat"]) <= 90 and abs(place["lon"]) <= 180 and place["accuracy"] <= 5000
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            good = False  # Nobody has been here yet.
+        self.asked, self.place, self.since = now, place if good else None, time.monotonic()
+        return self.place
+
+
 class Position:
     """Asks for the position once a second while it is wanted."""
+    # Seconds without satellites until the networks are asked, and until those are looked at again.
+    PATIENCE, LOOK = 5, 30
 
-    def __init__(self, emit):
+    def __init__(self, emit, folder):
         self.emit = emit
+        self.orbits, self.nearby = Orbits(folder), Nearby()
+        self.live = self.rough = False
+        self.place, self.fixed = None, 0
+        self.untaught, self.stirred = threading.Event(), threading.Event()
         self.wanted = threading.Event()
+        threading.Thread(target=self.help, daemon=True).start()
         self.idle = threading.Event()
         self.idle.set()
         threading.Thread(target=self.run, daemon=True).start()
@@ -1226,21 +1380,66 @@ class Position:
             finally:
                 self.idle.set()
 
+    def help(self):
+        """Gets what the receiver needs, and where the phone is as long as the receiver cannot tell."""
+        while True:
+            self.wanted.wait()
+            begun = time.monotonic()
+            try:
+                if self.live and self.orbits.renew():
+                    self.untaught.set()
+            except (OSError, Problem, ValueError, http.client.HTTPException) as error:
+                log(f"no new orbits: {type(error).__name__}")
+            while self.wanted.is_set() and time.monotonic() - begun < 3600:
+                asks = self.rough and self.live and time.monotonic() - self.fixed > self.PATIENCE
+                if asks:
+                    try:
+                        self.place = self.nearby.find()
+                    except Exception as error:  # Whatever is missing, the satellites remain.
+                        # Its words could name a network.
+                        log(f"the networks nearby did not help: {type(error).__name__}")
+                else:
+                    self.place = None
+                self.stirred.wait(self.LOOK if asks else 1)
+                self.stirred.clear()
+            self.place = None
+
+    def teach(self, source, place):
+        """Tells the receiver what makes it find the satellites sooner. Returns the place that it knows now."""
+        try:
+            if self.untaught.is_set():
+                self.untaught.clear()
+                if data := self.orbits.read():
+                    source.learn_orbits(data)
+            now = self.place
+            if now and now != place:
+                place = now
+                source.learn_place(now)
+        except (OSError, ValueError) as error:
+            log(f"the receiver does not take help: {error}")
+        return place
+
     def follow(self):
-        source, told, last = None, None, None
+        source, told, last, taught, shown = None, None, None, None, 0
         while self.wanted.is_set():
             begun = time.monotonic()
-            message = None
+            message = fix = None
             try:
                 if source is None:
                     source = receiver()
+                    taught = None
+                    self.untaught.set()
+                if hasattr(source, "learn_place"):
+                    taught = self.teach(source, taught)
                 fix = source.read()
                 if fix is None:
                     message = "Waiting for the satellites. They are seen best outdoors."
-                elif fix["clock"] != last:
-                    last = fix.pop("clock")
-                    self.emit({"event": "fix", **fix})
-                told = None if fix else told
+                else:
+                    self.fixed = time.monotonic()
+                    told = None
+                    if fix["clock"] != last:
+                        last = fix.pop("clock")
+                        self.emit({"event": "fix", **fix})
             except Problem as error:
                 message = str(error)
             except ImportError as error:
@@ -1254,6 +1453,12 @@ class Position:
                 log(f"no position: {error}")
                 source = None
                 message = "The phone's satellite receiver does not answer."
+            place = self.place
+            if place and not fix:
+                message = told = None
+                if time.monotonic() - shown > 4:
+                    shown = time.monotonic()
+                    self.emit({"event": "fix", "rough": True, **place})
             if message and message != told:
                 told = message
                 self.emit({"event": "position", "message": message})
@@ -1266,11 +1471,13 @@ class Position:
             except Exception as error:
                 log(f"the receiver was not turned off: {error}")
 
-    def set(self, on):
+    def set(self, on, live=False, rough=False):
+        self.live, self.rough = live, rough
         if on:
             self.wanted.set()
         else:
             self.wanted.clear()
+        self.stirred.set()
 
     def close(self):
         self.wanted.clear()
@@ -1311,7 +1518,7 @@ class Service:
         folder.mkdir(parents=True, exist_ok=True)
         self.writing = threading.Lock()
         self.maps = Maps(folder, shell, self.emit)
-        self.position = Position(self.emit)
+        self.position = Position(self.emit, folder)
         Facing(self.emit, self.position.wanted)
         self.voice = Voice(self.emit)
         # The library can be slow, and nobody should wait for it to hear the next turn.
@@ -1421,7 +1628,7 @@ class Service:
     def handle(self, request):
         action = request["do"]
         if action == "position":
-            self.position.set(request["on"] is True)
+            self.position.set(request["on"] is True, request.get("live") is True, request.get("rough") is True)
         elif action == "say":
             self.voice.words.put(str(request["words"]))
         elif action in ("library", "look", "get", "pause", "delete"):

@@ -31,7 +31,7 @@ EOF
 files() { # each with its mode and its place
     for name in native-app-open volume-key-monitor \
         hardware-settings clock-service courier-service vision-service almanac-service beacon-service beacon-filters compass-service chronos-service abacus-service \
-        cumulo-service citadel-service citadel-pages citadel_box citadel_office settings-service remus-service remus_call; do
+        cumulo-service courier_pictures citadel-service citadel-pages citadel_box citadel_office settings-service remus-service remus_call; do
         echo "0644 scripts/$name.py $RUNTIME/$name.py"
     done
     for name in Readability.js Readability-readerable.js; do

@@ -34,7 +34,7 @@ slot, and that is where TabulaOS is. It can destroy TabulaOS and your files in i
 | Calls with sound, and texts | Work over LTE. Tried with one carrier |
 | Mobile data, the ringing tone, alarms, lighting a dark screen for a call or an alarm, switching off | Written, not tried on the phone yet |
 | Cameras | The front camera and the main back camera work in Vision, with Android's driver and camera service in a sealed corner of Tabula. Videos have sound, in step with the picture. See [the cameras](docs/oneplus-12-linux-bringup.md#the-cameras) |
-| Satellite positioning | The receiver runs and hears satellites; a position outdoors is still to be confirmed |
+| Satellite positioning | The receiver runs, gets predicted orbits as Android does, and hears satellites; a position outdoors is still to be confirmed. Indoors, Wi-Fi can find the phone |
 | Bluetooth, sensors, NFC, USB drives | Their drivers run: see [the other parts](docs/oneplus-12-linux-bringup.md#the-graphics-chip-bluetooth-sensors-nfc-and-usb-drives-2027-01-01). No headphones, tag or drive has been tried yet |
 | Fingerprint reader, flash | Not used. The reader works only with the phone maker's closed programs |
 | Standby, screen lock, encryption of the storage | Missing |
@@ -69,6 +69,7 @@ included in this source repository.
   service, `scripts/compass-service.py`, asks the servers (OpenFreeMap, Photon, Overpass,
   Valhalla at FOSSGIS, Transitous), fetches regions from Geofabrik, asks the modem for the
   position and speaks the directions with eSpeak NG. Live traffic by TomTom needs a key.
+  Indoors, beaconDB finds the phone by the Wi-Fi networks around it, if the user agrees.
 - `src/chronos/`: Tabula Chronos, for the calendar, world clocks, alarms and timers, and the
   calendar zone on Home. Its service, `scripts/chronos-service.py`, reads and changes the
   calendars of Evolution Data Server. `scripts/clock-service.py` rings its alarms, timers and
@@ -140,14 +141,14 @@ It is not a standalone OS installation and does not replace Android.
 ### What Home shows
 
 The Slate home screen shows the local clock, next local event and weather,
-with shortcuts to communications, music, photos and the expandable app list.
+with a slate for every app. There is no other list of apps.
 The Remus tile opens Tabula Remus. Its cryptography is in a program of its own, which must be
 installed separately as described below.
 The Zephyr tile shows the current track. The Courier tile opens Tabula Courier for calls,
 texts, email and contacts, and shows a call in progress, missed calls, and new texts and
 email. The Settings tile opens Settings, and shows the state of Wi-Fi, the mobile signal,
-mobile data, roaming, Bluetooth, NFC and airplane mode. The Vision tile opens photos and
-videos, and the Camera tile Vision's camera.
+mobile data, roaming, Bluetooth, NFC and airplane mode. The Vision tile opens photos,
+videos and the camera.
 The Almanac tile opens the offline library; its slate shows the page read last.
 The Folio slate opens the notes, and its NEW NOTE button a new one with the keyboard. Once a
 note is pinned, the slate shows its title and how much of its checklist is done.
@@ -221,6 +222,11 @@ identity, unless REACHABLE IN THE BACKGROUND under ME is off; it looks into the 
 seconds during a conversation and every minute otherwise, and restores a relay connection that was
 lost. After a start it does not ask for the keyring's password: it waits until the keyring is open.
 An incoming call opens Remus.
+A call can be started without a connection. Remus then rings as soon as one is there: it asks the relay
+for the contact for up to 90 seconds, and leaves the wish to talk in the relay's mailbox if it has one, so that the
+other phone connects by itself. If two call each other at once, they are joined. A call that did
+not get through shows as missed at the other end the next time the two have contact. Without a
+mailbox on the relay, a contact whose Remus is not connected to it cannot be rung.
 Remus on TabulaOS does not send read receipts.
 Queued items lack recipient forward secrecy: later compromise of a recipient's
 identity key may expose previously recorded queued items.
@@ -657,6 +663,8 @@ reads the pages of a real pack.
 
 `TABULA_COMPASS_LIBRARY` replaces the address of Geofabrik's list of regions, and
 `TABULA_COMPASS_TRAFFIC` and `TABULA_COMPASS_TRANSIT` those of TomTom's and Transitous' servers.
+`TABULA_COMPASS_ORBITS` is the file with the satellites' orbits and `TABULA_COMPASS_NEARBY` the server that
+knows where Wi-Fi networks are.
 `TABULA_COMPASS_TILES`, `TABULA_COMPASS_PLACES`, `TABULA_COMPASS_TAGS` and `TABULA_COMPASS_WAYS`
 do so for the live map, Photon, Overpass and Valhalla; `TABULA_COMPASS_TILE_ROOM` is how many bytes
 of the live map stay on the phone. With `COMPASS_TILES` naming a folder of its tiles and

@@ -172,6 +172,13 @@ pub fn pieces(text: &str) -> Vec<&str> {
     pieces
 }
 
+/// A picture between the rows, and how large it is where there is room.
+#[derive(Clone)]
+pub struct Picture {
+    pub texture: Texture,
+    pub size: Vec2d,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     pub title: String,
@@ -195,6 +202,8 @@ pub enum Style {
     Lines,
     /// One paragraph of several that can be tapped.
     Passage,
+    /// One of the list's pictures instead of words.
+    Picture(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +222,8 @@ pub struct SlateList {
     view: View,
     #[rust]
     rows: Vec<Row>,
+    #[rust]
+    pictures: Vec<Option<Picture>>,
     /// What is on screen, and where.
     #[rust]
     drawn: Vec<(usize, WidgetRef)>,
@@ -238,6 +249,12 @@ impl SlateList {
             self.pressed.clear();
         }
         self.rows = rows;
+        self.view.redraw(cx);
+    }
+
+    /// The pictures that rows speak of by their number.
+    pub fn set_pictures(&mut self, cx: &mut Cx, pictures: Vec<Option<Picture>>) {
+        self.pictures = pictures;
         self.view.redraw(cx);
     }
 
@@ -286,6 +303,18 @@ impl Widget for SlateList {
                 let Some(row) = self.rows.get(index) else {
                     continue;
                 };
+                if let Style::Picture(number) = row.style {
+                    let item = list.item(cx, index, id!(PictureRow));
+                    let Some(Some(picture)) = self.pictures.get(number) else { continue };
+                    let room = (cx.turtle().rect().size.x - 24.0).max(1.0);
+                    let width = picture.size.x.min(room);
+                    let height = picture.size.y * width / picture.size.x.max(1.0);
+                    let image = item.image(cx, ids!(row_picture));
+                    image.set_texture(cx, Some(picture.texture.clone()));
+                    image.set_walk_and_fit(cx, Walk::fixed(width, height), ImageFit::Stretch);
+                    item.draw_all(cx, &mut Scope::empty());
+                    continue;
+                }
                 let pressed = self.pressed.on() == Some(index);
                 let template = match row.style {
                     Style::Received => id!(ReceivedRow),
@@ -296,7 +325,7 @@ impl Widget for SlateList {
                     Style::Passage => id!(PassageRow),
                     _ if pressed => id!(PressedRow),
                     Style::Marked => id!(MarkedRow),
-                    Style::Plain => id!(PlainRow),
+                    Style::Plain | Style::Picture(_) => id!(PlainRow),
                 };
                 let item = list.item(cx, index, template);
                 item.label(cx, ids!(row_title)).set_text(cx, &row.title);

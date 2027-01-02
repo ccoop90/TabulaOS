@@ -9,7 +9,7 @@ of who it is for is logged.
 
 import asyncio
 import base64
-from collections import Counter
+from collections import Counter, deque
 import fcntl
 import hmac
 import ipaddress
@@ -55,6 +55,10 @@ RECEIPT_RETENTION_MS = 30 * MESSAGE_RETENTION_MS
 RETRY_SECONDS = 15
 MAX_ITEMS_UNDER_WAY = 8
 CALL_SETUP_SECONDS = 45
+# How long a contact is waited for who is called without a connection. It takes a minute until the mailbox is looked into.
+CALL_REACH_SECONDS = 90
+# When both call each other, one of them waits so long for the call of the other.
+CALL_YIELD_MS = 1500
 OFFER_INTERVAL_SECONDS = 3
 # The relay's mailbox keeps what is left there for a day, as long as we do. Meanwhile an item
 # that was never confirmed is left there again, as Android does.
@@ -257,9 +261,11 @@ def check_text(text, limit=MAX_MESSAGE_BYTES):
 
 
 def encode_payload(kind, item_id, timestamp, content):
-    """The content is the text of a message or post, or the ID of the message that a receipt confirms."""
-    if kind == OFFLINE_RECEIPT_TYPE:
+    """The content is the text of a message or post, or the ID of what a receipt confirms or a call that is given up."""
+    if kind in (OFFLINE_RECEIPT_TYPE, OFFLINE_CALL_CANCEL_TYPE):
         data = bytes.fromhex(content)
+    elif kind == OFFLINE_CALL_TYPE:
+        data = b""
     else:
         check_text(content, MAX_SOCIAL_TEXT_BYTES if kind == OFFLINE_SOCIAL_TYPE else MAX_MESSAGE_BYTES)
         data = content.encode("utf-8")
@@ -895,6 +901,7 @@ class Postbox:
         self.refused = set()  # contacts who have not named us to the relay
         self.later = {}  # when to try again with them, and how long to wait after that
         self.ignored = set()  # what cannot be read
+        self.calls = deque()  # contacts to tell of a call, or that it was given up
         self.failures = 0
         self.lively_until = 0
         self.signal = threading.Event()
@@ -929,6 +936,12 @@ class Postbox:
         """Somebody is writing, so an answer may come soon."""
         self.lively_until = time.monotonic() + LIVELY_FOR_SECONDS
         self.wake()
+
+    def tell_of_call(self, *call):
+        """Leaves word of a call for somebody who is not connected, or that it was given up."""
+        if self.available is not False:
+            self.calls.append((time.monotonic() + CALL_REACH_SECONDS, *call))
+            self.wake()
 
     def close(self):
         self.wake()
@@ -1032,6 +1045,12 @@ class Postbox:
         return event
 
     def exchange(self, relay, contacts):
+        while self.calls and not self.remus.closing:
+            until, peer, kind, item_id, content = self.calls[0]
+            if time.monotonic() < until:
+                call = self.remus.seal(peer, kind, content, int(time.time() * 1000), item_id)
+                self.ask(relay, "put", recipient=peer, id=item_id, ciphertext=base64.b64decode(call["ciphertext"]).hex())
+            self.calls.popleft()
         self.collect(relay, contacts)
         self.available = True
         self.without = 0
@@ -1161,6 +1180,10 @@ class Remus:
         self.meeting_timer = None
         self.next_session = None  # what to begin when the one of now has ended
         self.ringing = None  # the offer of a call that has not been answered yet
+        self.calling = None  # whom we call once there is a connection
+        self.expected = None  # who called us while there was none
+        self.offering = False  # our call has not been answered yet
+        self.servers = "", ""
         self.ring = None
         self.muted = False
         self.call_running = False
@@ -1181,6 +1204,8 @@ class Remus:
         if self.active_call_id is not None:
             phase = "ringing" if self.ringing is not None else "running" if self.call_running else "calling"
             call = {"peer": self.peer, "phase": phase, "muted": self.muted}
+        elif self.calling is not None:
+            call = {"peer": self.calling["peer"], "phase": "calling", "muted": False}
         contacts = []
         for key, name in self.contact_names.items():
             last = self.latest.get(key)
@@ -1361,9 +1386,9 @@ class Remus:
         except (GLib.Error, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             self.say("Could not share social post: " + str(error))
 
-    def seal(self, recipient, kind, content, created):
+    def seal(self, recipient, kind, content, created, item_id=None):
         """An item for the outbox that only the recipient can read."""
-        item_id = secrets.token_hex(16)
+        item_id = item_id or secrets.token_hex(16)
         payload = encode_payload(kind, item_id, created, content)
         sealed = self.run_transport_action("seal_offline", recipient_key=recipient, plaintext=payload.hex())
         return {"id": item_id, "recipient": recipient, "created": created,
@@ -1515,6 +1540,19 @@ class Remus:
         else:
             self.meet_again()
 
+    def meets(self, peer):
+        """Whether a connection with this contact was wanted before."""
+        return self.meeting is not None and self.meeting["peer"] == peer
+
+    def reach(self, peer, address, turn):
+        """As `meet`, but for a call, which is worth the connection with somebody else."""
+        if not self.connected:
+            return self.meet(peer, address, turn)
+        self.stop_meeting()
+        self.meeting = {"peer": peer, "address": address, "turn": turn, "since": int(time.time() * 1000)}
+        self.meetings = 1
+        self.stop_process()  # It goes on when that has ended.
+
     def meet_again(self):
         self.meeting_timer = None
         if self.closing or self.meeting is None or self.process is not None:
@@ -1538,7 +1576,8 @@ class Remus:
 
     def meet_later(self):
         if self.meeting is not None and self.meeting_timer is None and not self.closing:
-            pause = min(MEET_SECONDS * 2 ** min(self.meetings - 1, 10), MAX_MEET_SECONDS) if self.meetings > 0 else MEET_SECONDS
+            soon = self.meetings <= 0 or self.calling is not None or self.expected is not None
+            pause = MEET_SECONDS if soon else min(MEET_SECONDS * 2 ** min(self.meetings - 1, 10), MAX_MEET_SECONDS)
             self.meetings += 1
             self.meeting_timer = GLib.timeout_add(int(pause * random.uniform(800, 1200)), self.meet_again)
             self.changed()
@@ -1613,16 +1652,41 @@ class Remus:
         elif kind == OFFLINE_SOCIAL_TYPE:
             self.receive_post(process, peer, content, timestamp)
         elif kind == OFFLINE_CALL_TYPE:
-            GLib.idle_add(self.missed, peer, timestamp)
-        elif kind != OFFLINE_CALL_CANCEL_TYPE:
+            GLib.idle_add(self.called, peer, item_id, timestamp)
+        elif kind == OFFLINE_CALL_CANCEL_TYPE:
+            GLib.idle_add(self.missed, content)
+        else:
             if self.store.acknowledge_message(peer, content, "read" if kind == OFFLINE_READ_TYPE else "message"):
                 GLib.idle_add(self.history_changed, process, peer, "")
 
-    def missed(self, peer, timestamp):
-        """A contact wanted to call while there was no connection."""
-        if not self.closing and timestamp > time.time() * 1000 - MESSAGE_RETENTION_MS:
-            self.notify("Remus", f"{self.contact_names.get(peer, 'A former contact')} tried to call you, "
-                                 + when(min(timestamp / 1000, time.time()), True))
+    def called(self, peer, call_id, timestamp):
+        """A contact calls while there is no connection. It is made now, and then it rings."""
+        now = time.time() * 1000
+        if self.closing or timestamp < now - MESSAGE_RETENTION_MS:
+            return
+        if (timestamp < now - CALL_REACH_SECONDS * 1000 or peer not in self.contact_names or not self.servers[0]
+                or self.active_call_id is not None or self.calling is not None and self.calling["peer"] != peer):
+            self.tell_missed(peer, timestamp)
+            return
+        if self.calling is not None or self.connected and self.peer == peer:
+            return  # We are on the way to them already.
+        self.expected = {"peer": peer, "id": call_id, "at": timestamp, "began": not self.meets(peer)}
+        GLib.timeout_add_seconds(CALL_REACH_SECONDS, self.missed, call_id)
+        self.reach(peer, *self.servers)
+
+    def missed(self, call_id):
+        """The one who called has given up, or was not there any more."""
+        if self.closing or self.expected is None or self.expected["id"] != call_id:
+            return False
+        call, self.expected = self.expected, None
+        self.tell_missed(call["peer"], call["at"])
+        if call["began"] and not self.connected:
+            self.disconnect()
+        return False
+
+    def tell_missed(self, peer, timestamp):
+        self.notify("Remus", f"{self.contact_names.get(peer, 'A former contact')} tried to call you, "
+                             + when(min(timestamp / 1000, time.time()), True))
 
     def receive_post(self, process, peer, text, timestamp):
         """Save a post, unless there is nothing to show. A post from the future is not accepted yet."""
@@ -1717,6 +1781,9 @@ class Remus:
                 self.postbox.keep()
             self.connection_info = event.get("connection")
             self.say("")
+            if self.calling is not None and self.calling["peer"] == self.peer:
+                # If both call, the other one may be first.
+                GLib.timeout_add(CALL_YIELD_MS * (1 if self.identity < self.peer else 2), self.call_now, self.calling["id"])
         elif kind == "call_signal":
             self.handle_call_signal(event)
         elif kind == "delivery_ready":
@@ -1761,13 +1828,51 @@ class Remus:
         self.wake_worker()
         self.postbox.lively()
 
-    def start_call(self):
+    def call(self, peer, address, turn):
+        """Calls a contact, whether there is a connection already or not."""
+        if self.active_call_id is not None or self.calling is not None or peer not in self.contact_names:
+            return
+        if self.connected and peer == self.peer:
+            self.start_call()
+            return
+        call_id = secrets.token_hex(16)
+        self.calling = {"peer": peer, "id": call_id, "began": not self.meets(peer)}
+        self.expected = None
+        self.reach(peer, address, turn)
+        if self.meeting is None:
+            self.calling = None  # The status says why.
+        else:
+            GLib.timeout_add_seconds(CALL_REACH_SECONDS, self.give_up_call, call_id)
+            self.postbox.tell_of_call(peer, OFFLINE_CALL_TYPE, call_id, "")
+            if self.postbox.condition() != "ready":
+                self.say("Your contact has to be in Remus now, and connect to you or call you too.")
+        self.changed()
+
+    def call_now(self, call_id):
+        if self.calling is not None and self.calling["id"] == call_id and self.connected and self.calling["peer"] == self.peer:
+            self.calling = None
+            self.start_call(call_id)
+        return False
+
+    def give_up_call(self, call_id, message="Your contact cannot be reached now."):
+        if self.closing or self.calling is None or self.calling["id"] != call_id:
+            return False
+        call, self.calling = self.calling, None
+        self.postbox.tell_of_call(call["peer"], OFFLINE_CALL_CANCEL_TYPE, secrets.token_hex(16), call_id)
+        if call["began"] and not self.connected:
+            self.reported_error = True  # That the connection has ended says less than the message.
+            self.disconnect()
+        self.say(message)
+        return False
+
+    def start_call(self, call_id=None):
         if not self.connected or self.active_call_id is not None:
             return
+        call_id = call_id or secrets.token_hex(16)
         try:
-            call_id = secrets.token_hex(16)
             self.voice_call = self.create_voice_call(call_id)
             self.begin_call(call_id)
+            self.offering = True
             self.voice_call.offer()
             self.say("")
         except (CallFailure, GLib.Error, OSError, ValueError) as error:
@@ -1838,17 +1943,26 @@ class Remus:
         if kind == "offer":
             if call_id == self.active_call_id:
                 return  # Android repeats its offer until the call is answered.
-            if self.active_call_id is not None:
-                self.send_call_signal(call_id, "decline", "")
-                return
+            # Both have called. One of the two calls is enough, and nobody has to be asked.
+            both = self.calling is not None and self.calling["peer"] == self.peer or self.offering and self.identity > self.peer
+            if self.active_call_id is not None or self.calling is not None:
+                if not both:
+                    self.send_call_signal(call_id, "decline", "")
+                    return
+                self.end_call()
+            self.calling = self.expected = None
             self.ringing = payload
             self.begin_call(call_id)
+            if both:
+                self.answer_call(True)
+                return
             ask_screen("wake")
             self.play_ring()
         elif call_id != self.active_call_id:
             return
         elif kind == "answer":
             if self.voice_call is not None:
+                self.offering = False
                 self.call_offer = None
                 self.extend_call()
                 self.voice_call.receive_answer(payload)
@@ -1924,6 +2038,9 @@ class Remus:
             self.say("Call failed: " + message)
 
     def hangup(self):
+        if self.calling is not None:
+            self.give_up_call(self.calling["id"], "Call ended.")
+            return
         if self.active_call_id is not None:
             self.send_call_signal(self.active_call_id, "hangup", "")
         self.end_call()
@@ -1936,6 +2053,7 @@ class Remus:
         self.voice_call = None
         self.active_call_id = None
         self.call_offer = None
+        self.offering = False
         self.call_running = False
         self.muted = False
         self.changed()
@@ -2014,6 +2132,7 @@ class Remus:
             self.refresh_identity(quiet=bool(request.get("quiet")))
         elif do == "servers":
             relay = request.get("relay", "")
+            self.servers = relay, request.get("turn", "")
             if self.meeting is not None:
                 self.meeting.update(address=relay, turn=request.get("turn", ""))
             self.postbox.use(relay)
@@ -2047,7 +2166,7 @@ class Remus:
         elif do == "end":
             self.disconnect()
         elif do == "call":
-            self.start_call()
+            self.call(peer, request.get("address", ""), request.get("turn", ""))
         elif do == "answer":
             self.answer_call(bool(request.get("yes")))
         elif do == "hangup":

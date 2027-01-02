@@ -5,7 +5,7 @@
 
 mod model;
 
-use crate::list::{choose_tab, pieces, pointer, shorten, show_note, Place, Pointer, Row, SlateList, Style};
+use crate::list::{choose_tab, pieces, pointer, shorten, show_note, Picture, Place, Pointer, Row, SlateList, Style};
 use crate::service::Service;
 use makepad_widgets::makepad_draw::text::selection::Cursor;
 use makepad_widgets::*;
@@ -111,8 +111,35 @@ const CALL_FIRST: &str = "End the call first, and then try again.";
 /// How long the first tap on a delete button counts.
 const SURE_FOR: Duration = Duration::from_secs(4);
 
+/// The pictures of the open email.
+#[derive(Default)]
+struct Pictures {
+    /// Whether it has any, as far as is known.
+    some: bool,
+    /// Those of this sender are loaded without asking.
+    always: bool,
+    loading: bool,
+    /// The text with a mark for each of them, once they have been loaded.
+    text: Option<String>,
+}
+
+/// Cuts a text at its marks for pictures, which are a number between two of these signs.
+fn between_pictures(text: &str) -> Vec<Result<&str, usize>> {
+    let mut parts = Vec::new();
+    for (place, part) in text.split('\u{fffc}').enumerate() {
+        match part.parse() {
+            Ok(number) if place % 2 == 1 => parts.push(Err(number)),
+            _ if part.trim().is_empty() => {}
+            _ => parts.push(Ok(part.trim_matches('\n'))),
+        }
+    }
+    parts
+}
+
 #[derive(Default)]
 pub struct Courier {
+    /// A field that waits for the cursor, as its page was opened to write into it.
+    wants_keyboard: Option<&'static [LiveId]>,
     service: Service,
     state: State,
     tab: Tab,
@@ -130,6 +157,7 @@ pub struct Courier {
     people_problem: String,
     /// The open email, once it has arrived.
     mail_body: Option<(u64, String, String)>,
+    pictures: Pictures,
     /// An email that could not be opened, and why.
     unopened: Option<(u64, String)>,
     files: Vec<(String, u64)>,
@@ -293,6 +321,11 @@ impl Courier {
             .is_some_and(|(page, since)| *page == self.page && since.elapsed() < SURE_FOR)
     }
 
+    /// The field of a page that was opened to write into. It gets the cursor and the keyboard by itself.
+    pub fn take_wants_keyboard(&mut self) -> Option<&'static [LiveId]> {
+        self.wants_keyboard.take()
+    }
+
     /// A field can only take the keyboard after it has been drawn.
     pub fn finish_focus(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         if !self.focus_body {
@@ -428,7 +461,8 @@ impl Courier {
 
     pub fn poll(&mut self, cx: &mut Cx, ui: &WidgetRef, open: bool) -> bool {
         let (events, stopped) = self.service.events();
-        if events.is_empty() && !stopped {
+        let pictures = self.service.take_data();
+        if events.is_empty() && pictures.is_none() && !stopped {
             return false;
         }
         for event in &events {
@@ -437,6 +471,9 @@ impl Courier {
             if !open && !self.notice.is_empty() && self.notice != notice {
                 self.announce();
             }
+        }
+        if let Some((event, points)) = pictures {
+            self.take_pictures(cx, ui, &event, &points);
         }
         if stopped {
             log!("mobile-os-shell: Courier's service stopped");
@@ -447,6 +484,43 @@ impl Courier {
             self.show(cx, ui, Place::Keep);
         }
         true
+    }
+
+    fn take_pictures(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Value, points: &[u8]) {
+        if !matches!(self.page_beneath(), Page::Mail(id) if event["id"] == *id) {
+            return;
+        }
+        self.pictures.loading = false;
+        if let Some(problem) = event["problem"].as_str() {
+            self.notice = format!("The images could not be loaded. {problem}");
+            return;
+        }
+        let mut points = points.chunks_exact(4).map(|point| u32::from_le_bytes([point[0], point[1], point[2], point[3]]));
+        let about = event["pictures"].as_array().map_or(&[][..], Vec::as_slice);
+        let pictures: Vec<_> = about
+            .iter()
+            .map(|one| {
+                let number = |key: &str| one[key].as_u64().map(|number| number as usize).filter(|number| *number > 0);
+                let (width, height) = (number("width")?, number("height")?);
+                let shown = number("shown").unwrap_or(width) as f64;
+                let data: Vec<u32> = points.by_ref().take(width * height).collect();
+                let format = TextureFormat::VecBGRAu8_32 { width, height, data: Some(data), updated: TextureUpdated::Full };
+                Some(Picture { texture: Texture::new_with_format(cx, format), size: dvec2(shown, shown * height as f64 / width as f64) })
+            })
+            .collect();
+        self.notice = match event["missing"].as_u64() {
+            _ if pictures.is_empty() => "This email has no images.".to_string(),
+            Some(missing) => count(missing, "image", "images").map_or(String::new(), |lost| format!("{lost} could not be loaded.")),
+            None => String::new(),
+        };
+        self.pictures.some = !pictures.is_empty();
+        self.pictures.text = self.pictures.some.then(|| {
+            let lost = (0..pictures.len()).filter(|number| pictures[*number].is_none());
+            lost.fold(model::text(event, "body"), |text, number| text.replace(&format!("\u{fffc}{number}\u{fffc}"), ""))
+        });
+        if let Some(mut list) = ui.widget(cx, ids!(courier_list)).borrow_mut::<SlateList>() {
+            list.set_pictures(cx, pictures);
+        }
     }
 
     fn service_stopped(&mut self, open: bool) {
@@ -576,6 +650,12 @@ impl Courier {
                     self.mail_body =
                         Some((id, model::text(event, "body"), model::text(event, "reply_to")));
                     self.files = model::read_files(event);
+                    self.pictures = Pictures {
+                        some: event["pictures"] == true,
+                        always: event["always"] == true,
+                        loading: event["loading"] == true,
+                        text: None,
+                    };
                 }
             }
             "mail_unopened" => {
@@ -795,6 +875,7 @@ impl Courier {
         let left = if body.is_empty() { self.unsent_new.take_for(to) } else { None };
         ui.text_input(cx, ids!(courier_number)).set_text(cx, to);
         ui.text_input(cx, ids!(courier_text)).set_text(cx, left.as_deref().unwrap_or(body));
+        self.wants_keyboard = Some(if to.is_empty() { ids!(courier_number) } else { ids!(courier_text) });
         self.page = Page::NewText;
     }
 
@@ -847,6 +928,7 @@ impl Courier {
             ui.text_input(cx, field).set_text(cx, &value);
         }
         self.notice.clear();
+        self.wants_keyboard = person.name.is_empty().then_some(ids!(person_name));
         self.page = Page::Edit((!person.id.is_empty()).then(|| person.id.clone()));
     }
 
@@ -888,6 +970,7 @@ impl Courier {
             }
             return;
         }
+        self.wants_keyboard = draft.to.is_empty().then_some(ids!(courier_to));
         self.fill(cx, ui, draft, reply);
     }
 
@@ -1169,6 +1252,21 @@ impl Courier {
                 place = Some(Place::Keep);
             }
         }
+        if clicked(cx, ids!(courier_pictures)) && !self.pictures.loading {
+            if let Page::Mail(id) = self.page {
+                if self.pictures.text.is_some() {
+                    let always = !self.pictures.always;
+                    if self.ask(json!({"do": "always_pictures", "id": id, "on": always})) {
+                        self.pictures.always = always;
+                        self.notice = if always { "Images from this sender now load by themselves.".into() } else { "You are asked before images from this sender load.".into() };
+                    }
+                } else if self.ask(json!({"do": "load_pictures", "id": id})) {
+                    self.pictures.loading = true;
+                    self.notice.clear();
+                }
+                place = Some(Place::Keep);
+            }
+        }
         if clicked(cx, ids!(courier_from)) {
             let accounts = self.state.accounts.as_deref().unwrap_or_default();
             let current = accounts.iter().position(|account| Some(account) == self.from()).unwrap_or(0);
@@ -1238,6 +1336,11 @@ impl Courier {
             Item::Thread { key, number, name } => self.open_thread(cx, ui, key, number, name),
             Item::Mail(id) => {
                 self.mail_body = None;
+                self.pictures = Pictures::default();
+                if let Some(mut list) = ui.widget(cx, ids!(courier_list)).borrow_mut::<SlateList>() {
+                    // They are large.
+                    list.set_pictures(cx, Vec::new());
+                }
                 self.unopened = None;
                 self.files.clear();
                 self.page = Page::Mail(id);
@@ -1288,6 +1391,12 @@ impl Courier {
         if self.page == Page::Call {
             self.show_call(cx, ui);
         }
+        ui.button(cx, ids!(courier_pictures)).set_text(cx, match &self.pictures {
+            Pictures { loading: true, .. } => "LOADING…",
+            Pictures { text: None, .. } => "LOAD IMAGES",
+            Pictures { always: true, .. } => "ASK FIRST",
+            _ => "ALWAYS LOAD",
+        });
         ui.widget(cx, ids!(courier_panel)).redraw(cx);
     }
 
@@ -1351,6 +1460,7 @@ impl Courier {
             (ids!(courier_call), calling),
             (ids!(courier_call_end), calling),
             (ids!(courier_mail_actions), in_mail),
+            (ids!(courier_pictures), in_mail && self.pictures.some),
             (ids!(courier_write), writing),
             (ids!(courier_write_actions), writing),
         ] {
@@ -1758,7 +1868,12 @@ impl Courier {
         }
         match (&self.mail_body, &self.unopened) {
             (Some((opened, body, _)), _) if *opened == id => {
-                rows.extend(pieces(body).into_iter().map(|piece| row(Style::Lines, piece.to_string(), Item::Nothing)));
+                for part in between_pictures(self.pictures.text.as_ref().unwrap_or(body)) {
+                    match part {
+                        Ok(text) => rows.extend(pieces(text).into_iter().map(|piece| row(Style::Lines, piece.to_string(), Item::Nothing))),
+                        Err(number) => rows.push(row(Style::Picture(number), String::new(), Item::Nothing)),
+                    }
+                }
             }
             (_, Some((unopened, reason))) if *unopened == id => {
                 let text = format!("This email could not be opened. {reason}\n\nTap here to try again.");
@@ -1773,6 +1888,13 @@ impl Courier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_email_is_cut_where_its_pictures_belong() {
+        assert_eq!(between_pictures("Hello"), [Ok("Hello")]);
+        let text = "Hello\n\u{fffc}0\u{fffc}\n\nand\n\u{fffc}12\u{fffc}\n\u{fffc}x\u{fffc}";
+        assert_eq!(between_pictures(text), [Ok("Hello"), Err(0), Ok("and"), Err(12), Ok("x")]);
+    }
 
     #[test]
     fn the_slate_says_what_is_new_or_what_courier_is_for() {

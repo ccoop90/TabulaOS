@@ -4076,6 +4076,19 @@ could be switched on and off; and images of FAT, exFAT, NTFS and ext4 drives wer
 Citadel's pages of a PDF came after 0.1 seconds and those of a small Word file after 0.9. Not tried: a real drive, a tag,
 a paired device, and a call held to the ear.
 
+### Positions indoors (2027-01-01)
+
+Compass asks the modem's location service (QMI service 16) over QRTR. Android also gives that service a file with
+predicted orbits, and Tabula did not: message 0x37 (validity of the orbits) answered with 0 hours from 1980.
+Message 0x35, the older way to give them, is refused with error 94 (not supported). Message 0xA7 takes
+`xtra3Mgrbeji.bin` from `path1.xtracloud.net` in parts of 1,024 bytes, and 0x37 then answers with 168 hours. They are gone after a
+restart of the phone, so Compass asks each time it opens and gives them again. On the phone that worked by itself. The satellites come in the list with tag 0x11
+of event 0x25, 29 bytes each.
+
+Indoors the receiver heard one to four satellites at 18 to 33 dB-Hz with the orbits, and found no position in four
+minutes. So Compass can also ask beaconDB by the Wi-Fi networks nearby, if the user agrees, and passes the answer to the
+receiver with message 0x39.
+
 ### Text with thousands of different characters
 
 Makepad keeps the pictures of characters in one store, which holds about 5,300 of them at

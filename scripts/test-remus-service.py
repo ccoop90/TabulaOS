@@ -1112,7 +1112,7 @@ class MailboxTest(WithRelay):
                 self.first.postbox.relay, "put", recipient=second_key, id=item_id, ciphertext=sealed["ciphertext"])
             self.assertEqual(answer["answer"], "done")
 
-        leave(client.OFFLINE_CALL_TYPE, b"")
+        leave(client.OFFLINE_CALL_TYPE, b"", now - 1000 * client.CALL_REACH_SECONDS)
         leave(client.OFFLINE_CALL_CANCEL_TYPE, bytes(16))
         leave(client.OFFLINE_MESSAGE_TYPE, b"Too old", now - client.MESSAGE_RETENTION_MS)
         leave(99, b"From a later version")
@@ -1123,6 +1123,39 @@ class MailboxTest(WithRelay):
         call, message = self.second.notices
         self.assertIn("First tried to call you, ", call[1])
         self.assertEqual(message, ("Remus", "New message from First"))
+
+    def test_a_call_reaches_someone_who_is_not_connected(self):
+        first_key, second_key = self.known_to_each_other()
+        call = {"do": "call", "address": self.relay.address, "turn": "127.0.0.1"}
+        with patch.object(client, "VoiceCall", FakeVoiceCall):
+            self.first.take({**call, "peer": second_key})
+            self.assertEqual(self.first.state()["call"], {"peer": second_key, "phase": "calling", "muted": False})
+            self.wait_for(lambda: self.waiting() or self.second.expected)
+            self.second.postbox.wake()
+            self.wait_for(lambda: self.first.connected and self.second.connected)
+            self.wait_for(lambda: self.second.ringing)
+            self.assertEqual(self.second.state()["call"]["peer"], first_key)
+            self.second.take({"do": "answer", "yes": True})
+            self.wait_for(lambda: getattr(self.first.voice_call, "received", None) == "answer-sdp")
+            self.assertIsNone(self.second.expected)
+            self.assertEqual(self.second.notices, [])
+            self.first.take({"do": "hangup"})
+            self.wait_for(lambda: self.second.state()["call"] is None)
+
+    def test_a_call_that_is_given_up_is_told_of_and_connects_nobody(self):
+        first_key, second_key = self.known_to_each_other()
+        self.leave(self.second)
+        self.first.take({"do": "call", "peer": second_key, "address": self.relay.address, "turn": "127.0.0.1"})
+        self.wait_for(lambda: len(self.waiting()) == 1)
+        self.first.take({"do": "hangup"})
+        self.wait_for(lambda: len(self.waiting()) == 2)
+        self.wait_for(lambda: self.first.process is None)
+        self.assertEqual((self.first.state()["call"], self.first.meeting, self.first.status), (None, None, "Call ended."))
+        self.second = self.come_back(self.second, first_key)
+        self.wait_for(lambda: self.second.notices)
+        self.wait_for(lambda: self.second.process is None and self.second.meeting is None)
+        self.assertIn("First tried to call you", self.second.notices[0][1])
+        self.assertEqual(len(self.second.notices), 1)
 
 
 @needs_relay
@@ -1170,6 +1203,20 @@ class RelayWithoutMailboxTest(WithRelay):
         self.pump()
         self.assertIsNone(self.first.state()["session"])
         self.assertIsNone(self.first.process)
+
+    def test_two_who_call_each_other_talk_without_being_asked(self):
+        first_key, second_key = self.save_contacts()
+        for person in (self.first, self.second):
+            self.use_relay(person)
+        call = {"do": "call", "address": self.relay.address, "turn": "127.0.0.1"}
+        people = (self.first, self.second)
+        with patch.object(client, "VoiceCall", FakeVoiceCall), patch.object(client, "CALL_YIELD_MS", 50):
+            self.first.take({**call, "peer": second_key})
+            self.second.take({**call, "peer": first_key})
+            self.assertIn("has to be in Remus now", self.first.status)
+            self.wait_for(lambda: self.first.active_call_id and self.first.active_call_id == self.second.active_call_id)
+            self.assertEqual([person.calling for person in people], [None, None])
+            self.wait_for(lambda: any(getattr(person.voice_call, "received", None) == "answer-sdp" for person in people))
 
     def test_another_connection_takes_the_place_of_one_that_waits(self):
         first_key, second_key = self.save_contacts()

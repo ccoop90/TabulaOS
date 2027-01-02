@@ -232,6 +232,8 @@ enum Goal {
 
 #[derive(Default)]
 pub struct Chronos {
+    /// A field that waits for the cursor, as its page was opened to write into it.
+    wants_keyboard: Option<&'static [LiveId]>,
     service: Service,
     folder: PathBuf,
     door: Option<Receiver<Request>>,
@@ -600,6 +602,11 @@ impl Chronos {
         self.sure.is_some_and(|since| since.elapsed() < SURE_FOR)
     }
 
+    /// The field of a page that was opened to write into. It gets the cursor and the keyboard by itself.
+    pub fn take_wants_keyboard(&mut self) -> Option<&'static [LiveId]> {
+        self.wants_keyboard.take()
+    }
+
     pub fn open(&mut self, cx: &mut Cx, ui: &WidgetRef, entry: Entry) {
         self.open = true;
         self.sure = None;
@@ -680,6 +687,7 @@ impl Chronos {
         ] {
             ui.text_input(cx, id).set_text(cx, text);
         }
+        self.wants_keyboard = draft.before.title.is_empty().then_some(ids!(chronos_title));
         self.draft = Some(draft);
         self.asking = None;
         self.note.clear();
@@ -759,9 +767,11 @@ impl Chronos {
                 if clicked(cx, ids!(chronos_new_calendar)) {
                     ui.text_input(cx, ids!(chronos_name)).set_text(cx, "");
                     self.screen = Screen::AddCalendar { link: false };
+                    self.wants_keyboard = Some(ids!(chronos_name));
                 } else if clicked(cx, ids!(chronos_subscribe)) {
                     ui.text_input(cx, ids!(chronos_link)).set_text(cx, "");
                     self.screen = Screen::AddCalendar { link: true };
+                    self.wants_keyboard = Some(ids!(chronos_link));
                 } else if clicked(cx, ids!(chronos_accounts)) {
                     self.accounts_wanted = true;
                 } else if clicked(cx, ids!(chronos_synchronize)) {
@@ -987,6 +997,7 @@ impl Chronos {
             self.clock_chosen = None;
             self.note.clear();
             self.screen = Screen::AddCity;
+            self.wants_keyboard = Some(ids!(chronos_city));
             ui.text_input(cx, ids!(chronos_city)).set_text(cx, "");
         }
         let chosen = self.clock_chosen.and_then(|place| self.clocks.get(place)).cloned();

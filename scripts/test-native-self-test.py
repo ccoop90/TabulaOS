@@ -30,16 +30,26 @@ class SelfTestTests(unittest.TestCase):
         finger.tap.assert_called_once_with(1, 2)
         self.assertRegex(self.reports[0], "^files: built in, finished drawing after")
 
-    def test_the_order_of_home_is_the_one_of_the_shell(self):
+    def test_every_slate_of_home_but_remus_is_known(self):
         shell = (PHONE.parents[1] / "src/main.rs").read_text()
-        home = re.search(r"const HOME_APPS.*?= \[(.*?)\n\];", shell, re.S)[1]
-        self.assertEqual(self_test.APPS, re.findall(r'^    \("([a-z]+)"', home, re.M))
+        slates = set(re.findall(r'\(ids!\(slate_\w+\), "\w+", "(\w+)"\)', shell))
+        self.assertEqual(set(self_test.HOME), slates | {"notes"})
+        # What is further down in the shell is further down here.
+        order = [name for name, _ in sorted(self_test.HOME.items(), key=lambda one: (one[1][0], one[1][2], one[1][1]))]
+        self.assertEqual(order, list(self_test.HOME))
+
+    def test_home_is_scrolled_from_its_beginning(self):
+        finger = Mock()
+        self.assertEqual(self_test.show_app(finger, "courier"), (300, 1250))
+        self.assertEqual([call.args for call in finger.drag.call_args_list], [(720, 1100, 2900)] * 3)
+        self.assertEqual(self_test.show_app(finger, "files"), (300, 2760))
+        self.assertEqual(finger.drag.call_args.args, (720, 2900, 1100))
 
     def test_a_wrong_name_is_skipped(self):
         opened = []
         with patch.multiple(self_test, Gdk=DEFAULT, Finger=DEFAULT, shell_window=DEFAULT,
                             check_processor=DEFAULT, check_panel=DEFAULT, check_network=DEFAULT,
-                            go_home=DEFAULT, open_all_apps=Mock(return_value=0.0),
+                            go_home=DEFAULT, show_app=DEFAULT,
                             open_app=lambda _finger, app, _tap: opened.append(app)), \
                 patch.dict(os.environ, TABULA_SELF_TEST="email,notes"):
             self_test.run()
